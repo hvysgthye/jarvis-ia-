@@ -1,0 +1,129 @@
+﻿# ============================================================
+# JARVIS IA — .gitignore
+# ============================================================
+
+# Python Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*.class
+*.pyo
+
+# Distribution / packaging
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# PyInstaller
+*.spec
+
+# Installer logs
+pip-log.txt
+pip-delete-this-directory.txt
+
+# Unit test / coverage reports
+htmlcov/
+.tox/
+.nox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+*.py,cover
+.hypothesis/
+.pytest_cache/
+cover/
+
+# ============================================================
+# CRITICO: Bases de datos SQLite generadas por tests
+# Evita la acumulacion de .db huerfanos en la raiz
+# ============================================================
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+
+# ============================================================
+# Scripts temporales, parches y herramientas ad-hoc
+# ============================================================
+patch*.py
+sabotage*.py
+fix_*.py
+debug_*.py
+run_test*.py
+remove_*.py
+add_teardown.py
+undo_*.py
+restore_*.py
+disable_*.py
+verify_*.py
+replay_tests.py
+demo_*.py
+
+# ============================================================
+# Volcados de salida, trazas y logs de test
+# ============================================================
+traceback*.txt
+regression*.txt
+pass*.txt
+tests.txt
+arb*.txt
+phase*.txt
+pytest_failures.txt
+
+# ============================================================
+# Archivos de prueba aislados en raiz (no pertenecen al suite oficial)
+# ============================================================
+test_gateway_err.py
+test_invalid_ws.py
+
+# ============================================================
+# Entornos virtuales
+# ============================================================
+.env
+.env.*
+!.env.example
+venv/
+.venv/
+env/
+ENV/
+
+# ============================================================
+# IDEs y editores
+# ============================================================
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# ============================================================
+# Mypy / type checking
+# ============================================================
+.mypy_cache/
+.dmypy.json
+dmypy.json
+
+# ============================================================
+# Ruff / linters
+# ============================================================
+.ruff_cache/

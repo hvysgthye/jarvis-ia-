@@ -1,0 +1,168 @@
+"""
+Coordinador / Orquestador (Orchestrator) del Core Oficial.
+Integrado con el Subsistema de Agentes (Misión 020).
+"""
+
+import uuid
+from typing import Optional
+from typing import Optional, Any
+from .contracts import EnrichedContext, ExecutionPlan, ExecutionResult
+from .exceptions import CapabilityExecutionException, UserConfirmationRequiredException
+from agents import AgentEngine, AgentTaskRequest, ExecutionContext, AgentState
+
+
+class Orchestrator:
+    """Coordina la ejecución de capacidades e integra el Subsistema de Agentes (ADR-001)."""
+
+    def __init__(self, agent_engine: Optional[AgentEngine] = None, event_bus: Optional[Any] = None):
+        self._agent_engine = agent_engine or AgentEngine()
+        self._event_bus = event_bus
+        self._swarm_orch = None
+        self._dispatcher_sub = None
+        
+        if self._event_bus:
+            from cognition.engine import CognitiveEngine
+            from agents.orchestration import SwarmOrchestrator, AgentDispatcherSubscriber
+            self._swarm_orch = SwarmOrchestrator(self._event_bus, CognitiveEngine())
+            self._dispatcher_sub = AgentDispatcherSubscriber(self._event_bus, self._agent_engine)
+
+    @property
+    def agent_engine(self) -> AgentEngine:
+        return self._agent_engine
+
+    def execute_plan(self, plan: ExecutionPlan, context: EnrichedContext) -> ExecutionResult:
+        from cognition.engine import CognitiveEngine
+        from memory.engine import MemoryEngine
+        from memory.contracts import MemoryQuery
+        
+        try:
+            exec_id = f"exec_{uuid.uuid4().hex[:8]}"
+            
+            # Cognitive Engine Integration (Phase 4)
+            cognitive_engine = getattr(self, "_cognitive_engine", None) or CognitiveEngine()
+            memory_engine = getattr(self, "_memory_engine", None) or MemoryEngine()
+            
+            # Context Preparation & ARB-5 Memory Retrieval (Pre-Loop)
+            memory_snippets = []
+            corr_id = context.session_metadata.get("correlation_id", f"mission_{plan.plan_id}")
+            cause_id = context.session_metadata.get("causation_id", f"task_{plan.plan_id}")
+            
+            query = MemoryQuery(workspace_id=context.workspace_id, query_text=plan.intent, causation_id=cause_id)
+            try:
+                mem_res = memory_engine.query_context(query)
+                if mem_res and mem_res.items:
+                    memory_snippets.extend([it.content for it in mem_res.items])
+            except Exception:
+                pass # Fail-closed: si la memoria falla, continuamos sin ella
+
+            if getattr(context, "active_memory_snippets", None):
+                memory_snippets.extend([str(s.get("content", s)) if isinstance(s, dict) else str(s) for s in context.active_memory_snippets])
+
+            use_swarm = context.session_metadata.get("use_swarm", False) or plan.strategy == "swarm"
+            if use_swarm and getattr(self, "_event_bus", None) and getattr(self, "_swarm_orch", None):
+                swarm_result = self._swarm_orch.execute_swarm(plan, context)
+                
+                output_msg = (
+                    f"Procesado asincronamente por SwarmOrchestrator en Workspace '{context.workspace_id}'."
+                )
+                return ExecutionResult(
+                    execution_id=exec_id,
+                    success=swarm_result.success,
+                    output_text=output_msg,
+                    data={
+                        "plan_id": plan.plan_id,
+                        "success": swarm_result.success,
+                        "agent_report_id": swarm_result.execution_report.report_id if swarm_result and swarm_result.execution_report else None,
+                        "swarm_result": swarm_result.data,
+                        "swarm_summary": swarm_result.summary
+                    }
+                )
+
+            max_steps = 3
+            current_step = 0
+            last_result = None
+
+            while current_step < max_steps:
+                current_step += 1
+
+                # 1. Reasoning
+                target_val = context.session_metadata.get("target") or plan.assigned_target
+                reasoning_context = {"target": target_val, "step": current_step}
+                    
+                reasoning_plan = cognitive_engine.reasoning.execute_reasoning_pipeline(
+                    target_goal=plan.intent.intent_type.name,
+                    context_data=reasoning_context
+                )
+
+                # 2. Agent Execution
+                task_req = AgentTaskRequest(
+                    task_id=cause_id,
+                    mission_id=corr_id,
+                    agent_type=reasoning_plan.selected_hypothesis.target_capability,
+                    objective=reasoning_plan.selected_hypothesis.description,
+                    execution_context=ExecutionContext(
+                        workspace_id=context.workspace_id,
+                        user_id=context.user_id,
+                        active_memory_snippets=memory_snippets
+                    ),
+                    parameters=reasoning_plan.selected_hypothesis.parameters
+                )
+
+                agent_result = self._agent_engine.execute_task(task_req)
+
+                if agent_result.status_name == AgentState.REQUIRES_CONFIRMATION.name:
+                    raise UserConfirmationRequiredException(
+                        message=agent_result.summary or "Acción requiere autorización.",
+                        confirmation_reason=agent_result.confirmation_reason
+                    )
+
+                # 3. Reflection
+                reflection_context = {
+                    "allow_retry": context.session_metadata.get("allow_retry", False)
+                }
+                
+                reflection_report = cognitive_engine.reflection.generate_reflection(
+                    mission_id=corr_id, 
+                    success=agent_result.success, 
+                    execution_steps_count=current_step,
+                    result_data=reflection_context
+                )
+
+                # 4. Cognitive Decision
+                decision = cognitive_engine.evaluate_reflection(reflection_report, current_step, max_steps)
+                
+                last_result = agent_result
+                
+                if decision == "STOP" or decision == "SUCCESS" or decision == "FAILURE":
+                    break
+                elif decision == "RETRY":
+                    continue
+
+            output_msg = (
+                f"Procesado exitosamente por la capacidad '{plan.assigned_target}' "
+                f"en el Workspace '{context.workspace_id}' tras {current_step} pasos cognitivos."
+            )
+
+            return ExecutionResult(
+                execution_id=exec_id,
+                success=last_result.success,
+                output_text=output_msg,
+                data={
+                    "plan_id": plan.plan_id,
+                    "target": reasoning_plan.selected_hypothesis.target_capability,
+                    "steps_completed": current_step,
+                    "success": last_result.success,
+                    "agent_report_id": last_result.execution_report.report_id if last_result and last_result.execution_report else None
+                }
+            )
+
+        except UserConfirmationRequiredException:
+            raise
+        except CapabilityExecutionException:
+            raise
+        except Exception as e:
+            raise CapabilityExecutionException(
+                f"Fallo durante la ejecución coordinada: {str(e)}",
+                details={"plan_id": plan.plan_id}
+            )
+

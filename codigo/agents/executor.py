@@ -1,0 +1,235 @@
+"""
+Gobernador de la Máquina de Estados (AgentExecutor) del Subsistema de Agentes.
+
+Responsabilidades:
+- Controlar las transiciones de estados del agente (AgentState) sin tomar decisiones inteligentes.
+- Construir el ExecutionReport inmutable y devolver el AgentTaskResult.
+
+Dependencias Permitidas:
+- typing y time nativos.
+- .contracts, .exceptions, .state, .step_engine, .tool_registry.
+
+Dependencias Prohibidas:
+- Dependencias con Core, Gateway, Memory, LLMs o razonamientos descontrolados.
+"""
+
+import time
+import uuid
+from typing import Any, Dict, Optional
+from events import SystemEvent, SystemEventBus
+from events.exceptions import EventStorageException, InvalidEventPayloadException
+from .contracts import (
+    AgentTaskRequest,
+    AgentTaskResult,
+    ExecutionReport,
+)
+from .exceptions import (
+    AgentException,
+    AgentPolicyViolation,
+    AgentStepLimitExceeded,
+    AgentWorkspaceViolation,
+)
+from .state import AgentState, ExecutionState
+from .step_engine import StepEngine
+from .tool_registry import ToolRegistry
+from .capabilities.registry import CapabilityRegistry
+from .capabilities.exceptions import UnknownCapabilityException, CapabilityException
+from .capabilities.sandbox import CapabilitySandbox
+
+
+class AgentExecutor:
+    """Maquinaria que gobierna las transiciones de la Máquina de Estados del Agente."""
+
+    def __init__(self, tool_registry: ToolRegistry, capability_registry: Optional[CapabilityRegistry] = None, event_bus: Optional[SystemEventBus] = None):
+        self._tool_registry = tool_registry
+        self._capability_registry = capability_registry or CapabilityRegistry()
+        self._event_bus = event_bus
+        self._step_engine = StepEngine(tool_registry, event_bus)
+
+    def _publish_event(self, event_type: str, correlation_id: str, causation_id: Optional[str], payload: Dict[str, Any], workspace_id: str) -> Optional[SystemEvent]:
+        if self._event_bus:
+            event = SystemEvent(
+                event_id=f"evt_{uuid.uuid4().hex[:8]}",
+                timestamp=time.time(),
+                correlation_id=correlation_id,
+                causation_id=causation_id,
+                aggregate_id="agent",
+                aggregate_type="AgentExecutor",
+                event_type=event_type,
+                payload=payload,
+                metadata={},
+                workspace_id=workspace_id
+            )
+            self._event_bus.publish(event)
+            return event
+        return None
+
+    def run_execution_cycle(
+        self,
+        request: AgentTaskRequest,
+        default_tool_id: Optional[str] = None,
+        default_parameters: Optional[Dict[str, Any]] = None
+    ) -> AgentTaskResult:
+        """Gobierna el ciclo completo de estados del agente."""
+        start_time = time.time()
+        current_state = AgentState.IDLE
+        exec_state = ExecutionState(task_id=request.task_id)
+
+        try:
+            current_cause = request.task_id
+            # 1. IDLE -> READY
+            current_state = AgentState.READY
+
+            # 2. READY -> VALIDATING_AUTHORITY
+            current_state = AgentState.VALIDATING_AUTHORITY
+            self._step_engine.validate_context(request)
+
+            # 3. VALIDATING_AUTHORITY -> PLANNING
+            current_state = AgentState.PLANNING
+            evt = self._publish_event("AgentPlanningStarted", correlation_id=request.mission_id, causation_id=current_cause, payload={"agent_type": request.agent_type}, workspace_id=request.execution_context.workspace_id)
+            if evt: current_cause = evt.event_id
+
+            # 4. PLANNING -> EXECUTING
+            current_state = AgentState.EXECUTING
+            evt = self._publish_event("AgentExecutionStarted", correlation_id=request.mission_id, causation_id=current_cause, payload={"objective": request.objective}, workspace_id=request.execution_context.workspace_id)
+            if evt: current_cause = evt.event_id
+
+            # Si hay herramienta por defecto (Legacy behavior para tests pre-3B)
+            if default_tool_id:
+                current_state = AgentState.VALIDATING_POLICY
+                current_state = AgentState.WAITING_TOOL
+
+                step_res, exec_state = self._step_engine.execute_step(
+                    request=request,
+                    state=exec_state,
+                    tool_id=default_tool_id,
+                    parameters=default_parameters or {}
+                )
+
+                current_state = AgentState.VALIDATING_RESULT
+                cap_output = f"Tarea '{request.objective}' completada exitosamente."
+            else:
+                # Resolve Capability
+                try:
+                    capability = self._capability_registry.resolve(request.agent_type)
+                except UnknownCapabilityException as e:
+                    raise AgentException(str(e))
+                
+                if capability:
+                    sandbox = CapabilitySandbox(timeout_seconds=5.0)
+                    evt = self._publish_event("CapabilityExecutionStarted", correlation_id=request.mission_id, causation_id=current_cause, payload={"capability_name": capability.capability_name}, workspace_id=request.execution_context.workspace_id)
+                    
+                    cap_result = sandbox.execute_in_sandbox(capability, request)
+                    
+                    if not cap_result.success:
+                        self._publish_event("CapabilityExecutionFailed", correlation_id=request.mission_id, causation_id=evt.event_id if evt else current_cause, payload={"error": cap_result.error_message}, workspace_id=request.execution_context.workspace_id)
+                        raise AgentException(cap_result.error_message or "Fallo en sandbox.")
+                        
+                    self._publish_event("CapabilityExecutionCompleted", correlation_id=request.mission_id, causation_id=evt.event_id if evt else current_cause, payload={"success": True}, workspace_id=request.execution_context.workspace_id)
+                    cap_output = cap_result.output_text
+
+            # Transición final exitosa
+            current_state = AgentState.SUCCESS
+            total_time = time.time() - start_time
+            self._publish_event("AgentCompleted", correlation_id=request.mission_id, causation_id=current_cause, payload={"status": "SUCCESS"}, workspace_id=request.execution_context.workspace_id)
+
+            report = ExecutionReport(
+                report_id=f"rep_{uuid.uuid4().hex[:8]}",
+                task_id=request.task_id,
+                mission_id=request.mission_id,
+                agent_type=request.agent_type,
+                total_steps_executed=len(exec_state.executed_steps),
+                steps_history=exec_state.executed_steps.copy(),
+                tools_used=exec_state.tools_called_names.copy(),
+                final_output=cap_output,
+                total_execution_time=total_time,
+                timestamp=time.time()
+            )
+
+            return AgentTaskResult(
+                task_id=request.task_id,
+                mission_id=request.mission_id,
+                success=True,
+                status_name=current_state.name,
+                execution_report=report,
+                summary=report.final_output,
+                data={"steps_count": report.total_steps_executed}
+            )
+
+        except AgentPolicyViolation as e:
+            current_state = AgentState.REQUIRES_CONFIRMATION
+            total_time = time.time() - start_time
+            self._publish_event("AgentRequiresConfirmation", correlation_id=request.mission_id, causation_id=current_cause if current_cause else request.task_id, payload={"reason": e.message}, workspace_id=request.execution_context.workspace_id)
+            report = ExecutionReport(
+                report_id=f"rep_{uuid.uuid4().hex[:8]}",
+                task_id=request.task_id,
+                mission_id=request.mission_id,
+                agent_type=request.agent_type,
+                total_steps_executed=len(exec_state.executed_steps),
+                steps_history=exec_state.executed_steps.copy(),
+                tools_used=exec_state.tools_called_names.copy(),
+                final_output=e.message,
+                total_execution_time=total_time,
+                timestamp=time.time()
+            )
+            return AgentTaskResult(
+                task_id=request.task_id,
+                mission_id=request.mission_id,
+                success=False,
+                status_name=current_state.name,
+                execution_report=report,
+                summary=e.message,
+                confirmation_reason=e.message,
+                error_message=e.message
+            )
+
+        except AgentException as e:
+            current_state = AgentState.FAILED
+            total_time = time.time() - start_time
+            self._publish_event("AgentFailed", correlation_id=request.mission_id, causation_id=current_cause if current_cause else request.task_id, payload={"error": e.message}, workspace_id=request.execution_context.workspace_id)
+            report = ExecutionReport(
+                report_id=f"rep_{uuid.uuid4().hex[:8]}",
+                task_id=request.task_id,
+                mission_id=request.mission_id,
+                agent_type=request.agent_type,
+                total_steps_executed=len(exec_state.executed_steps),
+                steps_history=exec_state.executed_steps.copy(),
+                tools_used=exec_state.tools_called_names.copy(),
+                final_output=f"Error en ejecución: {e.message}",
+                total_execution_time=total_time,
+                timestamp=time.time()
+            )
+            return AgentTaskResult(
+                task_id=request.task_id,
+                mission_id=request.mission_id,
+                success=False,
+                status_name=current_state.name,
+                execution_report=report,
+                summary=f"Fallo en ejecución: {e.message}",
+                error_message=e.message
+            )
+        except (EventStorageException, InvalidEventPayloadException) as e:
+            current_state = AgentState.FAILED
+            total_time = time.time() - start_time
+            # No podemos publicar evento de fallo porque la infraestructura falló o el payload era inválido
+            report = ExecutionReport(
+                report_id=f"rep_{uuid.uuid4().hex[:8]}",
+                task_id=request.task_id,
+                mission_id=request.mission_id,
+                agent_type=request.agent_type,
+                total_steps_executed=len(exec_state.executed_steps),
+                steps_history=exec_state.executed_steps.copy(),
+                tools_used=exec_state.tools_called_names.copy(),
+                final_output=f"Error catastrófico de infraestructura de eventos: {e}",
+                total_execution_time=total_time,
+                timestamp=time.time()
+            )
+            return AgentTaskResult(
+                task_id=request.task_id,
+                mission_id=request.mission_id,
+                success=False,
+                status_name=current_state.name,
+                execution_report=report,
+                summary=f"Fallo de infraestructura: {e}",
+                error_message=str(e)
+            )
