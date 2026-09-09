@@ -2,26 +2,26 @@ import unittest
 import os
 import time
 from unittest.mock import patch
-from bootstrap.configuration import SystemConfiguration
-from bootstrap.container import DependencyContainer, DependencyContainerException
-from events.persistent_event_store import PersistentEventStore
-from events.event_store import InMemoryEventStore
-from memory.persistent_vector_provider import PersistentVectorProvider
-from adapters.openai_adapter import OpenAIAdapter
+from jarvis.bootstrap.configuration import SystemConfiguration
+from jarvis.bootstrap.container import DependencyContainer, DependencyContainerException
+from jarvis.events.persistent_event_store import PersistentEventStore
+from jarvis.events.event_store import InMemoryEventStore
+from jarvis.memory.persistent_vector_provider import PersistentVectorProvider
+from jarvis.adapters.openai_adapter import OpenAIAdapter
 
 class TestPhase12ProductionWiring(unittest.TestCase):
     def setUp(self):
-        from events.workspace_registry import WorkspaceRegistry
+        from jarvis.events.workspace_registry import WorkspaceRegistry
         WorkspaceRegistry._authorized_workspaces.add('ws1')
     def tearDown(self):
-        from events.workspace_registry import WorkspaceRegistry
+        from jarvis.events.workspace_registry import WorkspaceRegistry
         if 'ws1' in WorkspaceRegistry._authorized_workspaces:
             WorkspaceRegistry._authorized_workspaces.remove('ws1')
     def setUp(self):
-        from events.workspace_registry import WorkspaceRegistry
+        from jarvis.events.workspace_registry import WorkspaceRegistry
         WorkspaceRegistry._authorized_workspaces.add('ws1')
     def tearDown(self):
-        from events.workspace_registry import WorkspaceRegistry
+        from jarvis.events.workspace_registry import WorkspaceRegistry
         if 'ws1' in WorkspaceRegistry._authorized_workspaces:
             WorkspaceRegistry._authorized_workspaces.remove('ws1')
     def test_f12_e_production_di_integration(self):
@@ -81,7 +81,7 @@ class TestPhase12ProductionWiring(unittest.TestCase):
             config = SystemConfiguration.from_env()
             container1 = DependencyContainer.build_default(config)
             
-            from events.contracts import SystemEvent
+            from jarvis.events.contracts import SystemEvent
             import uuid
             evt1 = SystemEvent(
                 event_id=f"evt_{uuid.uuid4().hex[:8]}",

@@ -1,9 +1,9 @@
 import unittest
 from unittest.mock import patch, MagicMock
-from adapters.openai_adapter import OpenAIAdapter
-from adapters.anthropic_adapter import AnthropicAdapter
-from adapters.contracts import LLMRequest
-from memory.embedding import RealEmbeddingProvider
+from jarvis.adapters.openai_adapter import OpenAIAdapter
+from jarvis.adapters.anthropic_adapter import AnthropicAdapter
+from jarvis.adapters.contracts import LLMRequest
+from jarvis.memory.embedding import RealEmbeddingProvider
 import json
 
 class TestPhase11BLLMBoundary(unittest.TestCase):

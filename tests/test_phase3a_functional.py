@@ -10,12 +10,12 @@ codigo_path = Path(__file__).resolve().parent.parent / "codigo"
 if str(codigo_path) not in sys.path:
     sys.path.insert(0, str(codigo_path))
 
-from bootstrap import DependencyContainer
-from runtime.engine import RuntimeEngine
-from events.workspace_registry import WorkspaceRegistry
-from gateway.contracts import InboundChannelRequest
-from core.lifecycle import CoreState
-from core.contracts import CoreRequest
+from jarvis.bootstrap import DependencyContainer
+from jarvis.runtime.engine import RuntimeEngine
+from jarvis.events.workspace_registry import WorkspaceRegistry
+from jarvis.gateway.contracts import InboundChannelRequest
+from jarvis.core.lifecycle import CoreState
+from jarvis.core.contracts import CoreRequest
 
 class TestPhase3AFunctional(unittest.TestCase):
     def setUp(self):
@@ -31,8 +31,8 @@ class TestPhase3AFunctional(unittest.TestCase):
         self.store = self.container.resolve("EventStore")
         
         # INYECCIÓN EXPLÍCITA PARA COMPATIBILIDAD LEGACY
-        from agents.capabilities.base import BaseCapability
-        from agents.capabilities.contracts import CapabilityResult
+        from jarvis.agents.capabilities.base import BaseCapability
+        from jarvis.agents.capabilities.contracts import CapabilityResult
         
         class MockLegacyCapability(BaseCapability):
             def __init__(self, name):
@@ -74,7 +74,7 @@ class TestPhase3AFunctional(unittest.TestCase):
         self.assertEqual(resp.error.code, "WORKSPACE_ACCESS_DENIED")
         
         # Verify no events stored (since store.list will raise exception, we verify the exception)
-        from events.exceptions import WorkspaceAccessDeniedException
+        from jarvis.events.exceptions import WorkspaceAccessDeniedException
         with self.assertRaises(WorkspaceAccessDeniedException):
             self.store.list("invalid_ws")
 

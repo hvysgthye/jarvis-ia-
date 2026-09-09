@@ -12,8 +12,8 @@ codigo_path = Path(__file__).resolve().parent.parent / "codigo"
 if str(codigo_path) not in sys.path:
     sys.path.insert(0, str(codigo_path))
 
-from agents.contracts import AgentTaskRequest, ExecutionContext
-from agents.specialized import (
+from jarvis.agents.contracts import AgentTaskRequest, ExecutionContext
+from jarvis.agents.specialized import (
     AnalysisAgent,
     CodingAgent,
     MemoryAgent,

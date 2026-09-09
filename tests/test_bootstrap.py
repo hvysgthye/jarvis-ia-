@@ -12,16 +12,16 @@ codigo_path = Path(__file__).resolve().parent.parent / "codigo"
 if str(codigo_path) not in sys.path:
     sys.path.insert(0, str(codigo_path))
 
-from bootstrap import (
+from jarvis.bootstrap import (
     DependencyContainer,
     DependencyContainerException,
     Scope,
     SystemConfiguration,
 )
-from core import CoreEngine
-from gateway import GatewayEngine
-from memory import MemoryEngine
-from agents import AgentEngine
+from jarvis.core import CoreEngine
+from jarvis.gateway import GatewayEngine
+from jarvis.memory import MemoryEngine
+from jarvis.agents import AgentEngine
 
 
 class TestBootstrapContainer(unittest.TestCase):

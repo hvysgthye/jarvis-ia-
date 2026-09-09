@@ -12,10 +12,10 @@ codigo_path = Path(__file__).resolve().parent.parent / "codigo"
 if str(codigo_path) not in sys.path:
     sys.path.insert(0, str(codigo_path))
 
-from security import (
+from jarvis.security import (
     AuthenticationManager,
     CredentialStore,
-    EncryptedSecretProvider,
+    EncodedSecretProvider,
     EnvironmentSecretProvider,
     EventSigner,
     IdentityProvider,
@@ -53,7 +53,7 @@ class TestEnterpriseSecurity(unittest.TestCase):
         self.assertFalse(rbac.has_permission(guest_user, "write"))
 
     def test_03_secret_manager(self):
-        encrypted_vault = EncryptedSecretProvider()
+        encrypted_vault = EncodedSecretProvider()
         encrypted_vault.set_secret("OPENAI_KEY", "sk-123456789")
 
         retrieved = encrypted_vault.get_secret("OPENAI_KEY")

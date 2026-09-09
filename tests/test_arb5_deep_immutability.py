@@ -1,6 +1,6 @@
 import unittest
 import time
-from events.contracts import SystemEvent
+from jarvis.events.contracts import SystemEvent
 
 class CustomMutableObject:
     def __init__(self, value):
@@ -8,8 +8,8 @@ class CustomMutableObject:
         
 class TestArb5DeepImmutability(unittest.TestCase):
     def test_h07_deep_immutability_bypass(self):
-        from events.workspace_registry import WorkspaceRegistry
-        from events.exceptions import InvalidEventPayloadException
+        from jarvis.events.workspace_registry import WorkspaceRegistry
+        from jarvis.events.exceptions import InvalidEventPayloadException
         WorkspaceRegistry.register("test_ws")
         mutable_obj = CustomMutableObject("safe")
         mutable_bytes = bytearray(b"safe")

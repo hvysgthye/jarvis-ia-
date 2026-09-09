@@ -12,8 +12,8 @@ codigo_path = Path(__file__).resolve().parent.parent / "codigo"
 if str(codigo_path) not in sys.path:
     sys.path.insert(0, str(codigo_path))
 
-from agents.tool_intelligence import ToolMetrics, ToolRanker
-from agents.tools import ReadFileTool, SearchFilesTool
+from jarvis.agents.tool_intelligence import ToolMetrics, ToolRanker
+from jarvis.agents.tools import ReadFileTool, SearchFilesTool
 
 
 class TestToolIntelligence(unittest.TestCase):

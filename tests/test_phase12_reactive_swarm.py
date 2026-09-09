@@ -1,14 +1,14 @@
 import unittest
 import time
 from unittest.mock import patch
-from bootstrap.configuration import SystemConfiguration
-from bootstrap.container import DependencyContainer
-from core.contracts import ExecutionPlan, EnrichedContext
-from agents import ExecutionContext
+from jarvis.bootstrap.configuration import SystemConfiguration
+from jarvis.bootstrap.container import DependencyContainer
+from jarvis.core.contracts import ExecutionPlan, EnrichedContext
+from jarvis.agents import ExecutionContext
 
 class TestPhase12ReactiveSwarm(unittest.TestCase):
     def setUp(self):
-        from events.workspace_registry import WorkspaceRegistry
+        from jarvis.events.workspace_registry import WorkspaceRegistry
         WorkspaceRegistry._authorized_workspaces.add('ws_swarm')
         config = SystemConfiguration.default()
         self.container = DependencyContainer.build_default(config)
@@ -16,7 +16,7 @@ class TestPhase12ReactiveSwarm(unittest.TestCase):
         self.bus = self.container.resolve("SystemEventBus")
         
         # Test agent that just sleeps
-        from agents import BaseAgent, AgentTaskRequest, AgentTaskResult
+        from jarvis.agents import BaseAgent, AgentTaskRequest, AgentTaskResult
         class SlowAgent(BaseAgent):
             @property
             def agent_type(self) -> str: return "slow_agent"
@@ -24,7 +24,7 @@ class TestPhase12ReactiveSwarm(unittest.TestCase):
             def system_prompt(self) -> str: return "Slow"
             def execute_task(self, req: AgentTaskRequest) -> AgentTaskResult:
                 time.sleep(2.0)
-                from agents import AgentTaskResult, ExecutionReport
+                from jarvis.agents import AgentTaskResult, ExecutionReport
                 return AgentTaskResult(
                     task_id=req.task_id, mission_id=req.mission_id,
                     success=True, status_name="COMPLETED",
@@ -34,7 +34,7 @@ class TestPhase12ReactiveSwarm(unittest.TestCase):
         self.core._orchestrator._agent_engine.register_agent(SlowAgent('slow_agent', 'Slow', 'Slow Agent'))
         
         # Override reasoning to select slow_agent
-        from cognition.contracts import ReasoningPlan, Hypothesis
+        from jarvis.cognition.contracts import ReasoningPlan, Hypothesis
         class MockReasoning:
             def execute_reasoning_pipeline(self, *args, **kwargs):
                 return ReasoningPlan(
@@ -47,7 +47,7 @@ class TestPhase12ReactiveSwarm(unittest.TestCase):
         self.core._orchestrator._swarm_orch.cognitive.reasoning = MockReasoning()
 
     def tearDown(self):
-        from events.workspace_registry import WorkspaceRegistry
+        from jarvis.events.workspace_registry import WorkspaceRegistry
         if 'ws_swarm' in WorkspaceRegistry._authorized_workspaces:
             WorkspaceRegistry._authorized_workspaces.remove('ws_swarm')
         self.bus.stop()

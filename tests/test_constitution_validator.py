@@ -1,6 +1,6 @@
 import unittest
 import os
-from bootstrap.constitution_validator import ConstitutionValidator
+from jarvis.bootstrap.constitution_validator import ConstitutionValidator
 
 class TestConstitutionValidator(unittest.TestCase):
     def setUp(self):

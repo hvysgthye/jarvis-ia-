@@ -1,8 +1,8 @@
 import unittest
-from events.contracts import SystemEvent
-from events.event_store import InMemoryEventStore
-from events.event_bus import SystemEventBus
-from events.subscribers import EventSubscriber
+from jarvis.events.contracts import SystemEvent
+from jarvis.events.event_store import InMemoryEventStore
+from jarvis.events.event_bus import SystemEventBus
+from jarvis.events.subscribers import EventSubscriber
 import time
 
 class DummySubscriber(EventSubscriber):
@@ -18,14 +18,14 @@ class FaultySubscriber(EventSubscriber):
 
 class TestEvents(unittest.TestCase):
     def setUp(self):
-        from events.workspace_registry import WorkspaceRegistry
+        from jarvis.events.workspace_registry import WorkspaceRegistry
         WorkspaceRegistry.register("ws1")
         self.store = InMemoryEventStore()
         self.bus = SystemEventBus(store=self.store)
 
     def tearDown(self):
 
-        from events.workspace_registry import WorkspaceRegistry
+        from jarvis.events.workspace_registry import WorkspaceRegistry
 
         # WorkspaceRegistry.clear()
 

@@ -13,8 +13,8 @@ codigo_path = Path(__file__).resolve().parent.parent / "codigo"
 if str(codigo_path) not in sys.path:
     sys.path.insert(0, str(codigo_path))
 
-from core import CoreEngine, CoreState
-from gateway import (
+from jarvis.core import CoreEngine, CoreState
+from jarvis.gateway import (
     CLIChannelAdapter,
     GatewayEngine,
     GatewayStatus,

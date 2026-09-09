@@ -1,10 +1,10 @@
 import unittest
 import threading
 import time
-from events.contracts import SystemEvent
-from events.event_bus import SystemEventBus
-from events.subscribers import EventSubscriber
-from events.event_store import InMemoryEventStore
+from jarvis.events.contracts import SystemEvent
+from jarvis.events.event_bus import SystemEventBus
+from jarvis.events.subscribers import EventSubscriber
+from jarvis.events.event_store import InMemoryEventStore
 
 class DynamicSubscriber(EventSubscriber):
     def __init__(self, bus, count, name="Dynamic"):

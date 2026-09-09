@@ -2,7 +2,7 @@ import unittest
 import ast
 import tempfile
 import os
-from bootstrap.constitution_validator import ConstitutionValidator, ConstitutionViolationException
+from jarvis.bootstrap.constitution_validator import ConstitutionValidator, ConstitutionViolationException
 
 class TestArb6ConstitutionDynamicBypass(unittest.TestCase):
     def setUp(self):
@@ -20,7 +20,7 @@ class TestArb6ConstitutionDynamicBypass(unittest.TestCase):
         return path
 
     def test_h06_detects_exec_import(self):
-        content = 'exec("import codigo.cognition.engine")\n'
+        content = 'exec("import jarvis.cognition.engine")\n'
         path = self.write_test_file("test_exec.py", content)
         self.validator._violations.clear()
         self.validator._validate_dynamic_imports()

@@ -1,7 +1,7 @@
 import unittest
 import os
 import shutil
-from bootstrap.constitution_validator import ConstitutionValidator, ConstitutionViolationException
+from jarvis.bootstrap.constitution_validator import ConstitutionValidator, ConstitutionViolationException
 
 class TestConstitutionAdversarial(unittest.TestCase):
     def setUp(self):
@@ -20,7 +20,7 @@ class TestConstitutionAdversarial(unittest.TestCase):
         return path
 
     def test_absolute_import_bypass(self):
-        self._write_file("bad_import.py", "import codigo.cognition.reasoning\n")
+        self._write_file("bad_import.py", "import jarvis.cognition.reasoning\n")
         report = self.validator.validate()
         self.assertFalse(report.passed)
         self.assertTrue(any("ADR-010 VIOLATION" in v for v in report.violations))

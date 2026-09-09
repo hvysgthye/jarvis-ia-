@@ -2,10 +2,10 @@ import unittest
 import sys
 import os
 sys.path.insert(0, os.path.abspath('codigo'))
-from events.event_bus import SystemEventBus
-from events.contracts import SystemEvent
+from jarvis.events.event_bus import SystemEventBus
+from jarvis.events.contracts import SystemEvent
 import time
-from events.exceptions import InvalidEventPayloadException
+from jarvis.events.exceptions import InvalidEventPayloadException
 
 class TestArb6EventPoisoning(unittest.TestCase):
     def test_h07_rejects_dunder_keys(self):

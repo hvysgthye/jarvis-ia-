@@ -4,35 +4,30 @@ import json
 import uuid
 from dataclasses import FrozenInstanceError
 
-from memory.engine import MemoryEngine
-from memory.contracts import MemoryType, MemoryQuery
-from events.event_bus import SystemEventBus
-from events.contracts import SystemEvent
-from events import InMemoryEventStore
-from cognition.engine import CognitiveEngine
-from adapters.mock_adapter import MockLLMAdapter
-from adapters.contracts import LLMResponse
-from learning.engine import LearningEngine
-from learning.contracts import Experience, Pattern, Skill
+from jarvis.memory.engine import MemoryEngine
+from jarvis.memory.contracts import MemoryType, MemoryQuery
+from jarvis.events.event_bus import SystemEventBus
+from jarvis.events.contracts import SystemEvent
+from jarvis.events import InMemoryEventStore
+from jarvis.cognition.engine import CognitiveEngine
+from jarvis.adapters.mock_adapter import MockLLMAdapter
+from jarvis.adapters.contracts import LLMResponse
+from jarvis.learning.engine import LearningEngine
+from jarvis.learning.contracts import Experience, Pattern, Skill
 
 class TestPhase10Learning(unittest.TestCase):
 
 
     def setUp(self):
-        from events.workspace_registry import WorkspaceRegistry
-        if "ws_test" not in WorkspaceRegistry._allowed_workspaces:
-            WorkspaceRegistry._allowed_workspaces.add("ws_test")
-        if "ws_other" not in WorkspaceRegistry._allowed_workspaces:
-            WorkspaceRegistry._allowed_workspaces.add("ws_other")
 
-        from events.workspace_registry import WorkspaceRegistry
+        from jarvis.events.workspace_registry import WorkspaceRegistry
         if "ws_test" not in WorkspaceRegistry._authorized_workspaces:
             WorkspaceRegistry._authorized_workspaces.add("ws_test")
         if "ws_other" not in WorkspaceRegistry._authorized_workspaces:
             WorkspaceRegistry._authorized_workspaces.add("ws_other")
 
         self.event_bus = SystemEventBus(InMemoryEventStore())
-        from memory.provider import InMemoryStorageProvider
+        from jarvis.memory.provider import InMemoryStorageProvider
         self.memory_engine = MemoryEngine(provider=InMemoryStorageProvider(), event_bus=self.event_bus)
         self.cognitive_engine = CognitiveEngine()
         
@@ -125,7 +120,7 @@ class TestPhase10Learning(unittest.TestCase):
 
     def test_f10_g_adulterated_experience_rejection(self):
         # Attempt to insert an experience directly via MemoryEngine bypassing lineage/causation
-        from memory.contracts import MemoryItem, LifecycleState
+        from jarvis.memory.contracts import MemoryItem, LifecycleState
         bad_item = MemoryItem(memory_id="bad1", workspace_id="ws_test", memory_type=MemoryType.EPISODIC, content="fake", metadata={})
         self.memory_engine.save_confirmed_item(bad_item)
         # 2 valid ones
@@ -157,7 +152,7 @@ class TestPhase10Learning(unittest.TestCase):
 
     def test_f10_j_out_of_order_determinism(self):
         # Clear memory
-        from memory.provider import InMemoryStorageProvider
+        from jarvis.memory.provider import InMemoryStorageProvider
         self.memory_engine = MemoryEngine(provider=InMemoryStorageProvider(), event_bus=self.event_bus)
         self.learning_engine._memory = self.memory_engine
         
@@ -170,7 +165,7 @@ class TestPhase10Learning(unittest.TestCase):
         pat1_id = res1.items[0].memory_id
         
         # Group 2: arrive C, A, B
-        from memory.provider import InMemoryStorageProvider
+        from jarvis.memory.provider import InMemoryStorageProvider
         self.memory_engine = MemoryEngine(provider=InMemoryStorageProvider(), event_bus=self.event_bus)
         self.learning_engine._memory = self.memory_engine
         

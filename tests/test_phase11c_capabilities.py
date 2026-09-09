@@ -1,10 +1,10 @@
 import unittest
 import time
 from typing import Any, Dict
-from agents.capabilities.sandbox import CapabilitySandbox
-from agents.capabilities.file_read import WorkspaceScopedFileReadCapability
-from agents.capabilities.contracts import CapabilityResult
-from agents.contracts import AgentTaskRequest, ExecutionContext
+from jarvis.agents.capabilities.sandbox import CapabilitySandbox
+from jarvis.agents.capabilities.file_read import WorkspaceScopedFileReadCapability
+from jarvis.agents.capabilities.contracts import CapabilityResult
+from jarvis.agents.contracts import AgentTaskRequest, ExecutionContext
 
 class TestPhase11CCapabilities(unittest.TestCase):
     def test_c1_c5_sandbox_fail_closed_and_timeout(self):

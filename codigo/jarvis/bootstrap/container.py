@@ -1,0 +1,132 @@
+"""
+Contenedor IoC y de Inyección de Dependencias (DependencyContainer).
+
+Responsabilidades:
+- Administrar el ciclo de vida SINGLETON vs TRANSIENT.
+- Resolver dependencias en orden topológico estricto y prevenir ciclos.
+- Permitir overrides de proveedores para testing o reemplazo de subsistemas.
+
+Dependencias Permitidas:
+- typing y dict nativos.
+- .configuration, .registry, .providers.
+"""
+
+from typing import Any, Callable, Dict, Optional, Type
+from .configuration import SystemConfiguration
+from .registry import Scope, ServiceRegistration
+from .providers import SystemProviders
+from jarvis.events import InMemoryEventStore, SystemEventBus
+
+
+class DependencyContainerException(Exception):
+    """Excepción para errores de resolución o configuración en el DependencyContainer."""
+    pass
+
+
+class DependencyContainer:
+    """Contenedor de Inyección de Dependencias oficial de JARVIS AI."""
+
+    def __init__(self, config: Optional[SystemConfiguration] = None):
+        self._config = config or SystemConfiguration.default()
+        self._registrations: Dict[str, ServiceRegistration] = {}
+        self._resolving_stack: set = set()
+
+    @property
+    def config(self) -> SystemConfiguration:
+        return self._config
+
+    def register_factory(self, token: str, factory: Callable[..., Any], scope: Scope = Scope.SINGLETON) -> None:
+        """Registra una fábrica de instanciación para un token de servicio."""
+        self._registrations[token] = ServiceRegistration(
+            token=token,
+            factory=factory,
+            scope=scope
+        )
+
+    def register_instance(self, token: str, instance: Any) -> None:
+        """Registra una instancia concreta fija (SINGLETON)."""
+        reg = ServiceRegistration(
+            token=token,
+            factory=lambda *args: instance,
+            scope=Scope.SINGLETON,
+            instance=instance
+        )
+        self._registrations[token] = reg
+
+    def override_provider(self, token: str, factory: Callable[..., Any], scope: Scope = Scope.SINGLETON) -> None:
+        """Reemplaza la especificación de un proveedor (ideal para mocks/tests)."""
+        self.register_factory(token, factory, scope)
+
+    def resolve(self, token: str) -> Any:
+        """Resuelve recursivamente la instancia registrada para un token de servicio."""
+        if token in self._resolving_stack:
+            raise DependencyContainerException(f"Dependencia circular detectada al resolver '{token}'.")
+
+        reg = self._registrations.get(token)
+        if not reg:
+            raise DependencyContainerException(f"Servicio '{token}' no registrado en el contenedor.")
+
+        if reg.scope == Scope.SINGLETON and reg.instance is not None:
+            return reg.instance
+
+        self._resolving_stack.add(token)
+        try:
+            instance = reg.factory(self)
+            if reg.scope == Scope.SINGLETON:
+                from .registry import ServiceRegistration
+                new_reg = ServiceRegistration(
+                    token=reg.token,
+                    factory=reg.factory,
+                    scope=reg.scope,
+                    instance=instance
+                )
+                self._registrations[token] = new_reg
+            return instance
+        finally:
+            self._resolving_stack.remove(token)
+
+    @classmethod
+    def build_default(cls, config: Optional[SystemConfiguration] = None) -> "DependencyContainer":
+        """Construye e inicializa el grafo oficial de dependencias de JARVIS AI."""
+        container = cls(config=config)
+        cfg = container.config
+
+        # 1. Registrar Configuración y EventBus
+        container.register_instance("SystemConfiguration", cfg)
+        cfg.validate_production_readiness()
+        if cfg.infrastructure_mode == 'real':
+            from jarvis.events.persistent_event_store import PersistentEventStore
+            container.register_instance('EventStore', PersistentEventStore(db_path=cfg.db_path))
+        else:
+            container.register_instance('EventStore', InMemoryEventStore())
+        container.register_factory("SystemEventBus", lambda c: SystemEventBus(store=c.resolve("EventStore")), Scope.SINGLETON)
+
+        # 2. Registrar Subsistemas
+        container.register_factory("MemoryEngine", lambda c: SystemProviders.provide_memory_engine(c.resolve("SystemConfiguration"), c.resolve("SystemEventBus")), Scope.SINGLETON)
+        container.register_factory("AgentEngine", lambda c: SystemProviders.provide_agent_engine(c.resolve("SystemConfiguration"), c.resolve("SystemEventBus")), Scope.SINGLETON)
+        container.register_factory("CoreEngine", lambda c: SystemProviders.provide_core_engine(c.resolve("SystemConfiguration"), c.resolve("AgentEngine"), c.resolve("SystemEventBus"), c.resolve("MemoryEngine")), Scope.SINGLETON)
+        
+        # Cognitive & Learning Engine
+        from jarvis.cognition.engine import CognitiveEngine
+        from jarvis.learning.engine import LearningEngine
+        container.register_factory("CognitiveEngine", lambda c: SystemProviders.provide_cognitive_engine(c.resolve("SystemConfiguration")), Scope.SINGLETON)
+        container.register_factory("LearningEngine", lambda c: LearningEngine(c.resolve("SystemEventBus"), c.resolve("MemoryEngine"), c.resolve("CognitiveEngine")), Scope.SINGLETON)
+
+        container.register_factory("GatewayEngine", lambda c: SystemProviders.provide_gateway_engine(c.resolve("SystemConfiguration"), c.resolve("CoreEngine")), Scope.SINGLETON)
+
+        # 3. Inicializar MemorySubscriber y CoreEngine subscriptions
+        from jarvis.memory.subscriber import MemorySubscriber
+        bus = container.resolve("SystemEventBus")
+        mem_sub = MemorySubscriber(container.resolve("MemoryEngine"))
+        bus.subscribe("AgentCompleted", mem_sub)
+        bus.subscribe("MissionCompleted", mem_sub)
+        
+        core_engine = container.resolve("CoreEngine")
+        bus.subscribe("MissionReceived", core_engine)
+
+
+        
+        # Start Learning Engine
+        container.resolve("LearningEngine")
+
+        return container

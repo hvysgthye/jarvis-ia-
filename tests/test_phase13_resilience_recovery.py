@@ -3,22 +3,22 @@ import time
 import uuid
 from fastapi.testclient import TestClient
 
-from codigo.gateway.api import app, get_container
-from codigo.bootstrap.container import DependencyContainer
-from codigo.core.contracts import CoreRequest, CoreStatus
-from codigo.core.engine import CoreEngine
-from codigo.runtime.engine import RuntimeEngine
-from codigo.agents.contracts import AgentTaskRequest, ExecutionContext
-from codigo.agents.capabilities.llm import LLMCapability, DummyLLMClient
-from codigo.resilience.circuit_breaker import CircuitBreaker, CircuitBreakerOpenException
-from codigo.resilience.contracts import CircuitState
-from codigo.resilience.rate_limiter import RateLimiter, RateLimiterExceededException
-from codigo.observability.metrics import MetricsEngine
+from jarvis.gateway.api import app, get_container
+from jarvis.bootstrap.container import DependencyContainer
+from jarvis.core.contracts import CoreRequest, CoreStatus
+from jarvis.core.engine import CoreEngine
+from jarvis.runtime.engine import RuntimeEngine
+from jarvis.agents.contracts import AgentTaskRequest, ExecutionContext
+from jarvis.agents.capabilities.llm import LLMCapability, DummyLLMClient
+from jarvis.resilience.circuit_breaker import CircuitBreaker, CircuitBreakerOpenException
+from jarvis.resilience.contracts import CircuitState
+from jarvis.resilience.rate_limiter import RateLimiter, RateLimiterExceededException
+from jarvis.observability.metrics import MetricsEngine
 
-from events.contracts import SystemEvent
-from events.workspace_registry import WorkspaceRegistry
+from jarvis.events.contracts import SystemEvent
+from jarvis.events.workspace_registry import WorkspaceRegistry
 try:
-    from codigo.events.workspace_registry import WorkspaceRegistry as CodigoWorkspaceRegistry
+    from jarvis.events.workspace_registry import WorkspaceRegistry as CodigoWorkspaceRegistry
 except ImportError:
     CodigoWorkspaceRegistry = WorkspaceRegistry
 

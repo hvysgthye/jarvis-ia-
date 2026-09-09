@@ -1,16 +1,16 @@
 import unittest
-from runtime.engine import RuntimeEngine
-from core.contracts import CoreRequest
+from jarvis.runtime.engine import RuntimeEngine
+from jarvis.core.contracts import CoreRequest
 
 class TestEventIntegration(unittest.TestCase):
     def setUp(self):
-        from events.workspace_registry import WorkspaceRegistry
+        from jarvis.events.workspace_registry import WorkspaceRegistry
         WorkspaceRegistry.register("default")
         self.runtime = RuntimeEngine()
 
     def tearDown(self):
 
-        from events.workspace_registry import WorkspaceRegistry
+        from jarvis.events.workspace_registry import WorkspaceRegistry
 
         WorkspaceRegistry._authorized_workspaces.discard("default")
 

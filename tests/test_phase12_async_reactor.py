@@ -2,9 +2,9 @@ import unittest
 import time
 import uuid
 import threading
-from events.contracts import SystemEvent
-from events.subscribers import EventSubscriber, SubscriberPool
-from events.event_bus import SystemEventBus, EventBusBackpressureException
+from jarvis.events.contracts import SystemEvent
+from jarvis.events.subscribers import EventSubscriber, SubscriberPool
+from jarvis.events.event_bus import SystemEventBus, EventBusBackpressureException
 
 class SlowIOSubscriber(EventSubscriber):
     def __init__(self, delay=2.0):

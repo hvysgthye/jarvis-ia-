@@ -12,7 +12,7 @@ codigo_path = Path(__file__).resolve().parent.parent / "codigo"
 if str(codigo_path) not in sys.path:
     sys.path.insert(0, str(codigo_path))
 
-from agents.cooperation import ConsensusManager, Proposal, Vote
+from jarvis.agents.cooperation import ConsensusManager, Proposal, Vote
 
 
 class TestConsensusManager(unittest.TestCase):

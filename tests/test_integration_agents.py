@@ -13,9 +13,9 @@ codigo_path = Path(__file__).resolve().parent.parent / "codigo"
 if str(codigo_path) not in sys.path:
     sys.path.insert(0, str(codigo_path))
 
-from gateway import GatewayEngine, CLIChannelAdapter
-from core import CoreEngine, CoreStatus, CoreState
-from agents import (
+from jarvis.gateway import GatewayEngine, CLIChannelAdapter
+from jarvis.core import CoreEngine, CoreStatus, CoreState
+from jarvis.agents import (
     AgentEngine,
     AgentTaskRequest,
     AgentTaskResult,
@@ -93,8 +93,8 @@ class TestIntegrationAgentsCoreGateway(unittest.TestCase):
             )
         )
 
-        from agents.capabilities.base import BaseCapability
-        from agents.capabilities.contracts import CapabilityResult
+        from jarvis.agents.capabilities.base import BaseCapability
+        from jarvis.agents.capabilities.contracts import CapabilityResult
         class MockSystemAgent(BaseCapability):
             @property
             def capability_name(self) -> str: return "system_agent"

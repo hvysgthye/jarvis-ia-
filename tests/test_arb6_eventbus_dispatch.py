@@ -1,10 +1,10 @@
 import unittest
 import time
 import threading
-from events.event_bus import SystemEventBus
-from events.event_store import InMemoryEventStore
-from events.subscribers import EventSubscriber
-from events.contracts import SystemEvent
+from jarvis.events.event_bus import SystemEventBus
+from jarvis.events.event_store import InMemoryEventStore
+from jarvis.events.subscribers import EventSubscriber
+from jarvis.events.contracts import SystemEvent
 import uuid
 
 class SlowSubscriber(EventSubscriber):

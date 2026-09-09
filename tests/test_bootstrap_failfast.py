@@ -1,9 +1,9 @@
 import unittest
 import os
 import shutil
-from runtime.engine import RuntimeEngine
-from bootstrap.constitution_validator import ConstitutionViolationException
-from runtime.contracts import RuntimeState
+from jarvis.runtime.engine import RuntimeEngine
+from jarvis.bootstrap.constitution_validator import ConstitutionViolationException
+from jarvis.runtime.contracts import RuntimeState
 
 class TestBootstrapFailFast(unittest.TestCase):
     def setUp(self):
@@ -21,7 +21,7 @@ class TestBootstrapFailFast(unittest.TestCase):
         # Override the base_path temporarily inside RuntimeEngine's bootstrap_and_start
         engine = RuntimeEngine()
         
-        import runtime.engine as rt_engine
+        import jarvis.runtime.engine as rt_engine
         original_init = rt_engine.ConstitutionValidator.__init__
         sandbox_dir = self.temp_dir
         def mocked_init(self, base_path=None):

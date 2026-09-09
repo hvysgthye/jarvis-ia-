@@ -1,14 +1,14 @@
-from events.workspace_registry import WorkspaceRegistry
+from jarvis.events.workspace_registry import WorkspaceRegistry
 import unittest
 import sys
 import os
 sys.path.insert(0, os.path.abspath('codigo'))
-from core.engine import CoreEngine
-from core.contracts import CoreRequest
-from events.event_bus import SystemEventBus
-from events.event_store import InMemoryEventStore
-from events.subscribers import EventSubscriber
-from events.contracts import SystemEvent
+from jarvis.core.engine import CoreEngine
+from jarvis.core.contracts import CoreRequest
+from jarvis.events.event_bus import SystemEventBus
+from jarvis.events.event_store import InMemoryEventStore
+from jarvis.events.subscribers import EventSubscriber
+from jarvis.events.contracts import SystemEvent
 import uuid
 from unittest.mock import MagicMock
 
@@ -21,10 +21,10 @@ class TrackerSubscriber(EventSubscriber):
 
 class TestArb6EventLineage(unittest.TestCase):
     def tearDown(self):
-        from events.workspace_registry import WorkspaceRegistry
+        from jarvis.events.workspace_registry import WorkspaceRegistry
         WorkspaceRegistry._authorized_workspaces.discard("tenant_1")
     def test_h03_causation_chain(self):
-        from events.workspace_registry import WorkspaceRegistry
+        from jarvis.events.workspace_registry import WorkspaceRegistry
         WorkspaceRegistry.register("tenant_1")
         store = InMemoryEventStore()
         bus = SystemEventBus(store=store)
@@ -34,7 +34,7 @@ class TestArb6EventLineage(unittest.TestCase):
         # We need a proper container but since this is CoreEngine, we can just instantiate it with mocks.
         # However, it's easier to mock out the dependencies.
         services = MagicMock()
-        from core.lifecycle import CoreState
+        from jarvis.core.lifecycle import CoreState
         services.lifecycle = MagicMock()
         services.lifecycle.state = CoreState.READY
         services.intent_analyzer = MagicMock()

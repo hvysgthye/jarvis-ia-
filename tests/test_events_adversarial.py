@@ -1,8 +1,8 @@
 import unittest
-from events.contracts import SystemEvent
-from events.event_bus import SystemEventBus, EventStorageException, CRITICAL_EVENTS
-from events.event_store import InMemoryEventStore
-from events.subscribers import EventSubscriber
+from jarvis.events.contracts import SystemEvent
+from jarvis.events.event_bus import SystemEventBus, EventStorageException, CRITICAL_EVENTS
+from jarvis.events.event_store import InMemoryEventStore
+from jarvis.events.subscribers import EventSubscriber
 import time
 
 class FaultySubscriber(EventSubscriber):
@@ -11,12 +11,12 @@ class FaultySubscriber(EventSubscriber):
 
 class TestEventsAdversarial(unittest.TestCase):
     def setUp(self):
-        from events.workspace_registry import WorkspaceRegistry
+        from jarvis.events.workspace_registry import WorkspaceRegistry
         WorkspaceRegistry.register("default")
 
     def tearDown(self):
 
-        from events.workspace_registry import WorkspaceRegistry
+        from jarvis.events.workspace_registry import WorkspaceRegistry
 
         WorkspaceRegistry._authorized_workspaces.discard("default")
 

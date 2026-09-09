@@ -2,15 +2,15 @@ import unittest
 import time
 import uuid
 from typing import Optional
-from events.contracts import SystemEvent
-from events.event_bus import SystemEventBus
-from events.event_store import InMemoryEventStore
-from events.subscribers import EventSubscriber
-from agents.contracts import AgentTaskRequest, ExecutionContext
-from agents.executor import AgentExecutor
-from agents.tool_registry import ToolRegistry
-from memory.engine import MemoryEngine
-from memory.contracts import MemoryQuery
+from jarvis.events.contracts import SystemEvent
+from jarvis.events.event_bus import SystemEventBus
+from jarvis.events.event_store import InMemoryEventStore
+from jarvis.events.subscribers import EventSubscriber
+from jarvis.agents.contracts import AgentTaskRequest, ExecutionContext
+from jarvis.agents.executor import AgentExecutor
+from jarvis.agents.tool_registry import ToolRegistry
+from jarvis.memory.engine import MemoryEngine
+from jarvis.memory.contracts import MemoryQuery
 
 class DummySubscriber(EventSubscriber):
     def __init__(self):
@@ -20,7 +20,7 @@ class DummySubscriber(EventSubscriber):
 
 class TestArb5CausationWorkspace(unittest.TestCase):
     def setUp(self):
-        from events.workspace_registry import WorkspaceRegistry
+        from jarvis.events.workspace_registry import WorkspaceRegistry
         WorkspaceRegistry.register("Workspace-Z")
         WorkspaceRegistry.register("Workspace-Mem")
         self.store = InMemoryEventStore()
@@ -37,7 +37,7 @@ class TestArb5CausationWorkspace(unittest.TestCase):
 
     def tearDown(self):
 
-        from events.workspace_registry import WorkspaceRegistry
+        from jarvis.events.workspace_registry import WorkspaceRegistry
 
         # WorkspaceRegistry.clear()
 

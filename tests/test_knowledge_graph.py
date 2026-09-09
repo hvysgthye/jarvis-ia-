@@ -1,5 +1,5 @@
 import unittest
-from memory.longterm import KnowledgeGraphManager
+from jarvis.memory.longterm import KnowledgeGraphManager
 
 class TestKnowledgeGraph(unittest.TestCase):
     def test_01_entities_and_relationships(self):

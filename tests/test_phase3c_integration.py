@@ -11,13 +11,13 @@ codigo_path = Path(__file__).resolve().parent.parent / "codigo"
 if str(codigo_path) not in sys.path:
     sys.path.insert(0, str(codigo_path))
 
-from runtime.engine import RuntimeEngine
-from core.engine import CoreEngine, CoreState
-from gateway.engine import GatewayEngine
-from agents.contracts import AgentTaskRequest, ExecutionContext
-from agents.capabilities.exceptions import UnknownCapabilityException
-from events.workspace_registry import WorkspaceRegistry
-from bootstrap import DependencyContainer
+from jarvis.runtime.engine import RuntimeEngine
+from jarvis.core.engine import CoreEngine, CoreState
+from jarvis.gateway.engine import GatewayEngine
+from jarvis.agents.contracts import AgentTaskRequest, ExecutionContext
+from jarvis.agents.capabilities.exceptions import UnknownCapabilityException
+from jarvis.events.workspace_registry import WorkspaceRegistry
+from jarvis.bootstrap import DependencyContainer
 
 class TestPhase3CIntegration(unittest.TestCase):
     def setUp(self):
@@ -38,7 +38,7 @@ class TestPhase3CIntegration(unittest.TestCase):
         self.container = self.runtime.container
         
         self.agent_engine = self.container.resolve("AgentEngine")
-        from agents.capabilities.obsidian import ObsidianCapability
+        from jarvis.agents.capabilities.obsidian import ObsidianCapability
         
         # El provider lo registra sin args (apunta a /var/jarvis/workspaces).
         # Vamos a sobrescribirlo en el registro para que apunte a self.test_dir.
@@ -48,7 +48,7 @@ class TestPhase3CIntegration(unittest.TestCase):
         self.core = self.container.resolve("CoreEngine")
 
     def tearDown(self):
-        from runtime.engine import RuntimeState
+        from jarvis.runtime.engine import RuntimeState
         if self.runtime.state != RuntimeState.STOPPED:
             self.runtime.shutdown()
         shutil.rmtree(self.test_dir, ignore_errors=True)
@@ -131,7 +131,7 @@ class TestPhase3CIntegration(unittest.TestCase):
     def test_3c_h_capability_failure(self):
         """3C-H — Capability failure -> AgentFailed. Y anti-tautology LLM handler."""
         # Forzar excepción inesperada (Sabotaje temporal del exception handling en el mock)
-        from agents.capabilities.llm import LLMCapability
+        from jarvis.agents.capabilities.llm import LLMCapability
         class SabotageLLM(LLMCapability):
             def execute(self, request):
                 raise RuntimeError("Exception no controlada!")
@@ -190,7 +190,7 @@ class TestPhase3CIntegration(unittest.TestCase):
         """Anti-Tautología de Sandbox: Si saboteamos la validación en Obsidian,
         entonces el Path Traversal debería funcionar silenciosamente y hacer FALLAR
         esta prueba que espera un PermissionError."""
-        from agents.capabilities.obsidian import ObsidianCapability
+        from jarvis.agents.capabilities.obsidian import ObsidianCapability
         
         class SabotagedObsidian(ObsidianCapability):
             def _resolve_safe_path(self, workspace_id, target):

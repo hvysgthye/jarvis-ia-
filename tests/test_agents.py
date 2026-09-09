@@ -14,7 +14,7 @@ codigo_path = Path(__file__).resolve().parent.parent / "codigo"
 if str(codigo_path) not in sys.path:
     sys.path.insert(0, str(codigo_path))
 
-from agents import (
+from jarvis.agents import (
     AgentEngine,
     AgentExecutor,
     AgentTaskRequest,
@@ -117,7 +117,7 @@ class TestAgentsOfficialPhaseI(unittest.TestCase):
 
     def test_03_step_engine_max_steps_limit(self):
         """Verifica que exceder max_steps en el StepEngine lance AgentStepLimitExceeded."""
-        from agents.state import ExecutionState
+        from jarvis.agents.state import ExecutionState
         state = ExecutionState(task_id="task_limit", current_step_index=5)
 
         req = AgentTaskRequest(
@@ -151,8 +151,8 @@ class TestAgentsOfficialPhaseI(unittest.TestCase):
             )
         )
 
-        from agents.capabilities.base import BaseCapability
-        from agents.capabilities.contracts import CapabilityResult
+        from jarvis.agents.capabilities.base import BaseCapability
+        from jarvis.agents.capabilities.contracts import CapabilityResult
         class MockTestAgent(BaseCapability):
             @property
             def capability_name(self) -> str: return "test_agent"

@@ -2,12 +2,12 @@ import unittest
 import time
 import threading
 import uuid
-from events.contracts import SystemEvent
-from events.event_store import InMemoryEventStore
-from events.event_bus import SystemEventBus
-from events.subscribers import EventSubscriber
-from events.exceptions import EventBusBackpressureException
-from events.workspace_registry import WorkspaceRegistry
+from jarvis.events.contracts import SystemEvent
+from jarvis.events.event_store import InMemoryEventStore
+from jarvis.events.event_bus import SystemEventBus
+from jarvis.events.subscribers import EventSubscriber
+from jarvis.events.exceptions import EventBusBackpressureException
+from jarvis.events.workspace_registry import WorkspaceRegistry
 
 class SlowSubscriber(EventSubscriber):
     def __init__(self, delay=0.2):
@@ -58,7 +58,7 @@ class TestPhase6Concurrency(unittest.TestCase):
         """F6-A: Dos subscribers lentos deben poder ejecutarse concurrentemente."""
         sub1 = SlowSubscriber(delay=0.3)
         
-        from events.subscribers import SubscriberPool
+        from jarvis.events.subscribers import SubscriberPool
         class SlowIOSubscriber(SlowSubscriber):
             @property
             def pool_type(self) -> SubscriberPool:

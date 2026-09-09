@@ -2,11 +2,11 @@ import unittest
 import dataclasses
 from unittest.mock import patch, MagicMock
 
-from bootstrap.container import DependencyContainer
-from memory.contracts import MemoryType, MemoryItem, KnowledgeNode, KnowledgeEdge, MemoryQuery
-from core.contracts import CoreRequest
+from jarvis.bootstrap.container import DependencyContainer
+from jarvis.memory.contracts import MemoryType, MemoryItem, KnowledgeNode, KnowledgeEdge, MemoryQuery
+from jarvis.core.contracts import CoreRequest
 
-from events.workspace_registry import WorkspaceRegistry
+from jarvis.events.workspace_registry import WorkspaceRegistry
 
 class TestPhase5Memory(unittest.TestCase):
     def setUp(self):
@@ -75,7 +75,7 @@ class TestPhase5Memory(unittest.TestCase):
 
     # F5-G Event Driven Write
     def test_f5_g_event_driven_write(self):
-        from events.contracts import SystemEvent
+        from jarvis.events.contracts import SystemEvent
         import time
         import uuid
         evt = SystemEvent(
@@ -111,7 +111,7 @@ class TestPhase5Memory(unittest.TestCase):
         self.assertEqual(len(res.items), 0)
 
     # F5-J Persistence Failure
-    @patch('memory.provider.InMemoryStorageProvider.list_by_workspace')
+    @patch('jarvis.memory.provider.InMemoryStorageProvider.list_by_workspace')
     def test_f5_j_persistence_failure(self, mock_list):
         mock_list.side_effect = Exception("Storage offline")
         req = CoreRequest(request_id="r_j", workspace_id="WS_J", user_id="u1", message="haz algo")

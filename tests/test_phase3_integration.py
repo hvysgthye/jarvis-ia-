@@ -13,8 +13,8 @@ codigo_path = Path(__file__).resolve().parent.parent / "codigo"
 if str(codigo_path) not in sys.path:
     sys.path.insert(0, str(codigo_path))
 
-from runtime import RuntimeEngine, RuntimeState
-from security import (
+from jarvis.runtime import RuntimeEngine, RuntimeState
+from jarvis.security import (
     AuthenticationManager,
     CredentialStore,
     EventSigner,
@@ -24,16 +24,16 @@ from security import (
     SessionManager,
     UserIdentity,
 )
-from observability import (
+from jarvis.observability import (
     AlertManager,
     DistributedTracing,
     EnterpriseLogger,
     MetricsEngine,
 )
-from plugins import PluginLoader, PluginManifest, PluginMetadata, PluginRegistry, PluginSignature
-from persistence import BackupManager, MissionPersistenceManager, SnapshotEngine
-from resilience import CircuitBreaker, RateLimiter, RetryEngine
-from performance import MissionScheduler, ToolCache
+from jarvis.plugins import PluginLoader, PluginManifest, PluginMetadata, PluginRegistry, PluginSignature
+from jarvis.persistence import BackupManager, MissionPersistenceManager, SnapshotEngine
+from jarvis.resilience import CircuitBreaker, RateLimiter, RetryEngine
+from jarvis.performance import MissionScheduler, ToolCache
 
 
 class TestPhase3EnterpriseIntegration(unittest.TestCase):

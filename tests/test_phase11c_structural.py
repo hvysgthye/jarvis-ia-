@@ -1,11 +1,11 @@
 import unittest
 import time
 from unittest.mock import patch, MagicMock
-from agents.engine import AgentEngine
-from agents.contracts import AgentTaskRequest, ExecutionContext
-from agents.capabilities.file_read import WorkspaceScopedFileReadCapability
-from events.event_bus import SystemEventBus
-from events.workspace_registry import WorkspaceRegistry
+from jarvis.agents.engine import AgentEngine
+from jarvis.agents.contracts import AgentTaskRequest, ExecutionContext
+from jarvis.agents.capabilities.file_read import WorkspaceScopedFileReadCapability
+from jarvis.events.event_bus import SystemEventBus
+from jarvis.events.workspace_registry import WorkspaceRegistry
 
 class TestPhase11CStructural(unittest.TestCase):
     def setUp(self):
@@ -27,7 +27,7 @@ class TestPhase11CStructural(unittest.TestCase):
         )
         
         events = []
-        from events.subscribers import EventSubscriber
+        from jarvis.events.subscribers import EventSubscriber
         class TestSubscriber(EventSubscriber):
             def handle_event(self, evt):
                 events.append(evt)

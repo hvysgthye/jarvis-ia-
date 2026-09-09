@@ -5,12 +5,12 @@ import time
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 
-from codigo.gateway.api import app, get_container
-from codigo.bootstrap.container import DependencyContainer
-from codigo.events.event_bus import SystemEventBus
-from codigo.core.engine import CoreEngine
+from jarvis.gateway.api import app, get_container
+from jarvis.bootstrap.container import DependencyContainer
+from jarvis.events.event_bus import SystemEventBus
+from jarvis.core.engine import CoreEngine
 
-from events.workspace_registry import WorkspaceRegistry
+from jarvis.events.workspace_registry import WorkspaceRegistry
 
 # Sobrescribimos el container para que use base de datos en memoria para tests
 @pytest.fixture

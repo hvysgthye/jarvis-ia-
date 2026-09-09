@@ -4,12 +4,12 @@ import os
 sys.path.insert(0, os.path.abspath('codigo'))
 import time
 from typing import List, Optional
-from events.contracts import SystemEvent
-from events.event_store import EventStore
-from events.event_bus import SystemEventBus, EventStorageException
-from core.engine import CoreEngine
-from core.services import CoreServices
-from core.contracts import CoreRequest, CoreStatus
+from jarvis.events.contracts import SystemEvent
+from jarvis.events.event_store import EventStore
+from jarvis.events.event_bus import SystemEventBus, EventStorageException
+from jarvis.core.engine import CoreEngine
+from jarvis.core.services import CoreServices
+from jarvis.core.contracts import CoreRequest, CoreStatus
 
 class FailingEventStore(EventStore):
     """EventStore malicioso que siempre falla (simulando disco lleno o red caída)."""
@@ -20,6 +20,11 @@ class FailingEventStore(EventStore):
         return None
 
     def list(self, workspace_id: str) -> List[SystemEvent]:
+        return []
+
+    def check_correlation_exists(self, correlation_id: str) -> bool:
+        return False
+    def get_events_by_correlation(self, correlation_id: str, workspace_id: str):
         return []
 
     def query(self, event_type: str, workspace_id: str) -> List[SystemEvent]:

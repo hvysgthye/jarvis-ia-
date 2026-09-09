@@ -1,11 +1,11 @@
 import unittest
-from events.event_store import InMemoryEventStore
-from events.contracts import SystemEvent
+from jarvis.events.event_store import InMemoryEventStore
+from jarvis.events.contracts import SystemEvent
 import time
 
 class TestArb6WorkspaceSecurity(unittest.TestCase):
     def setUp(self):
-        from events.workspace_registry import WorkspaceRegistry
+        from jarvis.events.workspace_registry import WorkspaceRegistry
         WorkspaceRegistry.register("workspace_A")
         WorkspaceRegistry.register("workspace_B")
         self.store = InMemoryEventStore()
@@ -23,7 +23,7 @@ class TestArb6WorkspaceSecurity(unittest.TestCase):
 
     def tearDown(self):
 
-        from events.workspace_registry import WorkspaceRegistry
+        from jarvis.events.workspace_registry import WorkspaceRegistry
 
         # WorkspaceRegistry.clear()
 
@@ -40,12 +40,12 @@ class TestArb6WorkspaceSecurity(unittest.TestCase):
 
     def test_h01_no_system_global_admin_backdoor(self):
         # Backdoor check: SYSTEM_GLOBAL_ADMIN should NOT get all events
-        from events.exceptions import WorkspaceAccessDeniedException
+        from jarvis.events.exceptions import WorkspaceAccessDeniedException
         with self.assertRaises(WorkspaceAccessDeniedException):
             self.store.list("SYSTEM_GLOBAL_ADMIN")
 
     def test_h01_no_wildcard_backdoor(self):
-        from events.exceptions import WorkspaceAccessDeniedException
+        from jarvis.events.exceptions import WorkspaceAccessDeniedException
         with self.assertRaises(WorkspaceAccessDeniedException):
             self.store.list("*")
         with self.assertRaises(WorkspaceAccessDeniedException):

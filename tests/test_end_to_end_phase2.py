@@ -1,4 +1,4 @@
-from events.workspace_registry import WorkspaceRegistry
+from jarvis.events.workspace_registry import WorkspaceRegistry
 """
 Prueba Extremo a Extremo de la Fase II de JARVIS AI.
 Prioridad 6: Flujo completo Usuario -> Gateway -> Core -> MissionPlanner -> AgentEngine -> Real Tools -> Gateway -> Usuario.
@@ -14,22 +14,22 @@ codigo_path = Path(__file__).resolve().parent.parent / "codigo"
 if str(codigo_path) not in sys.path:
     sys.path.insert(0, str(codigo_path))
 
-from runtime import RuntimeEngine, RuntimeState
-from gateway import CLIChannelAdapter
-from core.mission_planner import MissionPlanner
-from agents.tools import ReadFileTool, WriteFileTool, SearchFilesTool
+from jarvis.runtime import RuntimeEngine, RuntimeState
+from jarvis.gateway import CLIChannelAdapter
+from jarvis.core.mission_planner import MissionPlanner
+from jarvis.agents.tools import ReadFileTool, WriteFileTool, SearchFilesTool
 
 
 class TestEndToEndPhaseII(unittest.TestCase):
 
     def setUp(self):
-        from events.workspace_registry import WorkspaceRegistry
+        from jarvis.events.workspace_registry import WorkspaceRegistry
         WorkspaceRegistry.register("ws_phase2")
         self.runtime = RuntimeEngine()
         self.runtime.bootstrap_and_start()
 
     def tearDown(self):
-        from events.workspace_registry import WorkspaceRegistry
+        from jarvis.events.workspace_registry import WorkspaceRegistry
         WorkspaceRegistry._authorized_workspaces.discard("ws_phase2")
         if self.runtime.state != RuntimeState.STOPPED:
             self.runtime.shutdown()

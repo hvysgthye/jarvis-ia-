@@ -1,7 +1,7 @@
 import unittest
-from events.event_bus import SystemEventBus, EventStorageException
-from events.event_store import EventStore
-from events.contracts import SystemEvent
+from jarvis.events.event_bus import SystemEventBus, EventStorageException
+from jarvis.events.event_store import EventStore
+from jarvis.events.contracts import SystemEvent
 import time
 
 class FailingEventStore(EventStore):
@@ -12,6 +12,11 @@ class FailingEventStore(EventStore):
         return None
 
     def list(self, workspace_id: str):
+        return []
+
+    def check_correlation_exists(self, correlation_id: str) -> bool:
+        return False
+    def get_events_by_correlation(self, correlation_id: str, workspace_id: str):
         return []
 
     def query(self, event_type: str, workspace_id: str):

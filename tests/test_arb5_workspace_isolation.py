@@ -1,11 +1,11 @@
 import unittest
 import time
-from events.contracts import SystemEvent
-from events.event_store import InMemoryEventStore
+from jarvis.events.contracts import SystemEvent
+from jarvis.events.event_store import InMemoryEventStore
 
 class TestArb5WorkspaceIsolation(unittest.TestCase):
     def setUp(self):
-        from events.workspace_registry import WorkspaceRegistry
+        from jarvis.events.workspace_registry import WorkspaceRegistry
         WorkspaceRegistry.register("Workspace-A")
         WorkspaceRegistry.register("Workspace-B")
         WorkspaceRegistry.register("Workspace-C")
@@ -13,7 +13,7 @@ class TestArb5WorkspaceIsolation(unittest.TestCase):
 
     def tearDown(self):
 
-        from events.workspace_registry import WorkspaceRegistry
+        from jarvis.events.workspace_registry import WorkspaceRegistry
 
         # WorkspaceRegistry.clear()
 

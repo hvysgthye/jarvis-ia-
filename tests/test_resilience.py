@@ -12,7 +12,7 @@ codigo_path = Path(__file__).resolve().parent.parent / "codigo"
 if str(codigo_path) not in sys.path:
     sys.path.insert(0, str(codigo_path))
 
-from resilience import (
+from jarvis.resilience import (
     Bulkhead,
     BulkheadFullException,
     ChaosInjectionException,

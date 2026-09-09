@@ -1,19 +1,19 @@
 import unittest
 import time
 from typing import Optional
-from runtime.engine import RuntimeEngine
-from core.engine import CoreEngine, CoreRequest
-from core.lifecycle import CoreState
-from gateway.engine import GatewayEngine
-from gateway.contracts import InboundChannelRequest
-from gateway.cli_adapter import CLIChannelAdapter
-from events.exceptions import WorkspaceAccessDeniedException
-from events.workspace_registry import WorkspaceRegistry
-from agents.capabilities.registry import CapabilityRegistry
-from agents.capabilities.health_check import MissionHealthCheckCapability
-from agents.capabilities.exceptions import UnknownCapabilityException, DuplicateCapabilityException, InvalidCapabilityNameException
-from agents.capabilities.contracts import CapabilityResult
-from agents.contracts import AgentTaskRequest, ExecutionContext
+from jarvis.runtime.engine import RuntimeEngine
+from jarvis.core.engine import CoreEngine, CoreRequest
+from jarvis.core.lifecycle import CoreState
+from jarvis.gateway.engine import GatewayEngine
+from jarvis.gateway.contracts import InboundChannelRequest
+from jarvis.gateway.cli_adapter import CLIChannelAdapter
+from jarvis.events.exceptions import WorkspaceAccessDeniedException
+from jarvis.events.workspace_registry import WorkspaceRegistry
+from jarvis.agents.capabilities.registry import CapabilityRegistry
+from jarvis.agents.capabilities.health_check import MissionHealthCheckCapability
+from jarvis.agents.capabilities.exceptions import UnknownCapabilityException, DuplicateCapabilityException, InvalidCapabilityNameException
+from jarvis.agents.capabilities.contracts import CapabilityResult
+from jarvis.agents.contracts import AgentTaskRequest, ExecutionContext
 
 class DummyCapability(MissionHealthCheckCapability):
     @property
@@ -206,10 +206,10 @@ class TestPhase3BCapabilities(unittest.TestCase):
 
     def test_j_regression_gate_shim_verification(self):
         """Test J: Verifica que el Legacy Shim se active SOLO cuando el CapabilityRegistry está completamente vacío."""
-        from agents.executor import AgentExecutor
-        from agents.capabilities.registry import CapabilityRegistry
+        from jarvis.agents.executor import AgentExecutor
+        from jarvis.agents.capabilities.registry import CapabilityRegistry
         
-        from agents.tool_registry import ToolRegistry
+        from jarvis.agents.tool_registry import ToolRegistry
         empty_registry = CapabilityRegistry()
         executor = AgentExecutor(tool_registry=ToolRegistry(), capability_registry=empty_registry)
         

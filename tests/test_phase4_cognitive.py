@@ -5,16 +5,16 @@ import uuid
 import dataclasses
 from unittest.mock import patch
 
-from bootstrap.providers import SystemProviders
-from bootstrap.configuration import SystemConfiguration
-from events import SystemEventBus
+from jarvis.bootstrap.providers import SystemProviders
+from jarvis.bootstrap.configuration import SystemConfiguration
+from jarvis.events import SystemEventBus
 
-from core.engine import CoreEngine
-from core.contracts import CoreRequest
+from jarvis.core.engine import CoreEngine
+from jarvis.core.contracts import CoreRequest
 
-from agents.contracts import AgentTaskRequest
-from agents.capabilities.contracts import CapabilityResult
-from agents.capabilities.base import BaseCapability
+from jarvis.agents.contracts import AgentTaskRequest
+from jarvis.agents.capabilities.contracts import CapabilityResult
+from jarvis.agents.capabilities.base import BaseCapability
 
 class FakeCapability(BaseCapability):
     def __init__(self, should_fail=False):
@@ -57,7 +57,7 @@ class TestPhase4Cognitive(unittest.TestCase):
         res = self.core.process(req)
         self.assertFalse(res.data.get("success", True))
 
-    @patch('cognition.engine.CognitiveEngine.evaluate_reflection')
+    @patch('jarvis.cognition.engine.CognitiveEngine.evaluate_reflection')
     def test_ph4_b_retry_infinito(self, mock_evaluate):
         mock_evaluate.return_value = "RETRY"
         
@@ -84,7 +84,7 @@ class TestPhase4Cognitive(unittest.TestCase):
         res = self.core.process(req)
         self.assertFalse(res.data.get("success", True))
         
-    @patch('cognition.reasoning.ReasoningEngine.execute_reasoning_pipeline')
+    @patch('jarvis.cognition.reasoning.ReasoningEngine.execute_reasoning_pipeline')
     def test_ph4_e_cognition_no_executes(self, mock_reasoning):
         mock_reasoning.side_effect = RuntimeError("Cognition should not execute capabilities directly")
         
@@ -143,7 +143,7 @@ class TestPhase4Cognitive(unittest.TestCase):
         self.assertEqual(mission_completed.causation_id, mission_accepted.event_id)
 
     def test_ph4_h_immutability(self):
-        from cognition.contracts import ReasoningPlan, Hypothesis
+        from jarvis.cognition.contracts import ReasoningPlan, Hypothesis
         hyp = Hypothesis(hypothesis_id="h1", description="desc", confidence_score=1.0)
         plan = ReasoningPlan(plan_id="p1", selected_hypothesis=hyp, rationale="r", confidence=1.0)
         with self.assertRaises(dataclasses.FrozenInstanceError):

@@ -1,6 +1,6 @@
 import unittest
-from runtime.engine import RuntimeEngine
-from bootstrap.container import DependencyContainer
+from jarvis.runtime.engine import RuntimeEngine
+from jarvis.bootstrap.container import DependencyContainer
 
 class FailingBootstrapContainer(DependencyContainer):
     def resolve(self, dependency_type: type) -> object:

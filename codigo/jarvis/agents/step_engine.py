@@ -1,0 +1,128 @@
+"""
+Motor de Pasos (StepEngine) del Subsistema de Agentes de JARVIS AI.
+
+Responsabilidades:
+- Ejecutar el ciclo constitucional de paso (validación de contrato, contexto, políticas y ejecución de herramienta).
+- Registrar evidencia auditable inmutable de cada paso.
+
+Dependencias Permitidas:
+- typing y time nativos.
+- .contracts, .exceptions, .state, .tool_registry.
+
+Dependencias Prohibidas:
+- Dependencias con Core, Gateway, Memory, LLMs o razonamientos opacos.
+"""
+
+import time
+import uuid
+from typing import Any, Dict, Optional, Tuple
+from jarvis.events import SystemEvent, SystemEventBus
+from .contracts import (
+    AgentTaskRequest,
+    ExecutionContext,
+    StepResult,
+    ToolCall,
+    ToolResult,
+)
+from .exceptions import (
+    AgentAuthorizationError,
+    AgentPolicyViolation,
+    AgentStepLimitExceeded,
+    AgentWorkspaceViolation,
+)
+from .state import ExecutionState
+from .tool_registry import BaseTool, ToolRegistry
+
+
+class StepEngine:
+    """Motor de ejecución auditable paso a paso."""
+
+    def __init__(self, tool_registry: ToolRegistry, event_bus: Optional[SystemEventBus] = None):
+        self._tool_registry = tool_registry
+        self._event_bus = event_bus
+
+    def _publish_event(self, event_type: str, correlation_id: str, causation_id: Optional[str], payload: Dict[str, Any], workspace_id: str):
+        if self._event_bus:
+            event = SystemEvent(
+                event_id=f"evt_{uuid.uuid4().hex[:8]}",
+                timestamp=time.time(),
+                correlation_id=correlation_id,
+                causation_id=causation_id,
+                aggregate_id="step",
+                aggregate_type="StepEngine",
+                event_type=event_type,
+                payload=payload,
+                metadata={},
+                workspace_id=workspace_id
+            )
+            self._event_bus.publish(event)
+
+    def validate_context(self, request: AgentTaskRequest) -> None:
+        """Paso 1 del Ciclo Constitucional: Validar contrato y aislamiento de workspace (ADR-003)."""
+        ctx = request.execution_context
+        if not ctx.workspace_id or not ctx.workspace_id.strip():
+            raise AgentWorkspaceViolation("Workspace ID no especificado en la Task (ADR-003).")
+
+    def validate_policy(self, request: AgentTaskRequest, tool: BaseTool) -> None:
+        """Paso 2 del Ciclo Constitucional: Validar políticas y detección ADR-002."""
+        if tool.requires_confirmation:
+            raise AgentPolicyViolation(
+                f"La herramienta '{tool.name}' requiere autorización previa del usuario (ADR-002).",
+                details={"tool_id": tool.tool_id}
+            )
+
+    def execute_step(
+        self,
+        request: AgentTaskRequest,
+        state: ExecutionState,
+        tool_id: str,
+        parameters: Dict[str, Any]
+    ) -> Tuple[StepResult, ExecutionState]:
+        """Ejecuta un paso constitucional auditable."""
+        timestamp_now = time.time()
+        ctx = request.execution_context
+
+        # 1. Validar límite de pasos (maxSteps)
+        if state.current_step_index >= ctx.max_steps:
+            raise AgentStepLimitExceeded(
+                f"Límite máximo de pasos ({ctx.max_steps}) alcanzado para la Task.",
+                details={"task_id": request.task_id}
+            )
+
+        # 2. Validar contexto y workspace (ADR-003)
+        self.validate_context(request)
+
+        # 3. Validar permisos de herramienta en la Task
+        tool = self._tool_registry.validate_tool_access(tool_id, ctx.permitted_tools)
+
+        # 4. Validar política (ADR-002)
+        self.validate_policy(request, tool)
+
+        self._publish_event("StepStarted", correlation_id=request.task_id, causation_id=request.task_id, payload={"tool_id": tool_id}, workspace_id=ctx.workspace_id)
+
+        # 5. Ejecutar herramienta determinista
+        call_id = f"call_{state.current_step_index + 1}_{tool.tool_id}"
+        tool_call = ToolCall(call_id=call_id, tool_name=tool.name, parameters=parameters)
+        self._publish_event("ToolCalled", correlation_id=request.task_id, causation_id=request.task_id, payload={"tool_name": tool.name}, workspace_id=ctx.workspace_id)
+
+        tool_res = tool.execute(ctx.workspace_id, parameters)
+        if tool_res.success:
+            self._publish_event("ToolSucceeded", correlation_id=request.task_id, causation_id=request.task_id, payload={"tool_name": tool.name}, workspace_id=ctx.workspace_id)
+        else:
+            self._publish_event("ToolFailed", correlation_id=request.task_id, causation_id=request.task_id, payload={"tool_name": tool.name, "error": tool_res.error}, workspace_id=ctx.workspace_id)
+
+        step_res = StepResult(
+            step_index=state.current_step_index + 1,
+            tool_call=tool_call,
+            tool_result=tool_res,
+            thought_summary=f"Ejecutado paso táctico con herramienta '{tool.name}'.",
+            success=tool_res.success,
+            timestamp=timestamp_now
+        )
+
+        # 6. Registrar en estado local
+        new_state = state.add_step_result(step_res)
+        
+        self._publish_event("StepExecuted", correlation_id=request.task_id, causation_id=request.task_id, payload={"success": step_res.success}, workspace_id=ctx.workspace_id)
+
+        return step_res, new_state

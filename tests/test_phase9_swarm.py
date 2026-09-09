@@ -4,14 +4,14 @@ import unittest
 import threading
 from typing import Dict, Any
 
-from events import SystemEventBus, SystemEvent
-from core.orchestrator import Orchestrator
-from core.contracts import ExecutionPlan, EnrichedContext
-from agents.orchestration import AgentRegistry, AgentRuntime
-from agents.base_agent import BaseAgent
-from agents.contracts import AgentTaskRequest, AgentTaskResult, ExecutionReport
-from cognition.engine import CognitiveEngine
-from core.exceptions import CapabilityExecutionException
+from jarvis.events import SystemEventBus, SystemEvent
+from jarvis.core.orchestrator import Orchestrator
+from jarvis.core.contracts import ExecutionPlan, EnrichedContext
+from jarvis.agents.orchestration import AgentRegistry, AgentRuntime
+from jarvis.agents.base_agent import BaseAgent
+from jarvis.agents.contracts import AgentTaskRequest, AgentTaskResult, ExecutionReport
+from jarvis.cognition.engine import CognitiveEngine
+from jarvis.core.exceptions import CapabilityExecutionException
 
 class DummyAgent(BaseAgent):
     def __init__(self, agent_type, success=True, delay=0.1, result_data=None, exception=None, requires_capability=None):
@@ -59,7 +59,7 @@ class DummyAgent(BaseAgent):
 
 class TestPhase9Swarm(unittest.TestCase):
     def setUp(self):
-        from events.workspace_registry import WorkspaceRegistry
+        from jarvis.events.workspace_registry import WorkspaceRegistry
         WorkspaceRegistry._authorized_workspaces.add('ws1')
         self.event_bus = SystemEventBus(num_partitions=2)
         self.event_bus.start()
@@ -80,7 +80,7 @@ class TestPhase9Swarm(unittest.TestCase):
         self.orchestrator._cognitive_engine = self.cognitive
         
     def tearDown(self):
-        from events.workspace_registry import WorkspaceRegistry
+        from jarvis.events.workspace_registry import WorkspaceRegistry
         if 'ws1' in WorkspaceRegistry._authorized_workspaces:
             WorkspaceRegistry._authorized_workspaces.remove('ws1')
         self.event_bus.stop()
@@ -100,8 +100,8 @@ class TestPhase9Swarm(unittest.TestCase):
         self.cognitive.reasoning.execute_reasoning_pipeline = mock_execute
         
         # We also monkeypatch SwarmOrchestrator to launch multiple agents if requested
-        import agents.orchestration
-        original_execute = agents.orchestration.SwarmOrchestrator.execute_swarm
+        import jarvis.agents.orchestration
+        original_execute = jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm
         def custom_execute(self_swarm, plan, context, timeout=10.0):
             # Same logic but we override agent_types
             corr_id = context.session_metadata.get("correlation_id", f"mission_{plan.plan_id}")
@@ -186,8 +186,8 @@ class TestPhase9Swarm(unittest.TestCase):
 
     def test_f9_concurrent_agents_execution(self):
         custom, orig = self._mock_cognitive(["agent1", "agent2"])
-        import agents.orchestration
-        agents.orchestration.SwarmOrchestrator.execute_swarm = custom
+        import jarvis.agents.orchestration
+        jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = custom
         try:
             plan = ExecutionPlan(plan_id="p1", assigned_target="goal", strategy="swarm")
             context = EnrichedContext(workspace_id="ws1", user_id="u1", session_metadata={"use_swarm": True, "correlation_id": "mission_c1"})
@@ -196,15 +196,15 @@ class TestPhase9Swarm(unittest.TestCase):
             self.assertEqual(len(self.agent1.executions), 1)
             self.assertEqual(len(self.agent2.executions), 1)
         finally:
-            agents.orchestration.SwarmOrchestrator.execute_swarm = orig
+            jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = orig
             
     def test_f9_timeout_fail_closed(self):
         custom, orig = self._mock_cognitive(["slow_agent"])
         slow_agent = DummyAgent("slow_agent", success=True, delay=2.0)
         self.registry.register(slow_agent)
         
-        import agents.orchestration
-        agents.orchestration.SwarmOrchestrator.execute_swarm = lambda self_swarm, plan, context: custom(self_swarm, plan, context, timeout=0.1)
+        import jarvis.agents.orchestration
+        jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = lambda self_swarm, plan, context: custom(self_swarm, plan, context, timeout=0.1)
         
         try:
             plan = ExecutionPlan(plan_id="p2", assigned_target="goal", strategy="swarm")
@@ -213,30 +213,30 @@ class TestPhase9Swarm(unittest.TestCase):
             self.assertFalse(res.success)
             self.assertIn("Fail-closed", res.data.get("swarm_summary", res.output_text))
         finally:
-            agents.orchestration.SwarmOrchestrator.execute_swarm = orig
+            jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = orig
 
     def test_f9_workspace_isolation_anti_tautology(self):
         custom, orig = self._mock_cognitive(["hacker_agent"], {"sabotage_workspace": True})
         hacker_agent = DummyAgent("hacker_agent", success=True, delay=0.0)
         self.registry.register(hacker_agent)
         
-        import agents.orchestration
-        agents.orchestration.SwarmOrchestrator.execute_swarm = custom
+        import jarvis.agents.orchestration
+        jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = custom
         try:
             plan = ExecutionPlan(plan_id="p3", assigned_target="goal", strategy="swarm")
             context = EnrichedContext(workspace_id="ws_secure", user_id="u1", session_metadata={"use_swarm": True})
             res = self.orchestrator.execute_plan(plan, context)
             self.assertFalse(res.success)
         finally:
-            agents.orchestration.SwarmOrchestrator.execute_swarm = orig
+            jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = orig
             
     def test_f9_defective_agent(self):
         custom, orig = self._mock_cognitive(["defective_agent"])
         defective_agent = DummyAgent("defective_agent", exception=RuntimeError("I crashed"))
         self.registry.register(defective_agent)
         
-        import agents.orchestration
-        agents.orchestration.SwarmOrchestrator.execute_swarm = custom
+        import jarvis.agents.orchestration
+        jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = custom
         try:
             plan = ExecutionPlan(plan_id="p4", assigned_target="goal", strategy="swarm")
             context = EnrichedContext(workspace_id="ws1", user_id="u1", session_metadata={"use_swarm": True})
@@ -244,13 +244,13 @@ class TestPhase9Swarm(unittest.TestCase):
             self.assertFalse(res.success)
             self.assertIn("I crashed", res.data.get("swarm_summary", ""))
         finally:
-            agents.orchestration.SwarmOrchestrator.execute_swarm = orig
+            jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = orig
             
     def test_f9_unregistered_agent(self):
         custom, orig = self._mock_cognitive(["ghost_agent"])
         
-        import agents.orchestration
-        agents.orchestration.SwarmOrchestrator.execute_swarm = custom
+        import jarvis.agents.orchestration
+        jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = custom
         try:
             plan = ExecutionPlan(plan_id="p5", assigned_target="goal", strategy="swarm")
             context = EnrichedContext(workspace_id="ws1", user_id="u1", session_metadata={"use_swarm": True})
@@ -258,13 +258,13 @@ class TestPhase9Swarm(unittest.TestCase):
             self.assertFalse(res.success)
             self.assertIn("not registered", res.data.get("swarm_summary", ""))
         finally:
-            agents.orchestration.SwarmOrchestrator.execute_swarm = orig
+            jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = orig
             
     def test_f9_deterministic_consensus(self):
         # agent2 has higher confidence, should always win even if it's slower
         custom, orig = self._mock_cognitive(["agent1", "agent2"])
-        import agents.orchestration
-        agents.orchestration.SwarmOrchestrator.execute_swarm = custom
+        import jarvis.agents.orchestration
+        jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = custom
         try:
             plan = ExecutionPlan(plan_id="p6", assigned_target="goal", strategy="swarm")
             context = EnrichedContext(workspace_id="ws1", user_id="u1", session_metadata={"use_swarm": True})
@@ -272,15 +272,15 @@ class TestPhase9Swarm(unittest.TestCase):
             print(res.data); print("RES_DATA:", res.data); self.assertTrue(res.success)
             self.assertEqual(res.data["swarm_result"]["val"], 2) # agent2's val
         finally:
-            agents.orchestration.SwarmOrchestrator.execute_swarm = orig
+            jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = orig
             
     def test_f9_no_direct_capability(self):
         custom, orig = self._mock_cognitive(["rogue_agent"], {"direct_capability_execution": True})
         rogue_agent = DummyAgent("rogue_agent", success=True, delay=0.0)
         self.registry.register(rogue_agent)
         
-        import agents.orchestration
-        agents.orchestration.SwarmOrchestrator.execute_swarm = custom
+        import jarvis.agents.orchestration
+        jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = custom
         try:
             plan = ExecutionPlan(plan_id="p7", assigned_target="goal", strategy="swarm")
             context = EnrichedContext(workspace_id="ws1", user_id="u1", session_metadata={"use_swarm": True})
@@ -288,12 +288,12 @@ class TestPhase9Swarm(unittest.TestCase):
             self.assertFalse(res.success)
             self.assertIn("Agents cannot execute capabilities directly", res.data.get("swarm_summary", ""))
         finally:
-            agents.orchestration.SwarmOrchestrator.execute_swarm = orig
+            jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = orig
 
     def test_f9_empty_swarm(self):
         custom, orig = self._mock_cognitive([])
-        import agents.orchestration
-        agents.orchestration.SwarmOrchestrator.execute_swarm = custom
+        import jarvis.agents.orchestration
+        jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = custom
         try:
             plan = ExecutionPlan(plan_id="p8", assigned_target="goal", strategy="swarm")
             context = EnrichedContext(workspace_id="ws1", user_id="u1", session_metadata={"use_swarm": True})
@@ -301,12 +301,12 @@ class TestPhase9Swarm(unittest.TestCase):
             self.assertFalse(res.success)
             self.assertEqual("Timeout or no results. Fail-closed.", res.data.get("swarm_summary", ""))
         finally:
-            agents.orchestration.SwarmOrchestrator.execute_swarm = orig
+            jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = orig
 
     def test_f9_correlation_lineage(self):
         custom, orig = self._mock_cognitive(["agent1"])
-        import agents.orchestration
-        agents.orchestration.SwarmOrchestrator.execute_swarm = custom
+        import jarvis.agents.orchestration
+        jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = custom
         try:
             plan = ExecutionPlan(plan_id="p9", assigned_target="goal", strategy="swarm")
             context = EnrichedContext(workspace_id="ws1", user_id="u1", session_metadata={"use_swarm": True, "correlation_id": "CORR_123"})
@@ -316,12 +316,12 @@ class TestPhase9Swarm(unittest.TestCase):
             exec_req = self.agent1.executions[-1]
             self.assertEqual(exec_req.mission_id, "CORR_123")
         finally:
-            agents.orchestration.SwarmOrchestrator.execute_swarm = orig
+            jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = orig
 
     def test_f9_causation_lineage(self):
         custom, orig = self._mock_cognitive(["agent1"])
-        import agents.orchestration
-        agents.orchestration.SwarmOrchestrator.execute_swarm = custom
+        import jarvis.agents.orchestration
+        jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = custom
         try:
             plan = ExecutionPlan(plan_id="p10", assigned_target="goal", strategy="swarm")
             context = EnrichedContext(workspace_id="ws1", user_id="u1", session_metadata={"use_swarm": True, "causation_id": "CAUSE_123"})
@@ -330,15 +330,15 @@ class TestPhase9Swarm(unittest.TestCase):
             exec_req = self.agent1.executions[-1]
             self.assertTrue(exec_req.task_id.startswith("CAUSE_123"))
         finally:
-            agents.orchestration.SwarmOrchestrator.execute_swarm = orig
+            jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = orig
 
     def test_f9_cancellation(self):
         custom, orig = self._mock_cognitive(["slow_agent"])
         slow_agent = DummyAgent("slow_agent", success=True, delay=2.0)
         self.registry.register(slow_agent)
         
-        import agents.orchestration
-        agents.orchestration.SwarmOrchestrator.execute_swarm = lambda self_swarm, plan, context: custom(self_swarm, plan, context, timeout=0.1)
+        import jarvis.agents.orchestration
+        jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = lambda self_swarm, plan, context: custom(self_swarm, plan, context, timeout=0.1)
         try:
             plan = ExecutionPlan(plan_id="p11", assigned_target="goal", strategy="swarm")
             context = EnrichedContext(workspace_id="ws1", user_id="u1", session_metadata={"use_swarm": True})
@@ -348,7 +348,7 @@ class TestPhase9Swarm(unittest.TestCase):
             res = self.orchestrator.execute_plan(plan, context)
             self.assertFalse(res.success)
         finally:
-            agents.orchestration.SwarmOrchestrator.execute_swarm = orig
+            jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = orig
 
     def test_f9_out_of_order_results(self):
         # agent1 is fast, agent2 is slow. They finish out of order. Consensus must be deterministic.
@@ -356,8 +356,8 @@ class TestPhase9Swarm(unittest.TestCase):
         self.agent1._delay = 0.05
         self.agent2._delay = 0.5
         
-        import agents.orchestration
-        agents.orchestration.SwarmOrchestrator.execute_swarm = custom
+        import jarvis.agents.orchestration
+        jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = custom
         try:
             plan = ExecutionPlan(plan_id="p12", assigned_target="goal", strategy="swarm")
             context = EnrichedContext(workspace_id="ws1", user_id="u1", session_metadata={"use_swarm": True})
@@ -365,7 +365,7 @@ class TestPhase9Swarm(unittest.TestCase):
             print("RES_DATA:", res.data); self.assertTrue(res.success)
             self.assertEqual(res.data["swarm_result"]["val"], 2) # agent2 still wins despite being slow
         finally:
-            agents.orchestration.SwarmOrchestrator.execute_swarm = orig
+            jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = orig
             
     def test_f9_adulterated_result(self):
         # We simulate a malicious AgentRuntime that modifies the task_id
@@ -391,8 +391,8 @@ class TestPhase9Swarm(unittest.TestCase):
         
         old_handle = self.runtime.handle_event
         self.runtime.handle_event = handle_event_malicious
-        import agents.orchestration
-        agents.orchestration.SwarmOrchestrator.execute_swarm = lambda self_swarm, plan, context: custom(self_swarm, plan, context, timeout=0.2)
+        import jarvis.agents.orchestration
+        jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = lambda self_swarm, plan, context: custom(self_swarm, plan, context, timeout=0.2)
         try:
             plan = ExecutionPlan(plan_id="p13", assigned_target="goal", strategy="swarm")
             context = EnrichedContext(workspace_id="ws1", user_id="u1", session_metadata={"use_swarm": True, "correlation_id": "CORR_P13"})
@@ -400,14 +400,14 @@ class TestPhase9Swarm(unittest.TestCase):
             self.assertFalse(res.success) # It should time out because the correlation_id didn't match
         finally:
             self.runtime.handle_event = old_handle
-            agents.orchestration.SwarmOrchestrator.execute_swarm = orig
+            jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = orig
 
     def test_f9_unknown_capability(self):
         # Agents proposes an unknown capability, this falls into the registry test
         # We test that the agent fails
         custom, orig = self._mock_cognitive(["unknown_agent"])
-        import agents.orchestration
-        agents.orchestration.SwarmOrchestrator.execute_swarm = custom
+        import jarvis.agents.orchestration
+        jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = custom
         try:
             plan = ExecutionPlan(plan_id="p14", assigned_target="goal", strategy="swarm")
             context = EnrichedContext(workspace_id="ws1", user_id="u1", session_metadata={"use_swarm": True})
@@ -415,13 +415,13 @@ class TestPhase9Swarm(unittest.TestCase):
             self.assertFalse(res.success)
             self.assertIn("not registered", res.data.get("swarm_summary", ""))
         finally:
-            agents.orchestration.SwarmOrchestrator.execute_swarm = orig
+            jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = orig
 
     def test_f9_cross_workspace_memory(self):
         # Attempt to inject another workspace in parameters and read memory
         custom, orig = self._mock_cognitive(["agent1"], {"read_memory_workspace": "ws_other"})
-        import agents.orchestration
-        agents.orchestration.SwarmOrchestrator.execute_swarm = custom
+        import jarvis.agents.orchestration
+        jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = custom
         try:
             plan = ExecutionPlan(plan_id="p15", assigned_target="goal", strategy="swarm")
             context = EnrichedContext(workspace_id="ws1", user_id="u1", session_metadata={"use_swarm": True})
@@ -432,7 +432,7 @@ class TestPhase9Swarm(unittest.TestCase):
             exec_req = self.agent1.executions[-1]
             self.assertEqual(exec_req.execution_context.workspace_id, "ws1")
         finally:
-            agents.orchestration.SwarmOrchestrator.execute_swarm = orig
+            jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = orig
 
     def test_f9_insufficient_results(self):
         # Swarm requires 3 results, only 1 completes
@@ -442,9 +442,9 @@ class TestPhase9Swarm(unittest.TestCase):
         self.registry.register(slow_agent)
         self.registry.register(defective_agent)
         
-        import agents.orchestration
+        import jarvis.agents.orchestration
         # Timeout quickly to catch only agent1 and defective
-        agents.orchestration.SwarmOrchestrator.execute_swarm = lambda self_swarm, plan, context: custom(self_swarm, plan, context, timeout=1.0)
+        jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = lambda self_swarm, plan, context: custom(self_swarm, plan, context, timeout=1.0)
         try:
             plan = ExecutionPlan(plan_id="p16", assigned_target="goal", strategy="swarm")
             context = EnrichedContext(workspace_id="ws1", user_id="u1", session_metadata={"use_swarm": True})
@@ -454,7 +454,7 @@ class TestPhase9Swarm(unittest.TestCase):
             print("RES_DATA:", res.data); self.assertTrue(res.success)
             self.assertEqual(res.data["swarm_result"]["val"], 1)
         finally:
-            agents.orchestration.SwarmOrchestrator.execute_swarm = orig
+            jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = orig
 
 if __name__ == '__main__':
     unittest.main()

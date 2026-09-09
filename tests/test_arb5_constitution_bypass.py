@@ -1,7 +1,7 @@
 import unittest
 import os
 import tempfile
-from bootstrap.constitution_validator import ConstitutionValidator
+from jarvis.bootstrap.constitution_validator import ConstitutionValidator
 
 class TestArb5ConstitutionDynamicImport(unittest.TestCase):
     def test_h06_dynamic_import_bypass(self):

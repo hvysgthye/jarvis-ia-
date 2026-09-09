@@ -1,12 +1,12 @@
 import unittest
 import time
-from events.contracts import SystemEvent
-from events.event_bus import SystemEventBus
-from events.event_store import InMemoryEventStore
+from jarvis.events.contracts import SystemEvent
+from jarvis.events.event_bus import SystemEventBus
+from jarvis.events.event_store import InMemoryEventStore
 
 class TestEventIsolation(unittest.TestCase):
     def test_workspace_isolation(self):
-        from events.workspace_registry import WorkspaceRegistry
+        from jarvis.events.workspace_registry import WorkspaceRegistry
         WorkspaceRegistry.register("Workspace-A")
         WorkspaceRegistry.register("Workspace-B")
         store = InMemoryEventStore()

@@ -5,12 +5,12 @@ from fastapi.testclient import TestClient
 from starlette import status
 from starlette.websockets import WebSocketDisconnect
 
-from codigo.gateway.api import app, get_container
-from codigo.bootstrap.container import DependencyContainer
-from events.contracts import SystemEvent
-from events.workspace_registry import WorkspaceRegistry
+from jarvis.gateway.api import app, get_container
+from jarvis.bootstrap.container import DependencyContainer
+from jarvis.events.contracts import SystemEvent
+from jarvis.events.workspace_registry import WorkspaceRegistry
 try:
-    from codigo.events.workspace_registry import WorkspaceRegistry as CodigoWorkspaceRegistry
+    from jarvis.events.workspace_registry import WorkspaceRegistry as CodigoWorkspaceRegistry
 except ImportError:
     CodigoWorkspaceRegistry = WorkspaceRegistry
 

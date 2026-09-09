@@ -2,9 +2,9 @@ import unittest
 import sys
 import os
 sys.path.insert(0, os.path.abspath('codigo'))
-from core.contracts import CoreRequest
-from core.context_manager import ContextManager
-from core.exceptions import ContextResolutionException
+from jarvis.core.contracts import CoreRequest
+from jarvis.core.context_manager import ContextManager
+from jarvis.core.exceptions import ContextResolutionException
 import uuid
 
 class TestArb6CoreDefaults(unittest.TestCase):
@@ -18,7 +18,7 @@ class TestArb6CoreDefaults(unittest.TestCase):
             )
 
     def _get_dummy_intent(self):
-        from core.contracts import ParsedIntent, IntentType
+        from jarvis.core.contracts import ParsedIntent, IntentType
         return ParsedIntent(intent_type=IntentType.QUERY, confidence=1.0, target_capability="test")
 
     def test_h02_context_manager_rejects_none_workspace(self):
