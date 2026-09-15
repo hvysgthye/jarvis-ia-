@@ -2,6 +2,7 @@ from jarvis.agents.base_agent import BaseAgent
 import time
 import uuid
 import threading
+import logging
 from typing import Any
 from jarvis.core.contracts import ExecutionPlan
 from jarvis.agents.contracts import AgentTaskRequest, ExecutionContext, AgentTaskResult, ExecutionReport
@@ -10,6 +11,8 @@ from jarvis.events.event_bus import SystemEventBus
 from jarvis.events.subscribers import EventSubscriber, SubscriberPool
 from jarvis.cognition.engine import CognitiveEngine
 from jarvis.agents.cooperation.consensus import ConsensusManager
+
+_logger = logging.getLogger(__name__)
 
 class SwarmOrchestrator(EventSubscriber):
     """Orquestador de enjambre reactivo (ARB-12-C). Dispara tareas y consolida reactivamente."""
@@ -51,7 +54,7 @@ class SwarmOrchestrator(EventSubscriber):
                 self._resolve_consensus(corr_id, mission_data)
                 
     def _resolve_consensus(self, corr_id: str, mission_data: dict):
-        print('MISSION_DATA:', mission_data)
+        _logger.debug("MISSION_DATA: %s", mission_data)
         base_cause_id = mission_data["base_cause_id"]
         workspace_id = mission_data["workspace_id"]
         

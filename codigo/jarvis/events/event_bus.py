@@ -150,6 +150,16 @@ class SystemEventBus(EventPublisher):
             elif event_type in self._subscribers and subscriber in self._subscribers[event_type]:
                 self._subscribers[event_type].remove(subscriber)
 
+    def get_store(self) -> Optional[EventStore]:
+        """Acceso público controlado al EventStore asociado."""
+        return self._store
+
+    @property
+    def is_running(self) -> bool:
+        """Indica si el bus tiene workers activos."""
+        with self._lock:
+            return bool(self._worker_threads)
+
     def _validate_payload(self, data: Any) -> None:
         """Valida que el payload no contenga dunder keys ni objetos no serializables."""
         from collections.abc import Mapping
@@ -197,20 +207,21 @@ class SystemEventBus(EventPublisher):
         needs_io = any(s.pool_type == SubscriberPool.IO_BOUND or getattr(s.pool_type, 'value', None) == "io_bound" for s in all_subs)
         needs_cpu = any(s.pool_type == SubscriberPool.CPU_BOUND or getattr(s.pool_type, 'value', None) == "cpu_bound" for s in all_subs)
         
-        # ARB-12-B: Rechazo explicito por saturacion (Backpressure per pool)
-        if needs_fast and self._fast_queues[partition_idx].full():
-            raise EventBusBackpressureException(f"EventBus FAST partition {partition_idx} is full. Backpressure aplicada.")
-        if needs_io and self._io_queues[partition_idx].full():
-            raise EventBusBackpressureException(f"EventBus IO_BOUND partition {partition_idx} is full. Backpressure aplicada.")
-        if needs_cpu and self._cpu_queues[partition_idx].full():
-            raise EventBusBackpressureException(f"EventBus CPU_BOUND partition {partition_idx} is full. Backpressure aplicada.")
-        
         if needs_fast:
-            self._fast_queues[partition_idx].put(event, timeout=0.1)
+            try:
+                self._fast_queues[partition_idx].put_nowait(event)
+            except queue.Full:
+                raise EventBusBackpressureException(f"EventBus FAST partition {partition_idx} is full. Backpressure aplicada.")
         if needs_io:
-            self._io_queues[partition_idx].put(event, timeout=0.1)
+            try:
+                self._io_queues[partition_idx].put_nowait(event)
+            except queue.Full:
+                raise EventBusBackpressureException(f"EventBus IO_BOUND partition {partition_idx} is full. Backpressure aplicada.")
         if needs_cpu:
-            self._cpu_queues[partition_idx].put(event, timeout=0.1)
+            try:
+                self._cpu_queues[partition_idx].put_nowait(event)
+            except queue.Full:
+                raise EventBusBackpressureException(f"EventBus CPU_BOUND partition {partition_idx} is full. Backpressure aplicada.")
 
     def _safe_notify(self, subscriber: EventSubscriber, event: SystemEvent) -> None:
         try:

@@ -27,9 +27,12 @@ class SystemProviders:
         if config.infrastructure_mode == 'real':
             from jarvis.memory.persistent_vector_provider import PersistentVectorProvider
             from jarvis.memory.embedding import RealEmbeddingProvider, DeterministicEmbeddingProvider
-            if config.llm_provider in ['openai', 'anthropic']:
+            if config.llm_provider == 'openai':
                 import os
                 embedder = RealEmbeddingProvider(api_key=os.environ.get('OPENAI_API_KEY'))
+            elif config.llm_provider == 'anthropic':
+                # Anthropic no tiene SDK de embeddings incluido; usar determinista como fallback seguro
+                embedder = DeterministicEmbeddingProvider()
             else:
                 embedder = DeterministicEmbeddingProvider()
             provider = PersistentVectorProvider(db_path=config.vector_db_path, embedding_provider=embedder)
@@ -61,8 +64,7 @@ class SystemProviders:
         services = CoreServices.create_default(event_bus=event_bus)
         engine = CoreEngine(services=services)
         # Conectar AgentEngine al Orchestrator del CoreEngine
-        engine._orchestrator._agent_engine = agent_engine
-        engine._orchestrator._memory_engine = memory_engine
+        engine._orchestrator.configure_dependencies(agent_engine, memory_engine)
         return engine
 
     @staticmethod

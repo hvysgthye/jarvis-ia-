@@ -27,7 +27,7 @@ def container():
         core.start()
     # Para tests B/C, nos aseguramos de que el EventBus est activo
     bus = c.resolve("SystemEventBus")
-    if not bus._worker_threads:
+    if not bus.is_running:
         bus.start()
     return c
 
@@ -107,15 +107,7 @@ def test_c_idempotency_concurrent(client):
     
     c = app.dependency_overrides[get_container]()
     store = c.resolve("EventStore")
-    # Buscamos eventos de tipo MissionAccepted para este correlation_id
-    if hasattr(store, "_get_conn"):
-        conn = store._get_conn()
-        cursor = conn.cursor()
-        cursor.execute("SELECT count(*) FROM system_events WHERE correlation_id = ? AND event_type = ?", (correlation_id, "MissionAccepted"))
-        count = cursor.fetchone()[0]
-    else:
-        events = store.query("MissionAccepted", "ws_idemp")
-        count = len([e for e in events if e.correlation_id == correlation_id])
-    
-    print(f"DEBUG EVENTS: {[e.event_id for e in events if e.correlation_id == correlation_id]}")
+    # Usamos la interfaz publica del EventStore para verificar idempotencia
+    events = store.query("MissionAccepted", "ws_idemp")
+    count = len([e for e in events if e.correlation_id == correlation_id])
     assert count == 1, f"Idempotencia fallida: Se registraron {count} misiones en lugar de 1."

@@ -21,9 +21,20 @@ except ImportError:
     from codigo.resilience.rate_limiter import RateLimiter, RateLimiterExceededException
 
 
+import logging
+
+_logger = logging.getLogger(__name__)
+
 app = FastAPI(title="JARVIS API Gateway", version="1.0.0")
 
+
+
 def get_container():
+    # Respetar dependency_overrides de FastAPI para que el middleware y los tests
+    # usen el mismo contenedor que los route handlers.
+    override = app.dependency_overrides.get(get_container)
+    if override is not None:
+        return override()
     if not hasattr(app.state, "container"):
         app.state.container = DependencyContainer.build_default()
     return app.state.container
@@ -58,8 +69,8 @@ class WebSocketMissionSubscriber(EventSubscriber):
                     self.loop.call_soon_threadsafe(self.queue.put_nowait, event)
                 except asyncio.QueueFull:
                     pass
-                except Exception:
-                    pass
+                except Exception as _exc:  # noqa: BLE001
+                    _logger.debug("WebSocket queue push error for mission %s: %s", self.mission_id, _exc)
 
 def serialize_event(event: SystemEvent) -> dict:
     """Serialización determinista de eventos para clientes WebSocket."""
@@ -80,7 +91,7 @@ def serialize_event(event: SystemEvent) -> dict:
 def startup_event():
     c = get_container()
     bus = c.resolve("SystemEventBus")
-    if not bus._worker_threads:
+    if not bus.is_running:
         bus.start()
 
 @app.on_event("shutdown")
@@ -174,6 +185,7 @@ async def websocket_mission_stream(
         return
 
     workspace_id = raw_ws.strip()
+
     container = get_container()
     store = container.resolve("EventStore")
     bus = container.resolve("SystemEventBus")
@@ -229,10 +241,11 @@ async def websocket_mission_stream(
 
     except WebSocketDisconnect:
         pass
-    except Exception:
-        pass
+    except Exception as _exc:  # noqa: BLE001
+        _logger.warning("WebSocket stream error for mission %s: %s", mission_id, _exc)
     finally:
         # 6. Desuscripción limpia garantizada en todo camino de terminación
         bus.unsubscribe("*", subscriber)
+
 
 

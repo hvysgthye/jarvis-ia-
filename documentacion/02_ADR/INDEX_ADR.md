@@ -55,6 +55,9 @@ ADR-006	Arquitectura Preparada para Múltiples Canales de Comunicación	✅ Apro
 ADR-007	Gateway como Punto Único de Entrada	✅ Aprobado	Arquitectura Fundamental
 ADR-008	Construcción Incremental del Sistema	✅ Aprobado	Desarrollo y Evolución
 ADR-009	Consejo de Arquitectura y Revisión Técnica	✅ Aprobado	Gobernanza Arquitectónica
+ADR-010	Persistencia de Eventos mediante SQLite y Vectores	✅ Aprobado	Infraestructura y Persistencia
+ADR-011	Arquitectura de Empaquetado y Namespace	✅ Aprobado	Foundation y Packaging
+ADR-012	Autenticación Bearer en capa de transporte HTTP/WS	⏳ Pendiente de Decisión Arquitectónica (No Aprobado)	Seguridad y Gobernanza
 5. Relación entre los ADR
 
 Las decisiones actuales pueden agruparse conceptualmente de la siguiente manera:
@@ -151,7 +154,7 @@ Documentación/02_ADR/
 
 11. Estado actual
 
-A fecha de Julio de 2026, JARVIS AI cuenta con 9 decisiones arquitectónicas oficiales registradas mediante ADR.
+A fecha de Septiembre de 2026, JARVIS AI cuenta con 11 decisiones arquitectónicas oficiales aprobadas y 1 propuesta en estado pendiente de resolución (ADR-012).
 
 Estas decisiones constituyen el conjunto de decisiones formalizadas durante la etapa fundacional y arquitectónica actual del proyecto.
 

@@ -40,12 +40,6 @@ class SystemConfiguration:
         db_path = os.environ.get("JARVIS_DB_PATH", "jarvis_events.db")
         vector_db_path = os.environ.get("JARVIS_VECTOR_DB_PATH", "jarvis_vectors.db")
         
-        # Validacion Fail-Closed ante configuracion inconsistente
-        if infra_mode == "real" and llm_prov == "mock":
-            # Si se exige infra real, no se puede usar mock llm (o viceversa segun politicas, aunque puede ser util testear)
-            # Para cumplir: "Adaptadores LLM reales unicamente cuando la configuracion lo autorice"
-            pass
-            
         return cls(
             environment=env,
             infrastructure_mode=infra_mode,
@@ -57,6 +51,12 @@ class SystemConfiguration:
     def validate_production_readiness(self):
         """Verifica que si estamos en produccion, esten todas las keys necesarias."""
         if self.infrastructure_mode == "real":
+            if self.environment == "production" and self.llm_provider == "mock":
+                raise ValueError(
+                    "Configuracion inconsistente: JARVIS_INFRA_MODE=real en ambiente 'production' "
+                    "no es compatible con JARVIS_LLM_PROVIDER=mock. "
+                    "Use JARVIS_INFRA_MODE=mock para pruebas locales."
+                )
             if self.llm_provider == "openai" and not os.environ.get("OPENAI_API_KEY"):
                 raise ValueError("OPENAI_API_KEY missing for real infrastructure")
             if self.llm_provider == "anthropic" and not os.environ.get("ANTHROPIC_API_KEY"):

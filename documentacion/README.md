@@ -32,20 +32,25 @@ Por ello, el recorrido recomendado comienza por la documentación oficial.
 
 **Fase del proyecto**
 
-> **Fase 0 — Diseño, arquitectura y documentación**
+> **Fase 13+ — Sistema operativo con hardening activo**
 
-Actualmente el esfuerzo principal está enfocado en diseñar correctamente el sistema antes de iniciar su desarrollo completo.
+JARVIS AI cuenta con un sistema funcional, probado y en proceso continuo de hardening.
 
-Esto incluye:
+Capacidades implementadas y verificadas:
 
-- Arquitectura general.
-- Organización del proyecto.
-- Principios de ingeniería.
-- Documentación oficial.
-- Registro de decisiones mediante ADR.
-- Definición de metodologías de trabajo.
+- API REST + WebSocket (FastAPI) con rate limiting por workspace y aislamiento multi-tenant.
+- EventBus reactivo con pools FAST/IO_BOUND/CPU_BOUND, backpressure atómica y FIFO garantizado.
+- Persistencia SQLite con WAL y aislamiento estricto por workspace.
+- MemoryEngine con vector embeddings y búsqueda semántica.
+- AgentEngine con swarm orquestado (LLM, OS, Obsidian, File, Health).
+- CircuitBreaker, RateLimiter y Bulkhead para resiliencia en fronteras de subsistemas.
+- Recuperación determinista de misiones tras fallo (crash recovery, ARB-13 Fase F).
+- **Baseline Certificado (ARB-1 a ARB-13): 321 tests, 0 fallos.**
+- **Suite de pruebas actual: 332 tests, 0 fallos.**
+- Pipeline de CI/CD con GitHub Actions.
+- Autenticación Bearer (ADR-012) implementada experimentalmente / pendiente de decisión arquitectónica formal.
 
-La implementación llegará después.
+> Las decisiones arquitectónicas aprobadas están registradas en el índice ADR (ADR-001 a ADR-011). ADR-012 permanece en revisión.
 
 ---
 
@@ -80,18 +85,13 @@ Conforme evolucione el proyecto, JARVIS AI incorporará nuevas capacidades mante
 
 El repositorio está organizado para separar claramente la documentación, la arquitectura y el código fuente.
 
-Su estructura evolucionará conforme avance el proyecto, pero siempre conservará una organización consistente y fácil de mantener.
-
-La documentación constituye el núcleo del conocimiento del proyecto y debe consultarse antes de realizar cualquier modificación.
-**JARVIS IA/**
-
-Código/
-
-Documentación/
-
-Recursos/
-
-Pruebas/
+```
+JARVIS IA/
+├── codigo/jarvis/     ← Código fuente del sistema (namespace unificado)
+├── documentacion/     ← Documentación oficial (ADRs, planos, manuales)
+├── tests/             ← Suite de pruebas (321 tests, 0 fallos)
+└── pyproject.toml     ← Configuración de empaquetado y herramientas
+```
 
 ---
 
@@ -101,14 +101,15 @@ Para comprender correctamente JARVIS AI se recomienda seguir el siguiente orden 
 
 1. **README.md** *(este documento)*
 2. **PROY-001 — Contexto del Proyecto**
-3. **PROY-002 — Arquitectura General. proximamente**
-4. **Constitución del Proyecto**
-5. **Índice de ADR**
-6. **ADR individuales**
-7. **Documentación técnica específica**
-8. **Código fuente**
+3. **Constitución del Proyecto (CONST-001)**
+4. **Índice de ADR** (ADR-001 a ADR-012)
+5. **ADR individuales** (decisiones arquitectónicas vigentes)
+6. **Documentación técnica específica** (planos, manuales)
+7. **Código fuente** (`codigo/jarvis/`)
+8. **Suite de pruebas** (`tests/` — 321 tests documentan el comportamiento esperado)
 
 Este recorrido permite entender primero el propósito del proyecto y posteriormente los detalles técnicos.
+
 
 ---
 

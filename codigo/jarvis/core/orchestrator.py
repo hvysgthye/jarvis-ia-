@@ -166,3 +166,8 @@ class Orchestrator:
                 details={"plan_id": plan.plan_id}
             )
 
+    def configure_dependencies(self, agent_engine, memory_engine) -> None:
+        """Inyecta dependencias de AgentEngine y MemoryEngine sin exponer atributos privados."""
+        self._agent_engine = agent_engine
+        self._memory_engine = memory_engine
+

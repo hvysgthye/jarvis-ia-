@@ -268,10 +268,10 @@ class CoreEngine(EventSubscriber):
         if not WorkspaceRegistry.is_authorized(workspace_id):
             raise WorkspaceAccessDeniedException(f"WORKSPACE ACCESS DENIED: '{workspace_id}' no está autorizado.")
 
-        if not self._event_bus or not getattr(self._event_bus, "_store", None):
+        if not self._event_bus or not self._event_bus.get_store():
             return {"workspace_id": workspace_id, "recovered": [], "skipped": [], "total_evaluated": 0}
 
-        store = self._event_bus._store
+        store = self._event_bus.get_store()
         events = store.list(workspace_id)
 
         # Agrupar eventos por correlation_id (misión)
