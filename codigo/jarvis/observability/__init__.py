@@ -4,9 +4,9 @@ Fase III — Programa B.
 """
 
 from .contracts import LogLevel, TraceContext, MetricEntry, LogEntry, Alert
-from .metrics import MetricsEngine
+from .metrics import MetricsEngine, SQLiteMetricsEngine
 from .tracing import DistributedTracing
-from .logger import EnterpriseLogger
+from .logger import EnterpriseLogger, SQLiteLogger
 from .alerts import AlertManager
 
 __all__ = [
@@ -16,7 +16,9 @@ __all__ = [
     "LogEntry",
     "Alert",
     "MetricsEngine",
+    "SQLiteMetricsEngine",
     "DistributedTracing",
     "EnterpriseLogger",
+    "SQLiteLogger",
     "AlertManager",
 ]

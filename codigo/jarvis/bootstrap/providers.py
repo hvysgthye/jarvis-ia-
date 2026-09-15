@@ -60,11 +60,13 @@ class SystemProviders:
         return engine
 
     @staticmethod
-    def provide_core_engine(config: SystemConfiguration, agent_engine: AgentEngine, event_bus: Optional[SystemEventBus] = None, memory_engine=None) -> CoreEngine:
+    def provide_core_engine(config: SystemConfiguration, agent_engine: AgentEngine, event_bus: Optional[SystemEventBus] = None, memory_engine=None, logger=None, metrics_engine=None) -> CoreEngine:
         services = CoreServices.create_default(event_bus=event_bus)
         engine = CoreEngine(services=services)
+        engine._logger_ext = logger
+        engine._metrics_ext = metrics_engine
         # Conectar AgentEngine al Orchestrator del CoreEngine
-        engine._orchestrator.configure_dependencies(agent_engine, memory_engine)
+        engine._orchestrator.configure_dependencies(agent_engine, memory_engine, logger=logger, metrics_engine=metrics_engine)
         return engine
 
     @staticmethod

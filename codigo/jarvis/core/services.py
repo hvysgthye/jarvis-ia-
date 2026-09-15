@@ -17,6 +17,8 @@ from .task_router import TaskRouter
 from .orchestrator import Orchestrator
 from .gatekeeper import UserGatekeeper
 from jarvis.events import SystemEventBus
+from jarvis.observability.contracts import TraceContext
+from jarvis.observability.tracing import DistributedTracing
 from typing import Optional
 
 @dataclass(frozen=True)

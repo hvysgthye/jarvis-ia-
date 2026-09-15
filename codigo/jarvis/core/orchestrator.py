@@ -4,6 +4,7 @@ Integrado con el Subsistema de Agentes (Misión 020).
 """
 
 import uuid
+import time
 from typing import Optional
 from typing import Optional, Any
 from .contracts import EnrichedContext, ExecutionPlan, ExecutionResult
@@ -108,7 +109,19 @@ class Orchestrator:
                     parameters=reasoning_plan.selected_hypothesis.parameters
                 )
 
+                trace_ctx = context.session_metadata.get("trace_context")
+                if getattr(self, "_logger_ext", None):
+                    self._logger_ext.info(f"Executing step {current_step}: {reasoning_plan.selected_hypothesis.target_capability}", trace_ctx=trace_ctx)
+                
+                t0 = time.time()
                 agent_result = self._agent_engine.execute_task(task_req)
+                t1 = time.time()
+                
+                if getattr(self, "_metrics_ext", None):
+                    self._metrics_ext.record_metric("agent_execution_time", (t1 - t0) * 1000, "ms", tags={"target": reasoning_plan.selected_hypothesis.target_capability, "step": str(current_step), "trace_id": getattr(trace_ctx, "trace_id", None)})
+
+                if getattr(self, "_logger_ext", None):
+                    self._logger_ext.info(f"Step {current_step} completed with success={agent_result.success}", trace_ctx=trace_ctx)
 
                 if agent_result.status_name == AgentState.REQUIRES_CONFIRMATION.name:
                     raise UserConfirmationRequiredException(
@@ -166,8 +179,10 @@ class Orchestrator:
                 details={"plan_id": plan.plan_id}
             )
 
-    def configure_dependencies(self, agent_engine, memory_engine) -> None:
+    def configure_dependencies(self, agent_engine: AgentEngine, memory_engine=None, logger=None, metrics_engine=None) -> None:
         """Inyecta dependencias de AgentEngine y MemoryEngine sin exponer atributos privados."""
         self._agent_engine = agent_engine
         self._memory_engine = memory_engine
+        self._logger_ext = logger
+        self._metrics_ext = metrics_engine
 

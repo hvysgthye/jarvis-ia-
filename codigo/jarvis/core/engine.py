@@ -27,6 +27,8 @@ from .orchestrator import Orchestrator
 from .task_router import TaskRouter
 from .services import CoreServices
 from jarvis.events.subscribers import EventSubscriber, SubscriberPool
+from jarvis.observability.contracts import TraceContext
+from jarvis.observability.tracing import DistributedTracing
 
 
 class CoreEngine(EventSubscriber):
@@ -110,6 +112,10 @@ class CoreEngine(EventSubscriber):
                   else f"req_{uuid.uuid4().hex[:8]}")
         exec_id = f"exec_{uuid.uuid4().hex[:8]}"
 
+        trace_ctx = DistributedTracing.create_trace_context(correlation_id=req_id)
+        if getattr(self, "_logger_ext", None):
+            self._logger_ext.info(f"Processing mission {req_id}", trace_ctx=trace_ctx)
+
         if self._lifecycle.state != CoreState.READY:
             try:
                 self._publish_event("MissionRejected", correlation_id=req_id, causation_id=req_id, payload={"reason": "CORE_NOT_READY"}, workspace_id=request.workspace_id)
@@ -155,6 +161,7 @@ class CoreEngine(EventSubscriber):
             context = self._context_manager.resolve_context(request, intent)
             context.session_metadata["correlation_id"] = req_id
             context.session_metadata["causation_id"] = current_causation
+            context.session_metadata["trace_context"] = trace_ctx
 
             # 3. Enrutamiento a plan de ejecución
             plan = self._task_router.resolve_route(intent, context)

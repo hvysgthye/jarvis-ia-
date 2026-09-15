@@ -91,20 +91,31 @@ class DependencyContainer:
         container = cls(config=config)
         cfg = container.config
 
-        # 1. Registrar Configuración y EventBus
+        # 1. Registrar Configuracion y Observabilidad
         container.register_instance("SystemConfiguration", cfg)
         cfg.validate_production_readiness()
+        
         if cfg.infrastructure_mode == 'real':
             from jarvis.events.persistent_event_store import PersistentEventStore
+            from jarvis.observability.metrics import SQLiteMetricsEngine
+            from jarvis.observability.logger import SQLiteLogger
             container.register_instance('EventStore', PersistentEventStore(db_path=cfg.db_path))
+            container.register_instance('MetricsEngine', SQLiteMetricsEngine(db_path=getattr(cfg, "telemetry_db_path", "telemetry.db")))
+            container.register_instance('Logger', SQLiteLogger(db_path=getattr(cfg, "telemetry_db_path", "telemetry.db")))
         else:
+            from jarvis.events import InMemoryEventStore
+            from jarvis.observability.metrics import MetricsEngine
+            from jarvis.observability.logger import EnterpriseLogger
             container.register_instance('EventStore', InMemoryEventStore())
+            container.register_instance('MetricsEngine', MetricsEngine())
+            container.register_instance('Logger', EnterpriseLogger())
+            
         container.register_factory("SystemEventBus", lambda c: SystemEventBus(store=c.resolve("EventStore")), Scope.SINGLETON)
 
         # 2. Registrar Subsistemas
         container.register_factory("MemoryEngine", lambda c: SystemProviders.provide_memory_engine(c.resolve("SystemConfiguration"), c.resolve("SystemEventBus")), Scope.SINGLETON)
         container.register_factory("AgentEngine", lambda c: SystemProviders.provide_agent_engine(c.resolve("SystemConfiguration"), c.resolve("SystemEventBus")), Scope.SINGLETON)
-        container.register_factory("CoreEngine", lambda c: SystemProviders.provide_core_engine(c.resolve("SystemConfiguration"), c.resolve("AgentEngine"), c.resolve("SystemEventBus"), c.resolve("MemoryEngine")), Scope.SINGLETON)
+        container.register_factory("CoreEngine", lambda c: SystemProviders.provide_core_engine(c.resolve("SystemConfiguration"), c.resolve("AgentEngine"), c.resolve("SystemEventBus"), c.resolve("MemoryEngine"), logger=c.resolve("Logger"), metrics_engine=c.resolve("MetricsEngine")), Scope.SINGLETON)
         
         # Cognitive & Learning Engine
         from jarvis.cognition.engine import CognitiveEngine

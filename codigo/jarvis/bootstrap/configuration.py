@@ -26,6 +26,7 @@ class SystemConfiguration:
     event_bus_enabled: bool = True
     db_path: str = "sqlite.db"
     vector_db_path: str = "vector.db"
+    telemetry_db_path: str = "telemetry.db"
     custom_settings: Dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -39,13 +40,15 @@ class SystemConfiguration:
         llm_prov = os.environ.get("JARVIS_LLM_PROVIDER", "mock")
         db_path = os.environ.get("JARVIS_DB_PATH", "jarvis_events.db")
         vector_db_path = os.environ.get("JARVIS_VECTOR_DB_PATH", "jarvis_vectors.db")
+        telemetry_db_path = os.environ.get("JARVIS_TELEMETRY_DB_PATH", "jarvis_telemetry.db")
         
         return cls(
             environment=env,
             infrastructure_mode=infra_mode,
             llm_provider=llm_prov,
             db_path=db_path,
-            vector_db_path=vector_db_path
+            vector_db_path=vector_db_path,
+            telemetry_db_path=telemetry_db_path
         )
 
     def validate_production_readiness(self):
