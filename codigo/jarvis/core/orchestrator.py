@@ -79,7 +79,7 @@ class Orchestrator:
                 )
 
             max_steps = 3
-            current_step = 0
+            current_step = context.session_metadata.get("start_step", 0)
             last_result = None
 
             while current_step < max_steps:

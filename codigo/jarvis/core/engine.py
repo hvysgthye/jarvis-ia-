@@ -303,14 +303,17 @@ class CoreEngine(EventSubscriber):
             last_event = evts_sorted[-1]
             last_causation = last_event.event_id
 
-            # Extraer intención y metadatos del evento inicial
+            # Extraer intent, metadatos y numero de pasos completados
             intent = ""
             metadata = {}
+            start_step = 0
             for e in evts_sorted:
                 if e.event_type in ("MissionAccepted", "MissionReceived"):
                     payload = dict(e.payload or {})
                     intent = payload.get("intent", intent)
                     metadata = payload.get("metadata", metadata)
+                elif e.event_type == "AgentCompleted":
+                    start_step += 1
 
             # Emitir MissionRecoveryTriggered preservando lineage
             rec_event_id = f"REC_{corr_id}_{uuid.uuid4().hex[:6]}"
@@ -340,6 +343,7 @@ class CoreEngine(EventSubscriber):
             context.session_metadata["correlation_id"] = corr_id
             context.session_metadata["causation_id"] = current_causation
             context.session_metadata["is_recovery"] = True
+            context.session_metadata["start_step"] = start_step
 
             plan = self._task_router.resolve_route(intent_obj, context)
             self._gatekeeper.verify_authorization(plan)
