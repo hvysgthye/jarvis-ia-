@@ -110,18 +110,21 @@ class Orchestrator:
                 )
 
                 trace_ctx = context.session_metadata.get("trace_context")
+                from jarvis.observability.tracing import DistributedTracing
+                span_ctx = DistributedTracing.create_child_span(trace_ctx) if trace_ctx else None
+
                 if getattr(self, "_logger_ext", None):
-                    self._logger_ext.info(f"Executing step {current_step}: {reasoning_plan.selected_hypothesis.target_capability}", trace_ctx=trace_ctx)
+                    self._logger_ext.info(f"Executing step {current_step}: {reasoning_plan.selected_hypothesis.target_capability}", trace_ctx=span_ctx)
                 
                 t0 = time.time()
                 agent_result = self._agent_engine.execute_task(task_req)
                 t1 = time.time()
                 
                 if getattr(self, "_metrics_ext", None):
-                    self._metrics_ext.record_metric("agent_execution_time", (t1 - t0) * 1000, "ms", tags={"target": reasoning_plan.selected_hypothesis.target_capability, "step": str(current_step), "trace_id": getattr(trace_ctx, "trace_id", None)})
+                    self._metrics_ext.record_metric("agent_execution_time", (t1 - t0) * 1000, "ms", tags={"target": reasoning_plan.selected_hypothesis.target_capability, "step": str(current_step), "trace_id": getattr(span_ctx, "trace_id", None), "span_id": getattr(span_ctx, "span_id", None)})
 
                 if getattr(self, "_logger_ext", None):
-                    self._logger_ext.info(f"Step {current_step} completed with success={agent_result.success}", trace_ctx=trace_ctx)
+                    self._logger_ext.info(f"Step {current_step} completed with success={agent_result.success}", trace_ctx=span_ctx)
 
                 if agent_result.status_name == AgentState.REQUIRES_CONFIRMATION.name:
                     raise UserConfirmationRequiredException(
@@ -185,4 +188,10 @@ class Orchestrator:
         self._memory_engine = memory_engine
         self._logger_ext = logger
         self._metrics_ext = metrics_engine
+        if getattr(self, "_swarm_orch", None):
+            self._swarm_orch._logger_ext = logger
+
+    def recover_swarm(self, events) -> None:
+        if getattr(self, "_swarm_orch", None):
+            self._swarm_orch.recover_state(events)
 

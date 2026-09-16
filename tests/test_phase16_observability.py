@@ -39,8 +39,8 @@ def test_telemetry_durability_and_isolation():
     
     # Simular crash destruyendo instancia A
     container_A.resolve("EventStore").close()
-    logger_A._get_conn().close()
-    metrics_A._get_conn().close()
+    logger_A._shutdown()
+    metrics_A._shutdown()
     del logger_A
     del metrics_A
     del container_A
@@ -72,7 +72,7 @@ def test_telemetry_durability_and_isolation():
     
     # Limpieza
     container_B.resolve("EventStore").close()
-    logger_B._get_conn().close()
-    metrics_B._get_conn().close()
+    logger_B._shutdown()
+    metrics_B._shutdown()
     gc.collect()
     temp_dir.cleanup()

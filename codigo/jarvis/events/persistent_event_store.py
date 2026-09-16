@@ -76,6 +76,21 @@ class PersistentEventStore(EventStore):
         except sqlite3.Error as e:
             raise EventStorageException(f"Failed to append event: {e}")
 
+    def persist_security_alert(self, event: SystemEvent) -> None:
+        if event.event_type != 'SecurityAlert':
+            raise ValueError('Only SecurityAlert events are allowed via this bypass.')
+        conn = self._get_conn()
+        try:
+            conn.execute(
+                "INSERT INTO system_events (event_id, workspace_id, causation_id, correlation_id, aggregate_id, aggregate_type, event_type, timestamp, payload, metadata, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (event.event_id, event.workspace_id, event.causation_id, event.correlation_id, event.aggregate_id, event.aggregate_type, event.event_type, event.timestamp, json.dumps(dict(event.payload)), json.dumps(dict(event.metadata)), event.version)
+            )
+        except sqlite3.IntegrityError:
+            from .exceptions import EventAlreadyExistsException
+            raise EventAlreadyExistsException(f"El evento {event.event_id} ya existe en el repositorio persistente.")
+        except sqlite3.Error as e:
+            raise EventStorageException(f"Failed to append security alert: {e}")
+
     def _row_to_event(self, row) -> SystemEvent:
         event_id, workspace_id, causation_id, correlation_id, aggregate_id, aggregate_type, event_type, timestamp, payload, metadata, version = row
         try:

@@ -128,6 +128,12 @@ class DependencyContainer:
         # 3. Inicializar MemorySubscriber y CoreEngine subscriptions
         from jarvis.memory.subscriber import MemorySubscriber
         bus = container.resolve("SystemEventBus")
+        
+        # ARB-18: Governance Engine
+        from jarvis.governance.engine import GovernanceEngine, WorkspaceBoundaryPolicy, ToolExecutionPolicy, ResourceQuotaPolicy
+        gov_engine = GovernanceEngine([WorkspaceBoundaryPolicy(), ToolExecutionPolicy(forbidden_tools=["destroy_data"]), ResourceQuotaPolicy(max_steps_per_mission=30, max_swarm_rounds=15)])
+        bus.set_governance_engine(gov_engine)
+        
         mem_sub = MemorySubscriber(container.resolve("MemoryEngine"))
         bus.subscribe("AgentCompleted", mem_sub)
         bus.subscribe("MissionCompleted", mem_sub)

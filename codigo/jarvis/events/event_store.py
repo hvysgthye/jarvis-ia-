@@ -20,6 +20,10 @@ class EventStore(abc.ABC):
         pass
 
     @abc.abstractmethod
+    def persist_security_alert(self, event: SystemEvent) -> None:
+        pass
+
+    @abc.abstractmethod
     def get(self, event_id: str, workspace_id: Optional[str] = None) -> Optional[SystemEvent]:
         pass
 
@@ -55,6 +59,14 @@ class InMemoryEventStore(EventStore):
             raise WorkspaceAccessDeniedException("WORKSPACE INVALID: Contexto de aislamiento no puede estar vaco o contener solo espacios.")
         if not WorkspaceRegistry.is_authorized(workspace_id):
             raise WorkspaceAccessDeniedException(f"WORKSPACE ACCESS DENIED: Fallback o bypass '{workspace_id}' est estrictamente prohibido. No est en la whitelist.")
+
+    def persist_security_alert(self, event: SystemEvent) -> None:
+        if event.event_type != 'SecurityAlert':
+            raise ValueError('Only SecurityAlert events are allowed via this bypass.')
+        if any(e.event_id == event.event_id for e in self._events):
+            from .exceptions import EventAlreadyExistsException
+            raise EventAlreadyExistsException(f'El evento {event.event_id} ya existe en el repositorio en memoria.')
+        self._events.append(event)
 
     def append(self, event: SystemEvent) -> None:
         """Agrega un evento verificando invariantes."""

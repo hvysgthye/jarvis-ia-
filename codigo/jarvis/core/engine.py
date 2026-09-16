@@ -7,7 +7,12 @@ import time
 import uuid
 from typing import Callable, Optional, Dict, Any
 from jarvis.events import SystemEvent
-from jarvis.events.exceptions import EventStorageException, InvalidEventPayloadException, WorkspaceAccessDeniedException
+from jarvis.events.exceptions import (
+    EventStorageException,
+    InvalidEventPayloadException,
+    WorkspaceAccessDeniedException,
+    SecurityPolicyException,
+)
 
 from .contracts import (
     CoreErrorDetails,
@@ -196,7 +201,7 @@ class CoreEngine(EventSubscriber):
         except CoreException as e:
             try:
                 self._publish_event("MissionFailed", correlation_id=req_id, causation_id=current_causation if current_causation else req_id, payload={"code": e.code, "message": e.message}, workspace_id=request.workspace_id)
-            except (EventStorageException, InvalidEventPayloadException):
+            except (EventStorageException, InvalidEventPayloadException, WorkspaceAccessDeniedException, SecurityPolicyException):
                 pass
             return CoreResponse(
                 request_id=req_id,
@@ -207,20 +212,20 @@ class CoreEngine(EventSubscriber):
                 timestamp=timestamp_now
             )
 
+        except WorkspaceAccessDeniedException as e:
+            return CoreResponse(
+                request_id=req_id,
+                status=CoreStatus.ERROR,
+                execution_id=exec_id,
+                text_output="Acceso denegado al contexto de Workspace. Ejecucion bloqueada.",
+                error=CoreErrorDetails(
+                    code="WORKSPACE_ACCESS_DENIED",
+                    message=str(e)
+                ),
+                timestamp=timestamp_now
+            )
+
         except (EventStorageException, InvalidEventPayloadException) as e:
-            cause = e.__cause__
-            if isinstance(cause, WorkspaceAccessDeniedException) or (cause and "WorkspaceAccessDeniedException" in str(type(cause))):
-                return CoreResponse(
-                    request_id=req_id,
-                    status=CoreStatus.ERROR,
-                    execution_id=exec_id,
-                    text_output="Acceso denegado al contexto de Workspace. Ejecución bloqueada.",
-                    error=CoreErrorDetails(
-                        code="WORKSPACE_ACCESS_DENIED",
-                        message=str(e.__cause__)
-                    ),
-                    timestamp=timestamp_now
-                )
 
             self._lifecycle.set_failed()
             return CoreResponse(
@@ -238,7 +243,7 @@ class CoreEngine(EventSubscriber):
         except Exception as e:
             try:
                 self._publish_event("MissionFailed", correlation_id=req_id, causation_id=current_causation if current_causation else req_id, payload={"code": "UNHANDLED_INTERNAL_ERROR", "message": str(e)}, workspace_id=request.workspace_id)
-            except (EventStorageException, InvalidEventPayloadException):
+            except (EventStorageException, InvalidEventPayloadException, WorkspaceAccessDeniedException, SecurityPolicyException):
                 self._lifecycle.set_failed()
                 pass # Prevent crash loop if this fails too
             return CoreResponse(
@@ -288,6 +293,9 @@ class CoreEngine(EventSubscriber):
             if corr not in missions:
                 missions[corr] = []
             missions[corr].append(evt)
+
+        # ARB-17: Recover Swarm State
+        self._orchestrator.recover_swarm(events)
 
         skipped_terminal = []
         pending_missions = []

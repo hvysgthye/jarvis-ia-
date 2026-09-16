@@ -41,27 +41,31 @@ class MetricsEngine:
         with self._lock:
             return list(self._metrics)
 
+
 import sqlite3
 import json
+import threading
+import queue
+import time
+import atexit
 
 class SQLiteMetricsEngine(MetricsEngine):
-    """Motor de metricas respaldado por SQLite para observabilidad duradera."""
+    """Motor de metricas respaldado por SQLite asincrono."""
 
     def __init__(self, db_path: str, max_entries: int = 1000):
         super().__init__(max_entries)
         self.db_path = db_path
-        self._local = threading.local()
+        self._queue = queue.Queue()
+        self._stop_event = threading.Event()
         self._init_db()
-
-    def _get_conn(self) -> sqlite3.Connection:
-        if not hasattr(self._local, "conn"):
-            self._local.conn = sqlite3.connect(self.db_path, isolation_level=None)
-            self._local.conn.execute("PRAGMA journal_mode=WAL")
-        return self._local.conn
+        self._worker_thread = threading.Thread(target=self._worker_loop, daemon=True)
+        self._worker_thread.start()
+        atexit.register(self._shutdown)
 
     def _init_db(self):
         conn = sqlite3.connect(self.db_path)
         try:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS system_metrics (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -77,16 +81,35 @@ class SQLiteMetricsEngine(MetricsEngine):
         finally:
             conn.close()
 
+    def _worker_loop(self):
+        conn = sqlite3.connect(self.db_path, isolation_level=None)
+        conn.execute("PRAGMA journal_mode=WAL")
+        while not self._stop_event.is_set() or not self._queue.empty():
+            try:
+                item = self._queue.get(timeout=0.1)
+                conn.execute(
+                    "INSERT INTO system_metrics (metric_name, value, unit, tags, timestamp) VALUES (?, ?, ?, ?, ?)",
+                    item
+                )
+                self._queue.task_done()
+            except queue.Empty:
+                continue
+            except Exception:
+                pass
+        conn.close()
+        
+    def _shutdown(self):
+        self._stop_event.set()
+        if self._worker_thread.is_alive():
+            self._worker_thread.join(timeout=2.0)
+
     def record_metric(self, name: str, value: float, unit: str = "ms", tags: Dict[str, str] = None) -> None:
         super().record_metric(name, value, unit, tags)
-        conn = self._get_conn()
-        conn.execute(
-            "INSERT INTO system_metrics (metric_name, value, unit, tags, timestamp) VALUES (?, ?, ?, ?, ?)",
-            (name, value, unit, json.dumps(tags or {}), time.time())
-        )
+        self._queue.put((name, value, unit, json.dumps(tags or {}), time.time()))
 
     def get_metrics_by_name(self, name: str) -> List[MetricEntry]:
-        conn = self._get_conn()
+        self._queue.join()
+        conn = sqlite3.connect(self.db_path)
         cursor = conn.execute("SELECT * FROM system_metrics WHERE metric_name = ? ORDER BY timestamp ASC", (name,))
         results = []
         for row in cursor.fetchall():
@@ -97,5 +120,5 @@ class SQLiteMetricsEngine(MetricsEngine):
                 tags=json.loads(row[4]),
                 timestamp=row[5]
             ))
+        conn.close()
         return results
-

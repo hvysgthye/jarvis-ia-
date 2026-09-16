@@ -8,6 +8,9 @@ class FailingEventStore(EventStore):
     def append(self, event: SystemEvent) -> None:
         raise IOError("Disk failure")
 
+    def persist_security_alert(self, event: SystemEvent) -> None:
+        pass
+
     def get(self, event_id: str, workspace_id: str) -> SystemEvent:
         return None
 

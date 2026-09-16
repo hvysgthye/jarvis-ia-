@@ -49,6 +49,7 @@ class SystemEventBus(EventPublisher):
         self._global_subscribers: List[EventSubscriber] = []
         self._store = store
         self._lock = threading.Lock()
+        self._governance_engine = None
         
         self.num_partitions = num_partitions
         self.max_queue_size = max_queue_size
@@ -63,6 +64,9 @@ class SystemEventBus(EventPublisher):
         
         self._stop_event = threading.Event()
         self._worker_threads: List[threading.Thread] = []
+
+    def set_governance_engine(self, engine):
+        self._governance_engine = engine
 
     def start(self) -> None:
         """Inicia los worker threads particionados."""
@@ -175,11 +179,43 @@ class SystemEventBus(EventPublisher):
             raise InvalidEventPayloadException("Payload contains forbidden callable object.")
 
     def publish(self, event: SystemEvent) -> None:
-        # 0. Validar payload contra envenenamiento
+        if not event or not event.event_type:
+            raise ValueError("Evento invalido")
+            
         if event.payload:
             self._validate_payload(event.payload)
+            
         if event.metadata:
             self._validate_payload(event.metadata)
+            
+        # ARB-18: Intercepcion de Gobernanza
+        if getattr(self, '_governance_engine', None):
+            try:
+                from jarvis.events.exceptions import SecurityPolicyException, WorkspaceAccessDeniedException
+                self._governance_engine.intercept(event)
+            except (SecurityPolicyException, WorkspaceAccessDeniedException) as e:
+                # Emitir SecurityAlert en su lugar
+                import time
+                import uuid
+                alert = SystemEvent(
+                    event_id=f"sec_{uuid.uuid4().hex[:8]}",
+                    timestamp=time.time(),
+                    correlation_id=event.correlation_id,
+                    causation_id=event.event_id,
+                    aggregate_id=event.correlation_id,
+                    aggregate_type="Security",
+                    event_type="SecurityAlert",
+                    payload={"reason": str(e), "blocked_event": event.event_type},
+                    metadata={"original_workspace_id": event.workspace_id},
+                    workspace_id="system_security"
+                )
+                if self._store:
+                    try:
+                        self._store.persist_security_alert(alert)
+                    except Exception as ex:
+                        logger.error(f"Failed to persist SecurityAlert: {ex}")
+                logger.error(f"Governance Blocked Event {event.event_type}: {e}")
+                raise e # Propagar hacia arriba para fallar deterministamente
             
         # 1. Almacenar el evento (Sincrono, antes de encolar)
         if self._store:

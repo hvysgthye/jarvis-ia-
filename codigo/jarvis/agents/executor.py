@@ -17,7 +17,7 @@ import time
 import uuid
 from typing import Any, Dict, Optional
 from jarvis.events import SystemEvent, SystemEventBus
-from jarvis.events.exceptions import EventStorageException, InvalidEventPayloadException
+from jarvis.events.exceptions import EventStorageException, InvalidEventPayloadException, WorkspaceAccessDeniedException, SecurityPolicyException
 from .contracts import (
     AgentTaskRequest,
     AgentTaskResult,
@@ -208,7 +208,7 @@ class AgentExecutor:
                 summary=f"Fallo en ejecución: {e.message}",
                 error_message=e.message
             )
-        except (EventStorageException, InvalidEventPayloadException) as e:
+        except (EventStorageException, InvalidEventPayloadException, WorkspaceAccessDeniedException, SecurityPolicyException) as e:
             current_state = AgentState.FAILED
             total_time = time.time() - start_time
             # No podemos publicar evento de fallo porque la infraestructura falló o el payload era inválido

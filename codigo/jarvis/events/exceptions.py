@@ -29,3 +29,7 @@ class EventBusBackpressureException(EventException):
 class EventAlreadyExistsException(EventStorageException):
     """Lanzada cuando se intenta insertar un evento idempotente duplicado."""
     pass
+class SecurityPolicyException(Exception): pass
+
+
+class SecurityPolicyException(Exception): pass
