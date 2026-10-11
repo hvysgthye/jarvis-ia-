@@ -73,3 +73,57 @@ class MemoryEngine:
 
     def forget(self, workspace_id: str, memory_id: str) -> None:
         self._provider.update_lifecycle(workspace_id, memory_id, LifecycleState.DELETED)
+# --- ARB-19 COGNITIVE MEMORY ENGINE ---
+from typing import List, Dict, Any, Optional
+from jarvis.events.contracts import SystemEvent
+from .models import CognitiveMemory, MemoryType, Lifecycle
+from .store import IMemoryStore
+
+class CognitiveMemoryEngine:
+    def __init__(self, store: IMemoryStore):
+        self._store = store
+
+    def process_event(self, event: SystemEvent, sequence_number: int) -> None:
+        payload = event.payload
+        memory_id = payload.get("memory_id")
+        if not memory_id:
+            return # Not a valid cognitive memory event
+
+        # Handle different lifecycle events
+        if event.event_type == "CognitiveMemoryProposed":
+            memory = CognitiveMemory(
+                memory_id=memory_id,
+                proposal_event_id=event.event_id,
+                causation_id=event.causation_id or "",
+                correlation_id=event.correlation_id,
+                workspace_id=event.workspace_id,
+                type=MemoryType(payload.get("type", "FACT")),
+                lifecycle=Lifecycle.PROPOSED,
+                content=payload.get("content", ""),
+                timestamp=event.timestamp
+            )
+            self._store.upsert_projection(memory, sequence_number)
+
+        elif event.event_type == "CognitiveMemoryActivated":
+            self._store.update_lifecycle(memory_id, Lifecycle.ACTIVE, sequence_number)
+
+        elif event.event_type == "CognitiveMemoryArchived":
+            self._store.update_lifecycle(memory_id, Lifecycle.ARCHIVED, sequence_number)
+
+        elif event.event_type == "CognitiveMemoryForgotten":
+            self._store.update_lifecycle(memory_id, Lifecycle.FORGOTTEN, sequence_number)
+
+    def replay_from_store(self, event_store: Any) -> None:
+        '''
+        Full rebuild/replay algorithm from EventStore.
+        event_store must expose a method to get events after a sequence_number.
+        '''
+        last_seq = self._store.get_last_sequence_number()
+        # In this Gate 1 stub, we assume event_store.get_events_after returns (sequence, SystemEvent)
+        events = event_store.get_events_after(last_seq, event_types=[
+            "CognitiveMemoryProposed", "CognitiveMemoryActivated",
+            "CognitiveMemoryArchived", "CognitiveMemoryForgotten"
+        ])
+
+        for seq, evt in events:
+            self.process_event(evt, seq)
