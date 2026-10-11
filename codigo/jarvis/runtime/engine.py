@@ -13,6 +13,7 @@ Dependencias Permitidas:
 
 import time
 import uuid
+import logging
 from typing import Optional
 from jarvis.bootstrap import DependencyContainer, SystemConfiguration
 from .contracts import ComponentHealth, HealthStatus, RuntimeReport, RuntimeState
@@ -22,6 +23,8 @@ from jarvis.events import SystemEvent, SystemEventBus
 from jarvis.events.exceptions import EventStorageException, InvalidEventPayloadException
 from jarvis.bootstrap.constitution_validator import ConstitutionValidator, ConstitutionViolationException
 import os
+
+_logger = logging.getLogger(__name__)
 
 
 class RuntimeEngine:
@@ -127,8 +130,11 @@ class RuntimeEngine:
         try:
             core_engine = self._container.resolve("CoreEngine")
             core_engine.shutdown()
-        except Exception:
-            pass
+        except Exception as _exc:  # noqa: BLE001
+            # Defensive: STOPPED must be reached even if CoreEngine.shutdown() fails.
+            # This path executes during error recovery; silence is intentional but
+            # we record the exception for observability (M3-B).
+            _logger.debug("CoreEngine.shutdown() raised during RuntimeEngine teardown (non-critical): %s", _exc)
 
         self._state = RuntimeState.STOPPED
         try:

@@ -85,17 +85,26 @@ class SQLiteMetricsEngine(MetricsEngine):
         conn = sqlite3.connect(self.db_path, isolation_level=None)
         conn.execute("PRAGMA journal_mode=WAL")
         while not self._stop_event.is_set() or not self._queue.empty():
+            item = None
             try:
                 item = self._queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            # task_done() must be called exactly once per successful get(),
+            # regardless of whether the INSERT succeeds or fails (M3-A fix).
+            try:
                 conn.execute(
                     "INSERT INTO system_metrics (metric_name, value, unit, tags, timestamp) VALUES (?, ?, ?, ?, ?)",
                     item
                 )
+            except Exception as exc:  # noqa: BLE001
+                # sys.stderr avoids recursion through SQLiteLogger / SQLiteMetricsEngine.
+                import sys as _sys
+                _sys.stderr.write(
+                    f"[SQLiteMetricsEngine] worker INSERT failed, item dropped: {exc!r}\n"
+                )
+            finally:
                 self._queue.task_done()
-            except queue.Empty:
-                continue
-            except Exception:
-                pass
         conn.close()
         
     def _shutdown(self):

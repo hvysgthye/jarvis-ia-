@@ -41,3 +41,31 @@ def clean_workspace_registry():
         WorkspaceRegistry.clear()
     except ImportError:
         yield
+
+
+_DB_ENV_VARS = {
+    "JARVIS_DB_PATH": "jarvis_events.db",
+    "JARVIS_VECTOR_DB_PATH": "jarvis_vectors.db",
+    "JARVIS_TELEMETRY_DB_PATH": "jarvis_telemetry.db",
+}
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _db_isolation(tmp_path_factory):
+    """M1: Redirect all SQLite DB paths into a temporary directory for the
+    duration of the test session. Prevents test-generated .db files from
+    leaking into the project root and contaminating subsequent runs.
+
+    Production defaults are NOT altered; only the env vars consumed by
+    SystemConfiguration.from_env() are set here.
+    """
+    tmp_dir = tmp_path_factory.mktemp("jarvis_dbs", numbered=True)
+    originals = {k: os.environ.get(k) for k in _DB_ENV_VARS}
+    for var in _DB_ENV_VARS:
+        os.environ[var] = str(tmp_dir / var.lower().replace("jarvis_", "").replace("_path", ".db"))
+    yield
+    for var, original in originals.items():
+        if original is None:
+            os.environ.pop(var, None)
+        else:
+            os.environ[var] = original
