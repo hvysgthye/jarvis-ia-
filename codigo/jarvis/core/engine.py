@@ -71,6 +71,7 @@ class CoreEngine(EventSubscriber):
         self._gatekeeper = services.gatekeeper
         self._event_bus = services.event_bus
         self._snapshot_engine = getattr(services, "snapshot_engine", None)
+        self._conversation_store = getattr(services, "conversation_store", None)
 
     def _publish_event(self, event_type: str, correlation_id: str, payload: Dict[str, Any] = None, causation_id: Optional[str] = None, workspace_id: str = None, event_id: str = None) -> SystemEvent:
         if not workspace_id:
@@ -171,11 +172,22 @@ class CoreEngine(EventSubscriber):
             # 1. Análisis de intención
             intent = self._intent_analyzer.analyze(request)
 
-            # 2. Resolución de contexto inmutable
+            # 2. Resolución de contexto inmutable (+ historial multi-turno si aplica)
+            session_id = (request.metadata or {}).get("session_id")
+            conv_history = ()
+            if session_id and self._conversation_store is not None:
+                try:
+                    conv_history = tuple(
+                        self._conversation_store.get_history(request.workspace_id, str(session_id))
+                    )
+                except Exception as conv_exc:  # noqa: BLE001
+                    _core_logger.debug("No se pudo cargar historial de sesión '%s': %s", session_id, conv_exc)
+
             context = self._context_manager.resolve_context(request, intent).with_metadata(
                 correlation_id=req_id,
                 causation_id=current_causation,
                 trace_context=trace_ctx,
+                conversation_history=conv_history,
             )
 
             # 3. Enrutamiento a plan de ejecución
@@ -186,6 +198,15 @@ class CoreEngine(EventSubscriber):
 
             # 5. Ejecución coordinada
             result = self._orchestrator.execute_plan(plan, context)
+
+            if result.success and session_id and self._conversation_store is not None:
+                try:
+                    self._conversation_store.append_turn(request.workspace_id, str(session_id), "user", request.message)
+                    self._conversation_store.append_turn(
+                        request.workspace_id, str(session_id), "assistant", result.output_text or ""
+                    )
+                except Exception as conv_exc:  # noqa: BLE001
+                    _core_logger.debug("No se pudo guardar turno de sesión '%s': %s", session_id, conv_exc)
 
             if not result.success:
                 error_msg = (

@@ -124,8 +124,24 @@ class SystemProviders:
     def provide_memory_engine(config: SystemConfiguration, event_bus: Optional[SystemEventBus] = None) -> MemoryEngine:
         if config.infrastructure_mode == "real":
             from jarvis.memory.persistent_vector_provider import PersistentVectorProvider
-            from jarvis.memory.embedding import DeterministicEmbeddingProvider
-            embedder = DeterministicEmbeddingProvider()
+            from jarvis.memory.embedding import (
+                DeterministicEmbeddingProvider,
+                GeminiEmbeddingProvider,
+                OllamaEmbeddingProvider,
+            )
+
+            emb_pref = os.environ.get("JARVIS_EMBEDDING_PROVIDER", "").strip().lower()
+            prov_name = emb_pref or (config.llm_provider or "mock").strip().lower()
+            if prov_name == "router":
+                prov_name = os.environ.get("JARVIS_PRIMARY_PROVIDER", "gemini").strip().lower()
+
+            if prov_name == "gemini" and os.environ.get("GEMINI_API_KEY"):
+                embedder = GeminiEmbeddingProvider(api_key=os.environ.get("GEMINI_API_KEY", ""))
+            elif prov_name == "ollama":
+                host_url = os.environ.get("OLLAMA_BASE_URL") or getattr(config, "ollama_host", "http://localhost:11434")
+                embedder = OllamaEmbeddingProvider(host_url=host_url)
+            else:
+                embedder = DeterministicEmbeddingProvider()
             provider = PersistentVectorProvider(db_path=config.vector_db_path, embedding_provider=embedder)
         else:
             provider = InMemoryStorageProvider()
@@ -153,7 +169,7 @@ class SystemProviders:
         )
         adapter = getattr(getattr(cognitive_engine, "reasoning", None), "_adapter", None)
         if is_real_llm and adapter is not None:
-            llm_capability = LLMCapability(client=_CognitiveAdapterLLMClient(adapter))
+            llm_capability = LLMCapability(adapter=adapter)
         else:
             llm_capability = LLMCapability()
 
@@ -220,8 +236,13 @@ class SystemProviders:
         logger=None,
         metrics_engine=None,
         snapshot_engine=None,
+        conversation_store=None,
     ) -> CoreEngine:
-        services = CoreServices.create_default(event_bus=event_bus, snapshot_engine=snapshot_engine)
+        services = CoreServices.create_default(
+            event_bus=event_bus,
+            snapshot_engine=snapshot_engine,
+            conversation_store=conversation_store,
+        )
         engine = CoreEngine(services=services)
         engine._logger_ext = logger
         engine._metrics_ext = metrics_engine

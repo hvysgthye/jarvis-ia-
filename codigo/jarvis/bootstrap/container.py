@@ -159,6 +159,12 @@ class DependencyContainer:
         from jarvis.persistence.sqlite_snapshot_engine import SQLiteSnapshotEngine
 
         container.register_factory("ToolCache", lambda c: ToolCache(capacity=256, ttl_seconds=60.0), Scope.SINGLETON)
+        from jarvis.memory.conversation_store import ConversationStore
+        container.register_factory(
+            "ConversationStore",
+            lambda c: ConversationStore(db_path=cfg.db_path if cfg.infrastructure_mode == "real" else None),
+            Scope.SINGLETON,
+        )
         if cfg.infrastructure_mode == "real":
             container.register_factory(
                 "SnapshotEngine",
@@ -211,6 +217,7 @@ class DependencyContainer:
                 logger=c.resolve("Logger"),
                 metrics_engine=c.resolve("MetricsEngine"),
                 snapshot_engine=c.resolve("SnapshotEngine"),
+                conversation_store=c.resolve("ConversationStore"),
             ),
             Scope.SINGLETON,
         )

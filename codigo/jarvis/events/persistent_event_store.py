@@ -8,7 +8,7 @@ import sqlite3
 import json
 import threading
 from collections.abc import Mapping
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Sequence, Tuple
 from .contracts import SystemEvent
 from .event_store import EventStore
 from .exceptions import WorkspaceAccessDeniedException, EventStorageException
@@ -206,6 +206,63 @@ class PersistentEventStore(EventStore):
             cursor = conn.cursor()
             cursor.execute("SELECT * FROM system_events WHERE workspace_id = ? AND correlation_id = ? ORDER BY timestamp ASC", (workspace_id, correlation_id))
             return [self._row_to_event(r) for r in cursor.fetchall()]
+
+    def get_events_after_rowid(
+        self,
+        last_rowid: int,
+        workspace_id: Optional[str] = None,
+        event_types: Optional[Sequence[str]] = None,
+    ) -> List[Tuple[int, SystemEvent]]:
+        """ARB-19 Gate 2: Recupera pares (rowid, SystemEvent) posteriores a last_rowid en orden estricto."""
+        if workspace_id is not None:
+            self._validate_workspace(workspace_id)
+
+        query = (
+            "SELECT rowid, event_id, workspace_id, causation_id, correlation_id, "
+            "aggregate_id, aggregate_type, event_type, timestamp, payload, metadata, version "
+            "FROM system_events WHERE rowid > ?"
+        )
+        params: List[Any] = [int(last_rowid)]
+
+        if workspace_id is not None:
+            query += " AND workspace_id = ?"
+            params.append(workspace_id)
+
+        if event_types:
+            types_list = [str(t) for t in event_types if t]
+            if types_list:
+                placeholders = ",".join("?" for _ in types_list)
+                query += f" AND event_type IN ({placeholders})"
+                params.extend(types_list)
+
+        query += " ORDER BY rowid ASC"
+
+        with self._lock:
+            conn = self._get_conn()
+            try:
+                rows = conn.execute(query, tuple(params)).fetchall()
+            except sqlite3.Error as e:
+                raise EventStorageException(f"Failed to replay events after rowid {last_rowid}: {e}")
+
+        results: List[Tuple[int, SystemEvent]] = []
+        for row in rows:
+            rowid = int(row[0])
+            evt = self._row_to_event(row[1:])
+            results.append((rowid, evt))
+        return results
+
+    def get_events_after(
+        self,
+        last_rowid: int,
+        event_types: Optional[Sequence[str]] = None,
+        workspace_id: Optional[str] = None,
+    ) -> List[Tuple[int, SystemEvent]]:
+        """Alias compatible con CognitiveMemoryEngine.replay_from_store()."""
+        return self.get_events_after_rowid(
+            last_rowid=last_rowid,
+            workspace_id=workspace_id,
+            event_types=event_types,
+        )
 
     def close(self):
         with self._lock:

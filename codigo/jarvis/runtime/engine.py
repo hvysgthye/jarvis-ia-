@@ -165,7 +165,7 @@ class RuntimeEngine:
         registrations = getattr(self._container, "_registrations", None)
         if not isinstance(registrations, dict):
             return
-        for token in ("Logger", "MetricsEngine", "MemoryEngine", "EventStore", "SnapshotEngine", "MCPRegistry"):
+        for token in ("Logger", "MetricsEngine", "MemoryEngine", "EventStore", "SnapshotEngine", "ConversationStore", "MCPRegistry"):
             reg = registrations.get(token)
             instance = getattr(reg, "instance", None) if reg is not None else None
             if instance is None:

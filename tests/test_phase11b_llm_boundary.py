@@ -1,12 +1,10 @@
-import json
 import unittest
-from unittest.mock import patch, MagicMock
 import httpx
 
 from jarvis.adapters.contracts import LLMRequest
 from jarvis.adapters.gemini_adapter import GeminiAdapter
 from jarvis.adapters.ollama_adapter import OllamaAdapter
-from jarvis.memory.embedding import RealEmbeddingProvider
+from jarvis.memory.embedding import GeminiEmbeddingProvider, OllamaEmbeddingProvider
 
 
 class TestPhase11BLLMBoundary(unittest.TestCase):
@@ -57,40 +55,40 @@ class TestPhase11BLLMBoundary(unittest.TestCase):
         self.assertFalse(res.success)
         self.assertIn("candidates", res.error_message)
 
-    @patch("urllib.request.urlopen")
-    def test_f11_i_embedding_failure(self, mock_urlopen):
-        import urllib.error
-        mock_urlopen.side_effect = urllib.error.HTTPError(
-            url="https://api.openai.com/v1/embeddings",
-            code=500,
-            msg="Internal Server Error",
-            hdrs={},
-            fp=None,
+    def test_f11_i_embedding_failure(self):
+        def _fail_500(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(500, text="Internal Server Error")
+
+        gemini_emb = GeminiEmbeddingProvider(
+            api_key="AIzaSecretEmbKey",
+            transport=httpx.MockTransport(_fail_500),
         )
-
-        provider = RealEmbeddingProvider(api_key="test_key")
-
         with self.assertRaises(RuntimeError) as ctx:
-            provider.get_embedding("test text")
-
+            gemini_emb.get_embedding("test text")
         self.assertIn("Embedding API failed", str(ctx.exception))
+        self.assertNotIn("AIzaSecretEmbKey", str(ctx.exception))
+
+        ollama_emb = OllamaEmbeddingProvider(
+            host_url="http://localhost:11434",
+            transport=httpx.MockTransport(_fail_500),
+        )
+        with self.assertRaises(RuntimeError) as ctx_o:
+            ollama_emb.get_embedding("test text")
+        self.assertIn("Ollama Embedding API failed", str(ctx_o.exception))
 
     def test_f11_j_missing_api_key_fail_closed(self):
-        # Gemini sin API key falla cerrado
         adapter1 = GeminiAdapter(api_key="")
         res1 = adapter1.generate(LLMRequest(prompt="Hello"))
         self.assertFalse(res1.success)
         self.assertEqual(res1.error_message, "GEMINI_API_KEY no configurada.")
 
-        # Ollama con URL inválida falla en validación
         with self.assertRaises(ValueError):
             OllamaAdapter(host_url="ftp://invalid-host")
 
-        # Embeddings (se migra a Gemini/Ollama en Fase F)
-        provider = RealEmbeddingProvider(api_key="")
+        provider = GeminiEmbeddingProvider(api_key="")
         with self.assertRaises(RuntimeError) as ctx:
             provider.get_embedding("Hello")
-        self.assertIn("OPENAI_API_KEY missing", str(ctx.exception))
+        self.assertIn("GEMINI_API_KEY missing", str(ctx.exception))
 
 
 if __name__ == "__main__":

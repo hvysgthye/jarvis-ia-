@@ -31,9 +31,15 @@ class CoreServices:
     gatekeeper: UserGatekeeper
     event_bus: Optional[SystemEventBus] = None
     snapshot_engine: Optional[Any] = None
+    conversation_store: Optional[Any] = None
 
     @classmethod
-    def create_default(cls, event_bus: Optional[SystemEventBus] = None, snapshot_engine: Optional[Any] = None) -> "CoreServices":
+    def create_default(
+        cls,
+        event_bus: Optional[SystemEventBus] = None,
+        snapshot_engine: Optional[Any] = None,
+        conversation_store: Optional[Any] = None,
+    ) -> "CoreServices":
         from jarvis.agents import AgentEngine
         from jarvis.agents.capabilities.health_check import MissionHealthCheckCapability
         from jarvis.agents.capabilities.llm import LLMCapability
@@ -51,4 +57,5 @@ class CoreServices:
             gatekeeper=UserGatekeeper(),
             event_bus=event_bus,
             snapshot_engine=snapshot_engine,
+            conversation_store=conversation_store,
         )

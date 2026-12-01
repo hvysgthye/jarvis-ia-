@@ -8,7 +8,7 @@ from typing import Any, Optional, Union
 from .base import BaseCapability
 from .contracts import CapabilityResult
 from jarvis.adapters.base import BaseLLMAdapter
-from jarvis.adapters.contracts import LLMRequest
+from jarvis.adapters.contracts import ChatMessage, LLMRequest
 from jarvis.agents.contracts import AgentTaskRequest
 from jarvis.resilience.circuit_breaker import CircuitBreaker, CircuitBreakerOpenException
 from jarvis.resilience.contracts import CircuitState
@@ -74,7 +74,18 @@ class LLMCapability(BaseCapability):
         assert self._adapter is not None
         params = dict(request.parameters or {})
         raw_messages = params.get("messages")
-        messages = tuple(raw_messages) if isinstance(raw_messages, (list, tuple)) else ()
+        if isinstance(raw_messages, (list, tuple)) and raw_messages:
+            messages = tuple(raw_messages)
+        else:
+            conv_hist = params.get("conversation_history") or ()
+            hist_msgs = [
+                ChatMessage(role=str(t.get("role", "user")), content=str(t.get("content", "")))
+                for t in conv_hist
+                if isinstance(t, dict) and t.get("content")
+            ]
+            if hist_msgs and prompt:
+                hist_msgs.append(ChatMessage(role="user", content=prompt))
+            messages = tuple(hist_msgs)
         raw_tools = params.get("tools")
         tools = tuple(raw_tools) if isinstance(raw_tools, (list, tuple)) else ()
         llm_req = LLMRequest(
@@ -133,11 +144,11 @@ class LLMCapability(BaseCapability):
                         "usage_tokens": usage,
                         "model_name": llm_res.model_name,
                         "provider_name": llm_res.provider_name,
-                        "cost_usd": getattr(llm_res, "cost_usd", 0.0),
+                        "cost_usd": getattr(llm_res, "estimated_cost_usd", getattr(llm_res, "cost_usd", 0.0)),
                         "tool_calls": [
                             {
                                 "call_id": tc.call_id,
-                                "tool_name": tc.tool_name,
+                                "tool_name": getattr(tc, "name", getattr(tc, "tool_name", "")),
                                 "arguments": dict(tc.arguments),
                             }
                             for tc in getattr(llm_res, "tool_calls", ())

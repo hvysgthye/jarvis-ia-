@@ -84,6 +84,7 @@ class LLMRequest:
     tools: Tuple[ToolDefinition, ...] = ()
     workspace_id: str = "default"
     stream: bool = False
+    response_format: Optional[str] = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "parameters", _freeze_value(self.parameters or {}))
