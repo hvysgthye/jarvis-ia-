@@ -6,6 +6,7 @@ import os
 import time
 from typing import Any, Callable, Optional, Protocol, Set
 import uuid
+import anyio
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
@@ -479,8 +480,8 @@ async def websocket_mission_stream(
     bus = container.resolve("SystemEventBus")
 
     # 2. Aislamiento multi-tenant: si la misión existe en otro workspace, rechazar con 1008
-    workspace_events = store.get_events_by_correlation(mission_id, workspace_id)
-    if not workspace_events and store.check_correlation_exists(mission_id):
+    workspace_events = await anyio.to_thread.run_sync(store.get_events_by_correlation, mission_id, workspace_id)
+    if not workspace_events and await anyio.to_thread.run_sync(store.check_correlation_exists, mission_id):
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Access denied: workspace mismatch")
         return
 
@@ -496,7 +497,7 @@ async def websocket_mission_stream(
 
     try:
         # 4. Replay inicial desde EventStore de eventos históricos para esta misión
-        historical_events = store.get_events_by_correlation(mission_id, workspace_id)
+        historical_events = await anyio.to_thread.run_sync(store.get_events_by_correlation, mission_id, workspace_id)
 
         terminal_reached = False
         for h_evt in historical_events:

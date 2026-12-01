@@ -203,6 +203,7 @@ class DependencyContainer:
                 c.resolve("SystemEventBus"),
                 cognitive_engine=c.resolve("CognitiveEngine"),
                 memory_engine=c.resolve("MemoryEngine"),
+                tool_cache=c.resolve("ToolCache"),
             ),
             Scope.SINGLETON,
         )

@@ -152,7 +152,7 @@ class TestPhase6Concurrency(unittest.TestCase):
             
     def test_f6_f_backpressure(self):
         """F6-F: Forzar cola saturada y comprobar el backpressure."""
-        sub = SlowSubscriber(delay=5.0) # Muy lento
+        sub = SlowSubscriber(delay=0.35) # Muy lento
         self.bus.subscribe("BPEvent", sub)
         
         e1 = self._create_event("WS_F6_A", "BPEvent")

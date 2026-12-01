@@ -70,7 +70,7 @@ class TestPhase12AsyncReactor(unittest.TestCase):
 
     def test_f12_a_slow_subscriber_isolation(self):
         """F12-A: Un subscriber IO_BOUND lento no bloquea el procesamiento FAST elegible."""
-        slow = SlowIOSubscriber(delay=2.0)
+        slow = SlowIOSubscriber(delay=0.5)
         fast = FastSubscriber()
         self.bus.subscribe("SlowEvt", slow)
         self.bus.subscribe("FastEvt", fast)
@@ -84,13 +84,13 @@ class TestPhase12AsyncReactor(unittest.TestCase):
         self.bus.publish(evt2)
         
         # Wait a little bit for FAST to process
-        time.sleep(0.5)
+        time.sleep(0.15)
         
         self.assertEqual(len(fast.handled), 1)
         self.assertEqual(len(slow.handled), 0) # Still sleeping
         
         dt = time.time() - t0
-        self.assertLess(dt, 2.0, "Publishing and FAST execution should not wait for IO_BOUND.")
+        self.assertLess(dt, 0.45, "Publishing and FAST execution should not wait for IO_BOUND.")
         
     def test_f12_b_bounded_pool_saturation(self):
         """F12-B: Saturar el pool produce backpressure explicito."""
@@ -99,7 +99,7 @@ class TestPhase12AsyncReactor(unittest.TestCase):
         self.bus._io_queues[0].maxsize = 1
         self.bus._io_queues[1].maxsize = 1
         
-        slow = SlowIOSubscriber(delay=2.0)
+        slow = SlowIOSubscriber(delay=0.35)
         self.bus.subscribe("SlowEvt", slow)
         
         ws = "ws_test_b"
@@ -107,7 +107,7 @@ class TestPhase12AsyncReactor(unittest.TestCase):
         
         # First goes in and starts processing (removes from queue)
         self.bus.publish(evt)
-        time.sleep(0.1) # Let the worker take it
+        time.sleep(0.05) # Let the worker take it
         
         # Second fills the queue
         self.bus.publish(evt)
@@ -150,7 +150,9 @@ class TestPhase12AsyncReactor(unittest.TestCase):
         for e in evts:
             self.bus.publish(e)
             
-        time.sleep(1.0)
+        deadline = time.time() + 1.0
+        while len(fast.handled) < 50 and time.time() < deadline:
+            time.sleep(0.01)
         
         # Verify order
         self.assertEqual(len(fast.handled), 50)
@@ -159,7 +161,7 @@ class TestPhase12AsyncReactor(unittest.TestCase):
             
     def test_f12_h_clean_shutdown(self):
         """F12-H: Shutdown sin futures huerfanos."""
-        slow = SlowIOSubscriber(delay=1.0)
+        slow = SlowIOSubscriber(delay=0.25)
         self.bus.subscribe("ShutdownEvt", slow)
         
         evt = self._create_event("ws_shut", "ShutdownEvt")
@@ -170,7 +172,7 @@ class TestPhase12AsyncReactor(unittest.TestCase):
         self.bus.stop()
         dt = time.time() - t0
         
-        self.assertGreaterEqual(dt, 0.9)
+        self.assertGreaterEqual(dt, 0.2)
         self.assertEqual(len(slow.handled), 1)
 
 if __name__ == "__main__":

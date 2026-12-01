@@ -88,8 +88,11 @@ class SQLiteMetricsEngine(MetricsEngine):
             while not self._stop_event.is_set() or not self._queue.empty():
                 item = None
                 try:
-                    item = self._queue.get(timeout=0.1)
+                    item = self._queue.get(timeout=0.05)
                 except queue.Empty:
+                    continue
+                if item is None:
+                    self._queue.task_done()
                     continue
                 # task_done() must be called exactly once per successful get(),
                 # regardless of whether the INSERT succeeds or fails (M3-A fix).
@@ -110,6 +113,10 @@ class SQLiteMetricsEngine(MetricsEngine):
 
     def shutdown(self) -> None:
         self._stop_event.set()
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            pass
         if self._worker_thread.is_alive():
             self._worker_thread.join(timeout=2.0)
         try:

@@ -153,8 +153,9 @@ class SystemProviders:
         event_bus: Optional[SystemEventBus] = None,
         cognitive_engine=None,
         memory_engine=None,
+        tool_cache=None,
     ) -> AgentEngine:
-        engine = AgentEngine(event_bus=event_bus)
+        engine = AgentEngine(event_bus=event_bus, tool_cache=tool_cache)
 
         from jarvis.agents.capabilities.health_check import MissionHealthCheckCapability
         from jarvis.agents.capabilities.llm import LLMCapability

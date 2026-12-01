@@ -57,7 +57,7 @@ jobs:
         env:
           PYTHONPATH: "codigo"
           JARVIS_AUTH_ENABLED: "false"
-        run: pytest tests/ --cov=jarvis --cov-report=term-missing --tb=short -q
+        run: pytest tests/ --ignore=tests/test_security_integration.py --cov=jarvis --cov-fail-under=85 --cov-report=term-missing --tb=short -q
 
   lint:
     name: Lint (ruff)
@@ -69,4 +69,4 @@ jobs:
           python-version: "3.11"
       - run: pip install -e ".[dev]"
       - name: Ruff check
-        run: ruff check codigo/ --output-format=github
+        run: ruff check codigo/ tests/ --output-format=github

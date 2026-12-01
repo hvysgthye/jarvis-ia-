@@ -33,7 +33,7 @@ class TestArb6EventBusDispatch(unittest.TestCase):
         store = InMemoryEventStore()
         bus = SystemEventBus(store=store)
         
-        slow_sub = SlowSubscriber(delay=0.5)
+        slow_sub = SlowSubscriber(delay=0.25)
         bus.subscribe("*", slow_sub)
         
         event = SystemEvent(
@@ -47,10 +47,10 @@ class TestArb6EventBusDispatch(unittest.TestCase):
         end_time = time.time()
         
         publish_duration = end_time - start_time
-        self.assertLess(publish_duration, 0.2, "VULNERABILITY: publish() is blocking the thread!")
+        self.assertLess(publish_duration, 0.15, "VULNERABILITY: publish() is blocking the thread!")
         
         # Now wait for the slow subscriber to finish in the background
-        time.sleep(0.8)
+        time.sleep(0.35)
         self.assertEqual(slow_sub.processed, 1, "Subscriber didn't process the event in the background")
         bus.stop()
 

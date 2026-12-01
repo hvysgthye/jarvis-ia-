@@ -97,14 +97,21 @@ class IdentityProvider:
 
 
 class SessionManager:
-    """Gestor thread-safe de sesiones activas con tokens criptográficos y expiración TTL."""
+    """Gestor thread-safe de sesiones activas con tokens criptográficos, expiración TTL y cota LRU."""
 
-    def __init__(self, default_ttl_seconds: float = 3600.0):
+    def __init__(self, default_ttl_seconds: float = 3600.0, max_sessions: int = 10000):
         if default_ttl_seconds <= 0:
             raise ValueError("default_ttl_seconds must be positive")
         self._default_ttl_seconds = float(default_ttl_seconds)
+        self._max_sessions = max(16, int(max_sessions))
         self._sessions: Dict[str, Tuple[UserIdentity, float]] = {}  # token -> (identity, expires_at)
         self._lock = threading.Lock()
+
+    def _evict_expired_locked(self, now: float) -> int:
+        expired_tokens = [tok for tok, (_, exp) in self._sessions.items() if now > exp]
+        for tok in expired_tokens:
+            self._sessions.pop(tok, None)
+        return len(expired_tokens)
 
     def create_session(self, identity: UserIdentity, ttl_seconds: Optional[float] = None) -> str:
         effective_ttl = self._default_ttl_seconds if ttl_seconds is None else float(ttl_seconds)
@@ -112,8 +119,14 @@ class SessionManager:
             raise ValueError("ttl_seconds must be positive")
 
         token = f"sess_{secrets.token_urlsafe(32)}"
-        expires_at = time.time() + effective_ttl
+        now = time.time()
+        expires_at = now + effective_ttl
         with self._lock:
+            if len(self._sessions) >= self._max_sessions:
+                self._evict_expired_locked(now)
+            while len(self._sessions) >= self._max_sessions:
+                oldest_tok = next(iter(self._sessions))
+                self._sessions.pop(oldest_tok, None)
             self._sessions[token] = (identity, expires_at)
         return token
 

@@ -9,7 +9,7 @@ import ast
 import os
 import time
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 
 class ConstitutionViolationException(Exception):
@@ -31,6 +31,9 @@ class ConstitutionValidationReport:
 class ConstitutionValidator:
     """Inspecciona estáticamente el código fuente y el registro para garantizar el cumplimiento arquitectónico."""
 
+    _AST_CACHE: Dict[Tuple[str, int, int], ast.Module] = {}
+    _REPORT_CACHE: Dict[Tuple[str, Tuple[Tuple[str, int, int], ...]], ConstitutionValidationReport] = {}
+
     def __init__(self, base_path: str):
         self.base_path = base_path
         self._violations: List[str] = []
@@ -43,8 +46,32 @@ class ConstitutionValidator:
         parts = os.path.normpath(os.path.abspath(filepath)).split(os.sep)
         return segment in parts
 
+    def _compute_tree_fingerprint(self) -> Tuple[Tuple[str, int, int], ...]:
+        entries: List[Tuple[str, int, int]] = []
+        for filepath in sorted(self._get_all_python_files()):
+            abs_path = os.path.abspath(filepath)
+            try:
+                st = os.stat(abs_path)
+                entries.append((abs_path, int(st.st_mtime_ns), int(st.st_size)))
+            except OSError:
+                entries.append((abs_path, -1, -1))
+        return tuple(entries)
+
     def validate(self) -> ConstitutionValidationReport:
         """Ejecuta todas las reglas de validación (5 reglas constitucionales)."""
+        abs_base = os.path.abspath(self.base_path)
+        cache_key = (abs_base, self._compute_tree_fingerprint())
+        cached_report = self._REPORT_CACHE.get(cache_key)
+        if cached_report is not None:
+            return ConstitutionValidationReport(
+                timestamp=time.time(),
+                passed=cached_report.passed,
+                rules_checked=cached_report.rules_checked,
+                rules_passed=cached_report.rules_passed,
+                warnings=cached_report.warnings,
+                violations=cached_report.violations,
+            )
+
         self._violations.clear()
         self._warnings.clear()
         self._rules_checked = 0
@@ -67,7 +94,7 @@ class ConstitutionValidator:
 
         passed = len(self._violations) == 0
 
-        return ConstitutionValidationReport(
+        report = ConstitutionValidationReport(
             timestamp=time.time(),
             passed=passed,
             rules_checked=self._rules_checked,
@@ -75,6 +102,8 @@ class ConstitutionValidator:
             warnings=tuple(self._warnings),
             violations=tuple(self._violations),
         )
+        self._REPORT_CACHE[cache_key] = report
+        return report
 
     def _check_rule(self, rule_method, rule_name: str) -> None:
         self._rules_checked += 1
@@ -97,8 +126,16 @@ class ConstitutionValidator:
 
     def _parse_ast(self, filepath: str) -> Optional[ast.Module]:
         try:
-            with open(filepath, "r", encoding="utf-8") as f:
-                return ast.parse(f.read(), filename=filepath)
+            abs_path = os.path.abspath(filepath)
+            st = os.stat(abs_path)
+            cache_key = (abs_path, int(st.st_mtime_ns), int(st.st_size))
+            cached = self._AST_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+            with open(abs_path, "r", encoding="utf-8") as f:
+                tree = ast.parse(f.read(), filename=filepath)
+            self._AST_CACHE[cache_key] = tree
+            return tree
         except SyntaxError as e:
             self._violations.append(f"CONSTITUTION VIOLATION: Syntax error en {filepath}: {e}")
             return None

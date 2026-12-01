@@ -23,7 +23,7 @@ class TestPhase12ReactiveSwarm(unittest.TestCase):
             @property
             def system_prompt(self) -> str: return "Slow"
             def execute_task(self, req: AgentTaskRequest) -> AgentTaskResult:
-                time.sleep(2.0)
+                time.sleep(0.2)
                 from jarvis.agents import AgentTaskResult, ExecutionReport
                 return AgentTaskResult(
                     task_id=req.task_id, mission_id=req.mission_id,
@@ -76,7 +76,7 @@ class TestPhase12ReactiveSwarm(unittest.TestCase):
         self.assertEqual(res.data['swarm_summary'], 'Mision de Swarm despachada asincronamente.')
         
         # The background execution will complete later
-        time.sleep(2.5) # Let the slow agent finish
+        time.sleep(0.3) # Let the slow agent finish
         
 if __name__ == "__main__":
     unittest.main()

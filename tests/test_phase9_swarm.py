@@ -108,6 +108,12 @@ class TestPhase9Swarm(unittest.TestCase):
             base_cause_id = context.session_metadata.get("causation_id", f"swarm_{plan.plan_id}")
             
             mission_event = threading.Event()
+            if not agent_types:
+                return AgentTaskResult(
+                    task_id=base_cause_id, mission_id=corr_id, success=False, status_name="FAIL_CLOSED",
+                    execution_report=ExecutionReport(report_id="rep", task_id=base_cause_id, mission_id=corr_id, agent_type="swarm", total_steps_executed=0),
+                    summary="Timeout or no results. Fail-closed."
+                )
             with self_swarm._results_lock:
                 self_swarm._pending_missions[corr_id] = {
                     "expected": len(agent_types),
@@ -200,11 +206,11 @@ class TestPhase9Swarm(unittest.TestCase):
             
     def test_f9_timeout_fail_closed(self):
         custom, orig = self._mock_cognitive(["slow_agent"])
-        slow_agent = DummyAgent("slow_agent", success=True, delay=2.0)
+        slow_agent = DummyAgent("slow_agent", success=True, delay=0.35)
         self.registry.register(slow_agent)
         
         import jarvis.agents.orchestration
-        jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = lambda self_swarm, plan, context: custom(self_swarm, plan, context, timeout=0.1)
+        jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = lambda self_swarm, plan, context: custom(self_swarm, plan, context, timeout=0.05)
         
         try:
             plan = ExecutionPlan(plan_id="p2", assigned_target="goal", strategy="swarm")
@@ -334,11 +340,11 @@ class TestPhase9Swarm(unittest.TestCase):
 
     def test_f9_cancellation(self):
         custom, orig = self._mock_cognitive(["slow_agent"])
-        slow_agent = DummyAgent("slow_agent", success=True, delay=2.0)
+        slow_agent = DummyAgent("slow_agent", success=True, delay=0.35)
         self.registry.register(slow_agent)
         
         import jarvis.agents.orchestration
-        jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = lambda self_swarm, plan, context: custom(self_swarm, plan, context, timeout=0.1)
+        jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = lambda self_swarm, plan, context: custom(self_swarm, plan, context, timeout=0.05)
         try:
             plan = ExecutionPlan(plan_id="p11", assigned_target="goal", strategy="swarm")
             context = EnrichedContext(workspace_id="ws1", user_id="u1", session_metadata={"use_swarm": True})
@@ -353,8 +359,8 @@ class TestPhase9Swarm(unittest.TestCase):
     def test_f9_out_of_order_results(self):
         # agent1 is fast, agent2 is slow. They finish out of order. Consensus must be deterministic.
         custom, orig = self._mock_cognitive(["agent1", "agent2"])
-        self.agent1._delay = 0.05
-        self.agent2._delay = 0.5
+        self.agent1._delay = 0.02
+        self.agent2._delay = 0.15
         
         import jarvis.agents.orchestration
         jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = custom
@@ -435,16 +441,16 @@ class TestPhase9Swarm(unittest.TestCase):
             jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = orig
 
     def test_f9_insufficient_results(self):
-        # Swarm requires 3 results, only 1 completes
+        # Swarm requires 3 results, only 1 completes before quick timeout
         custom, orig = self._mock_cognitive(["agent1", "slow_agent", "defective_agent"])
-        slow_agent = DummyAgent("slow_agent", success=True, delay=2.0)
+        slow_agent = DummyAgent("slow_agent", success=True, delay=0.45)
         defective_agent = DummyAgent("defective_agent", exception=RuntimeError("I crashed"))
         self.registry.register(slow_agent)
         self.registry.register(defective_agent)
-        
+
         import jarvis.agents.orchestration
         # Timeout quickly to catch only agent1 and defective
-        jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = lambda self_swarm, plan, context: custom(self_swarm, plan, context, timeout=1.0)
+        jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = lambda self_swarm, plan, context: custom(self_swarm, plan, context, timeout=0.22)
         try:
             plan = ExecutionPlan(plan_id="p16", assigned_target="goal", strategy="swarm")
             context = EnrichedContext(workspace_id="ws1", user_id="u1", session_metadata={"use_swarm": True})

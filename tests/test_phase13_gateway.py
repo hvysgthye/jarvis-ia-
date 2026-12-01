@@ -103,11 +103,18 @@ def test_c_idempotency_concurrent(client):
         
     # Verificar que en el EventStore slo existe UN MissionAccepted
     # Nos demoramos un poco para que el EventBus despache y el Core lo guarde
-    time.sleep(1.0)
-    
     c = app.dependency_overrides[get_container]()
     store = c.resolve("EventStore")
-    # Usamos la interfaz publica del EventStore para verificar idempotencia
+    deadline = time.time() + 1.0
+    events = []
+    count = 0
+    while time.time() < deadline:
+        events = store.query("MissionAccepted", "ws_idemp")
+        count = len([e for e in events if e.correlation_id == correlation_id])
+        if count >= 1:
+            break
+        time.sleep(0.02)
+    time.sleep(0.05)
     events = store.query("MissionAccepted", "ws_idemp")
     count = len([e for e in events if e.correlation_id == correlation_id])
     assert count == 1, f"Idempotencia fallida: Se registraron {count} misiones en lugar de 1."

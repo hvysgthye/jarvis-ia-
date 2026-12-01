@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from collections.abc import Mapping
 import logging
 import threading
@@ -62,14 +63,27 @@ class ToolExecutionPolicy(SecurityPolicy):
 
 
 class ResourceQuotaPolicy(SecurityPolicy):
-    """Aplica limites thread-safe de uso de recursos para evitar loops infinitos (ARB-18)."""
+    """Aplica limites thread-safe de uso de recursos con tracking acotado LRU (ARB-18 / Fase H)."""
 
-    def __init__(self, max_steps_per_mission: int = 10, max_swarm_rounds: int = 5):
+    def __init__(
+        self,
+        max_steps_per_mission: int = 10,
+        max_swarm_rounds: int = 5,
+        max_tracked_missions: int = 10000,
+    ):
         self.max_steps = max_steps_per_mission
         self.max_swarm_rounds = max_swarm_rounds
-        self._mission_steps = {}
-        self._mission_rounds = {}
+        self._max_tracked_missions = max(16, int(max_tracked_missions))
+        self._mission_steps: OrderedDict = OrderedDict()
+        self._mission_rounds: OrderedDict = OrderedDict()
         self._lock = threading.Lock()
+
+    def _set_bounded(self, mapping: OrderedDict, key: str, value: int) -> None:
+        if key in mapping:
+            mapping.move_to_end(key)
+        mapping[key] = value
+        while len(mapping) > self._max_tracked_missions:
+            mapping.popitem(last=False)
 
     def evaluate(self, event: SystemEvent) -> None:
         corr_id = event.correlation_id
@@ -83,7 +97,7 @@ class ResourceQuotaPolicy(SecurityPolicy):
                     raise SecurityPolicyException(
                         f"RESOURCE QUOTA EXCEEDED: Mission '{corr_id}' exceeded max steps ({self.max_steps})."
                     )
-                self._mission_steps[corr_id] = count
+                self._set_bounded(self._mission_steps, corr_id, count)
 
             elif event.event_type == "AgentProposed":
                 count = self._mission_rounds.get(corr_id, 0) + 1
@@ -91,7 +105,7 @@ class ResourceQuotaPolicy(SecurityPolicy):
                     raise SecurityPolicyException(
                         f"RESOURCE QUOTA EXCEEDED: Mission '{corr_id}' exceeded max swarm rounds ({self.max_swarm_rounds})."
                     )
-                self._mission_rounds[corr_id] = count
+                self._set_bounded(self._mission_rounds, corr_id, count)
 
             elif event.event_type in ("MissionCompleted", "MissionFailed", "MissionRejected"):
                 self._mission_steps.pop(corr_id, None)

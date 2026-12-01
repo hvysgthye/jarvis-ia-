@@ -13,6 +13,7 @@ Dependencias Prohibidas:
 - Dependencias con Core, Gateway, Memory, LLMs o razonamientos opacos.
 """
 
+import json
 import time
 import uuid
 from typing import Any, Dict, Optional, Tuple
@@ -35,11 +36,20 @@ from .tool_registry import BaseTool, ToolRegistry
 
 
 class StepEngine:
-    """Motor de ejecución auditable paso a paso."""
+    """Motor de ejecución auditable paso a paso con soporte opcional de ToolCache por workspace."""
 
-    def __init__(self, tool_registry: ToolRegistry, event_bus: Optional[SystemEventBus] = None):
+    _CACHEABLE_TOOL_IDS = frozenset({"read_file", "search_files", "json_tool", "markdown_tool"})
+    _INVALIDATING_TOOL_IDS = frozenset({"write_file"})
+
+    def __init__(
+        self,
+        tool_registry: ToolRegistry,
+        event_bus: Optional[SystemEventBus] = None,
+        tool_cache: Optional[Any] = None,
+    ):
         self._tool_registry = tool_registry
         self._event_bus = event_bus
+        self._tool_cache = tool_cache
 
     def _publish_event(self, event_type: str, correlation_id: str, causation_id: Optional[str], payload: Dict[str, Any], workspace_id: str):
         if self._event_bus:
@@ -104,12 +114,23 @@ class StepEngine:
 
         self._publish_event("StepStarted", correlation_id=request.task_id, causation_id=request.task_id, payload={"tool_id": tool_id}, workspace_id=ctx.workspace_id)
 
-        # 5. Ejecutar herramienta determinista
+        # 5. Ejecutar herramienta determinista (con ToolCache aislado por workspace)
         call_id = f"call_{state.current_step_index + 1}_{tool.tool_id}"
         tool_call = ToolCall(call_id=call_id, tool_name=tool.name, parameters=parameters)
         self._publish_event("ToolCalled", correlation_id=request.task_id, causation_id=request.task_id, payload={"tool_name": tool.name}, workspace_id=ctx.workspace_id)
 
-        tool_res = tool.execute(ctx.workspace_id, parameters)
+        cache_key = None
+        tool_res = None
+        if self._tool_cache is not None and tool.tool_id in self._CACHEABLE_TOOL_IDS:
+            cache_key = f"step_tool:{tool.tool_id}:{json.dumps(parameters or {}, sort_keys=True, default=str)}"
+            tool_res = self._tool_cache.get_scoped(ctx.workspace_id, cache_key)
+        if tool_res is None:
+            tool_res = tool.execute(ctx.workspace_id, parameters)
+            if self._tool_cache is not None and tool_res.success:
+                if tool.tool_id in self._INVALIDATING_TOOL_IDS:
+                    self._tool_cache.invalidate_workspace(ctx.workspace_id)
+                elif cache_key is not None:
+                    self._tool_cache.put_scoped(ctx.workspace_id, cache_key, tool_res)
         if tool_res.success:
             self._publish_event("ToolSucceeded", correlation_id=request.task_id, causation_id=request.task_id, payload={"tool_name": tool.name}, workspace_id=ctx.workspace_id)
         else:

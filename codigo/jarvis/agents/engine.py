@@ -13,7 +13,7 @@ Dependencias Prohibidas:
 - Dependencias con Core, Gateway, Memory, LLMs o modelos de IA reales.
 """
 
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 from .base_agent import BaseAgent
 from .contracts import AgentTaskRequest, AgentTaskResult
 from .exceptions import AgentExecutionError
@@ -27,11 +27,12 @@ from .capabilities.tool_adapter import ToolCapabilityAdapter
 class AgentEngine:
     """Facade central de la Capa de Agentes Oficial."""
 
-    def __init__(self, event_bus: Optional[SystemEventBus] = None):
+    def __init__(self, event_bus: Optional[SystemEventBus] = None, tool_cache: Optional[Any] = None):
         self._tool_registry = ToolRegistry()
         self._capability_registry = CapabilityRegistry()
         self._agents: Dict[str, BaseAgent] = {}
-        self._executor = AgentExecutor(self._tool_registry, self._capability_registry, event_bus)
+        self._tool_cache = tool_cache
+        self._executor = AgentExecutor(self._tool_registry, self._capability_registry, event_bus, tool_cache=tool_cache)
 
     @property
     def tool_registry(self) -> ToolRegistry:
@@ -41,7 +42,7 @@ class AgentEngine:
         """Registra una herramienta autorizada en ToolRegistry y opcionalmente como BaseCapability unificada."""
         self._tool_registry.register(tool)
         if expose_as_capability and not self._capability_registry.has_capability(tool.tool_id):
-            self._capability_registry.register(ToolCapabilityAdapter(tool))
+            self._capability_registry.register(ToolCapabilityAdapter(tool, tool_cache=self._tool_cache))
 
     @property
     def capability_registry(self) -> CapabilityRegistry:

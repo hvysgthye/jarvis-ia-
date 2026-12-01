@@ -40,11 +40,17 @@ from .capabilities.sandbox import CapabilitySandbox
 class AgentExecutor:
     """Maquinaria que gobierna las transiciones de la Máquina de Estados del Agente."""
 
-    def __init__(self, tool_registry: ToolRegistry, capability_registry: Optional[CapabilityRegistry] = None, event_bus: Optional[SystemEventBus] = None):
+    def __init__(
+        self,
+        tool_registry: ToolRegistry,
+        capability_registry: Optional[CapabilityRegistry] = None,
+        event_bus: Optional[SystemEventBus] = None,
+        tool_cache: Optional[Any] = None,
+    ):
         self._tool_registry = tool_registry
         self._capability_registry = capability_registry or CapabilityRegistry()
         self._event_bus = event_bus
-        self._step_engine = StepEngine(tool_registry, event_bus)
+        self._step_engine = StepEngine(tool_registry, event_bus, tool_cache=tool_cache)
 
     def _publish_event(self, event_type: str, correlation_id: str, causation_id: Optional[str], payload: Dict[str, Any], workspace_id: str) -> Optional[SystemEvent]:
         if self._event_bus:

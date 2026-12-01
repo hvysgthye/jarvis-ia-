@@ -55,7 +55,7 @@ def test_swarm_tracing():
     # We call execute_plan manually to trigger Swarm
     core._orchestrator.execute_plan(plan, context)
     
-    time.sleep(1) # Let background workers flush
+    time.sleep(0.15) # Let background workers flush
     
     logger._shutdown()
     metrics._shutdown()
