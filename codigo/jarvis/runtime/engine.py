@@ -38,6 +38,8 @@ class RuntimeEngine:
         self._supervisor = SystemSupervisor()
         self._state = RuntimeState.CREATED
         self._start_time: float = 0.0
+        self._started_bus: bool = False
+        self._started_core: bool = False
 
     def _publish_event(self, event_type: str, payload: dict = None):
         if self._event_bus:
@@ -69,7 +71,12 @@ class RuntimeEngine:
 
     def bootstrap_and_start(self) -> None:
         """Proceso completo de arranque: Bootstrap -> Validator -> Containers -> Start Core & Gateway -> RUNNING."""
+        from jarvis.core.lifecycle import CoreState
+
         self._state = RuntimeState.BOOTSTRAPPING
+        if self._event_bus and not self._event_bus.is_running:
+            self._event_bus.start()
+            self._started_bus = True
         try:
             self._publish_event("RuntimeBootstrapping")
         except (EventStorageException, InvalidEventPayloadException) as e:
@@ -107,7 +114,9 @@ class RuntimeEngine:
             self._state = RuntimeState.FAILED
             raise ConstitutionViolationException(f"Fallo catastrófico de infraestructura al iniciar Ready: {e}") from e
 
-        core_engine.start()
+        if core_engine.state in (CoreState.UNINITIALIZED, CoreState.SHUTDOWN):
+            core_engine.start()
+            self._started_core = True
 
         self._state = RuntimeState.RUNNING
         try:
@@ -117,7 +126,9 @@ class RuntimeEngine:
             raise ConstitutionViolationException(f"Fallo catastrófico de infraestructura al iniciar Running: {e}") from e
 
     def shutdown(self) -> None:
-        """Secuencia de apagado ordenado inverso: Core -> Container -> STOPPED."""
+        """Secuencia de apagado ordenado inverso: Core -> Container -> EventBus -> STOPPED."""
+        from jarvis.core.lifecycle import CoreState
+
         if self._state == RuntimeState.STOPPED:
             return
 
@@ -129,7 +140,8 @@ class RuntimeEngine:
 
         try:
             core_engine = self._container.resolve("CoreEngine")
-            core_engine.shutdown()
+            if core_engine.state != CoreState.SHUTDOWN:
+                core_engine.shutdown()
         except Exception as _exc:  # noqa: BLE001
             # Defensive: STOPPED must be reached even if CoreEngine.shutdown() fails.
             # This path executes during error recovery; silence is intentional but
@@ -141,6 +153,10 @@ class RuntimeEngine:
             self._publish_event("RuntimeStopped")
         except (EventStorageException, InvalidEventPayloadException):
             pass
+
+        if self._started_bus and self._event_bus and self._event_bus.is_running:
+            self._event_bus.stop()
+            self._started_bus = False
 
     def generate_report(self) -> RuntimeReport:
         """Genera el reporte inmutable de observabilidad operacional."""

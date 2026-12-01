@@ -22,6 +22,7 @@ from .tool_registry import BaseTool, ToolRegistry
 from jarvis.events import SystemEventBus
 from .capabilities.registry import CapabilityRegistry
 from .capabilities.base import BaseCapability
+from .capabilities.tool_adapter import ToolCapabilityAdapter
 
 class AgentEngine:
     """Facade central de la Capa de Agentes Oficial."""
@@ -36,9 +37,11 @@ class AgentEngine:
     def tool_registry(self) -> ToolRegistry:
         return self._tool_registry
 
-    def register_tool(self, tool: BaseTool) -> None:
-        """Registra una herramienta autorizada en el catálogo global del subsistema."""
+    def register_tool(self, tool: BaseTool, expose_as_capability: bool = True) -> None:
+        """Registra una herramienta autorizada en ToolRegistry y opcionalmente como BaseCapability unificada."""
         self._tool_registry.register(tool)
+        if expose_as_capability and not self._capability_registry.has_capability(tool.tool_id):
+            self._capability_registry.register(ToolCapabilityAdapter(tool))
 
     @property
     def capability_registry(self) -> CapabilityRegistry:

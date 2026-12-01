@@ -45,7 +45,7 @@ import sqlite3
 import json
 import threading
 import queue
-import time
+import sys
 import atexit
 
 class SQLiteLogger(EnterpriseLogger):
@@ -89,16 +89,21 @@ class SQLiteLogger(EnterpriseLogger):
             try:
                 # 100ms timeout
                 item = self._queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            # task_done() debe llamarse exactamente una vez por cada get() exitoso,
+            # incluso si falla INSERT, evitando deadlocks en get_logs_by_trace()/_queue.join().
+            try:
                 conn.execute(
                     "INSERT INTO system_logs (level, message, trace_id, span_id, correlation_id, extra, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?)",
                     item
                 )
+            except Exception as exc:  # noqa: BLE001
+                sys.stderr.write(
+                    f"[SQLiteLogger] worker INSERT failed, item dropped: {exc!r}\n"
+                )
+            finally:
                 self._queue.task_done()
-            except queue.Empty:
-                continue
-            except Exception:
-                # Si falla, no rompemos el hilo (tolerancia a fallos)
-                pass
         conn.close()
         
     def _shutdown(self):

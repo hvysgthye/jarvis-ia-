@@ -3,13 +3,15 @@ Coordinador / Orquestador (Orchestrator) del Core Oficial.
 Integrado con el Subsistema de Agentes (Misión 020).
 """
 
+import logging
 import uuid
 import time
-from typing import Optional
 from typing import Optional, Any
 from .contracts import EnrichedContext, ExecutionPlan, ExecutionResult
 from .exceptions import CapabilityExecutionException, UserConfirmationRequiredException
 from jarvis.agents import AgentEngine, AgentTaskRequest, ExecutionContext, AgentState
+
+_logger = logging.getLogger(__name__)
 
 
 class Orchestrator:
@@ -48,13 +50,25 @@ class Orchestrator:
             corr_id = context.session_metadata.get("correlation_id", f"mission_{plan.plan_id}")
             cause_id = context.session_metadata.get("causation_id", f"task_{plan.plan_id}")
             
-            query = MemoryQuery(workspace_id=context.workspace_id, query_text=plan.intent, causation_id=cause_id)
+            if isinstance(plan.intent, str):
+                query_text = plan.intent
+            elif hasattr(plan.intent, "entities") and isinstance(plan.intent.entities, dict) and plan.intent.entities.get("raw_message"):
+                query_text = str(plan.intent.entities["raw_message"])
+            else:
+                query_text = str(getattr(plan.intent, "target_capability", None) or plan.assigned_target or "")
+
+            query = MemoryQuery(workspace_id=context.workspace_id, query_text=query_text, causation_id=cause_id)
             try:
                 mem_res = memory_engine.query_context(query)
                 if mem_res and mem_res.items:
                     memory_snippets.extend([it.content for it in mem_res.items])
-            except Exception:
-                pass # Fail-closed: si la memoria falla, continuamos sin ella
+            except Exception as exc:
+                _logger.warning(
+                    "Fallo al consultar memoria para plan '%s' en workspace '%s': %s",
+                    plan.plan_id,
+                    context.workspace_id,
+                    exc,
+                )
 
             if getattr(context, "active_memory_snippets", None):
                 memory_snippets.extend([str(s.get("content", s)) if isinstance(s, dict) else str(s) for s in context.active_memory_snippets])
@@ -62,21 +76,29 @@ class Orchestrator:
             use_swarm = context.session_metadata.get("use_swarm", False) or plan.strategy == "swarm"
             if use_swarm and getattr(self, "_event_bus", None) and getattr(self, "_swarm_orch", None):
                 swarm_result = self._swarm_orch.execute_swarm(plan, context)
-                
-                output_msg = (
-                    f"Procesado asincronamente por SwarmOrchestrator en Workspace '{context.workspace_id}'."
-                )
+
+                if swarm_result.success:
+                    output_msg = (
+                        f"Procesado asincronamente por SwarmOrchestrator en Workspace '{context.workspace_id}'."
+                    )
+                else:
+                    output_msg = (
+                        f"Fallo en la ejecución asíncrona de SwarmOrchestrator en Workspace '{context.workspace_id}'."
+                    )
+                swarm_data = {
+                    "plan_id": plan.plan_id,
+                    "success": swarm_result.success,
+                    "agent_report_id": swarm_result.execution_report.report_id if swarm_result and swarm_result.execution_report else None,
+                    "swarm_result": swarm_result.data,
+                    "swarm_summary": swarm_result.summary,
+                }
+                if not swarm_result.success:
+                    swarm_data["error"] = swarm_result.error_message or swarm_result.summary
                 return ExecutionResult(
                     execution_id=exec_id,
                     success=swarm_result.success,
                     output_text=output_msg,
-                    data={
-                        "plan_id": plan.plan_id,
-                        "success": swarm_result.success,
-                        "agent_report_id": swarm_result.execution_report.report_id if swarm_result and swarm_result.execution_report else None,
-                        "swarm_result": swarm_result.data,
-                        "swarm_summary": swarm_result.summary
-                    }
+                    data=swarm_data,
                 )
 
             max_steps = 3
@@ -96,6 +118,16 @@ class Orchestrator:
                 )
 
                 # 2. Agent Execution
+                task_params = dict(reasoning_plan.selected_hypothesis.parameters or {})
+                if reasoning_plan.selected_hypothesis.target_capability == "LLM_CAPABILITY" and not task_params.get("prompt"):
+                    if isinstance(plan.intent, str):
+                        raw_msg = plan.intent
+                    elif hasattr(plan.intent, "entities") and isinstance(plan.intent.entities, dict):
+                        raw_msg = str(plan.intent.entities.get("raw_message") or "")
+                    else:
+                        raw_msg = ""
+                    task_params["prompt"] = raw_msg or reasoning_plan.selected_hypothesis.description
+
                 task_req = AgentTaskRequest(
                     task_id=cause_id,
                     mission_id=corr_id,
@@ -106,7 +138,7 @@ class Orchestrator:
                         user_id=context.user_id,
                         active_memory_snippets=memory_snippets
                     ),
-                    parameters=reasoning_plan.selected_hypothesis.parameters
+                    parameters=task_params
                 )
 
                 trace_ctx = context.session_metadata.get("trace_context")
@@ -154,22 +186,55 @@ class Orchestrator:
                 elif decision == "RETRY":
                     continue
 
-            output_msg = (
-                f"Procesado exitosamente por la capacidad '{plan.assigned_target}' "
-                f"en el Workspace '{context.workspace_id}' tras {current_step} pasos cognitivos."
-            )
+            if last_result is None:
+                return ExecutionResult(
+                    execution_id=exec_id,
+                    success=True,
+                    output_text=(
+                        f"Plan '{plan.plan_id}' ya completó los {current_step} pasos cognitivos "
+                        f"en el Workspace '{context.workspace_id}'."
+                    ),
+                    data={
+                        "plan_id": plan.plan_id,
+                        "target": context.session_metadata.get("target") or plan.assigned_target,
+                        "steps_completed": current_step,
+                        "success": True,
+                        "agent_report_id": None,
+                    },
+                )
+
+            if last_result.success:
+                output_msg = (
+                    f"Procesado exitosamente por la capacidad '{plan.assigned_target}' "
+                    f"en el Workspace '{context.workspace_id}' tras {current_step} pasos cognitivos."
+                )
+                result_data = {
+                    "plan_id": plan.plan_id,
+                    "target": reasoning_plan.selected_hypothesis.target_capability,
+                    "steps_completed": current_step,
+                    "success": True,
+                    "agent_report_id": last_result.execution_report.report_id if last_result and last_result.execution_report else None,
+                }
+            else:
+                error_detail = last_result.error_message or last_result.summary or "Fallo en la ejecución de la capacidad."
+                output_msg = (
+                    f"Fallo en la ejecución de la capacidad '{reasoning_plan.selected_hypothesis.target_capability}' "
+                    f"en el Workspace '{context.workspace_id}' tras {current_step} pasos cognitivos: {error_detail}"
+                )
+                result_data = {
+                    "plan_id": plan.plan_id,
+                    "target": reasoning_plan.selected_hypothesis.target_capability,
+                    "steps_completed": current_step,
+                    "success": False,
+                    "agent_report_id": last_result.execution_report.report_id if last_result and last_result.execution_report else None,
+                    "error": error_detail,
+                }
 
             return ExecutionResult(
                 execution_id=exec_id,
                 success=last_result.success,
                 output_text=output_msg,
-                data={
-                    "plan_id": plan.plan_id,
-                    "target": reasoning_plan.selected_hypothesis.target_capability,
-                    "steps_completed": current_step,
-                    "success": last_result.success,
-                    "agent_report_id": last_result.execution_report.report_id if last_result and last_result.execution_report else None
-                }
+                data=result_data,
             )
 
         except UserConfirmationRequiredException:

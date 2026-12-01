@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from types import MappingProxyType
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 from enum import Enum, auto
 
 class CoreStatus(Enum):
@@ -43,8 +44,24 @@ class ExecutionResult:
 class EnrichedContext:
     workspace_id: str
     user_id: str
-    active_memory_snippets: List[str] = field(default_factory=list)
-    session_metadata: Dict[str, Any] = field(default_factory=dict)
+    active_memory_snippets: Tuple[str, ...] = field(default_factory=tuple)
+    session_metadata: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+
+    def __post_init__(self) -> None:
+        snippets = tuple(self.active_memory_snippets) if self.active_memory_snippets else ()
+        meta = MappingProxyType(dict(self.session_metadata)) if self.session_metadata else MappingProxyType({})
+        object.__setattr__(self, "active_memory_snippets", snippets)
+        object.__setattr__(self, "session_metadata", meta)
+
+    def with_metadata(self, **updates: Any) -> "EnrichedContext":
+        merged = dict(self.session_metadata)
+        merged.update(updates)
+        return EnrichedContext(
+            workspace_id=self.workspace_id,
+            user_id=self.user_id,
+            active_memory_snippets=self.active_memory_snippets,
+            session_metadata=merged,
+        )
 
 @dataclass(frozen=True)
 class CoreErrorDetails:

@@ -37,6 +37,14 @@ class CapabilityRegistry:
             
         self._capabilities[name] = capability
 
+    def has_capability(self, capability_name: str) -> bool:
+        if not capability_name or not isinstance(capability_name, str):
+            return False
+        return capability_name.strip() in self._capabilities
+
+    def list_capabilities(self) -> tuple[str, ...]:
+        return tuple(sorted(self._capabilities.keys()))
+
     def resolve(self, capability_name: str) -> BaseCapability:
         """Resuelve una capacidad registrada. Lanza error determinista si no existe."""
         if not capability_name or not isinstance(capability_name, str):

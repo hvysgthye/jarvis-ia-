@@ -33,12 +33,20 @@ class CoreServices:
 
     @classmethod
     def create_default(cls, event_bus: Optional[SystemEventBus] = None) -> "CoreServices":
+        from jarvis.agents import AgentEngine
+        from jarvis.agents.capabilities.health_check import MissionHealthCheckCapability
+        from jarvis.agents.capabilities.llm import LLMCapability
+
+        default_agent_engine = AgentEngine(event_bus=event_bus)
+        default_agent_engine.register_capability(MissionHealthCheckCapability())
+        default_agent_engine.register_capability(LLMCapability())
+
         return cls(
             lifecycle=LifecycleManager(),
             intent_analyzer=IntentAnalyzer(),
             context_manager=ContextManager(),
             task_router=TaskRouter(),
-            orchestrator=Orchestrator(event_bus=event_bus),
+            orchestrator=Orchestrator(agent_engine=default_agent_engine, event_bus=event_bus),
             gatekeeper=UserGatekeeper(),
             event_bus=event_bus
         )

@@ -87,12 +87,14 @@ class AgentExecutor:
             # 3. VALIDATING_AUTHORITY -> PLANNING
             current_state = AgentState.PLANNING
             evt = self._publish_event("AgentPlanningStarted", correlation_id=request.mission_id, causation_id=current_cause, payload={"agent_type": request.agent_type}, workspace_id=request.execution_context.workspace_id)
-            if evt: current_cause = evt.event_id
+            if evt:
+                current_cause = evt.event_id
 
             # 4. PLANNING -> EXECUTING
             current_state = AgentState.EXECUTING
             evt = self._publish_event("AgentExecutionStarted", correlation_id=request.mission_id, causation_id=current_cause, payload={"objective": request.objective}, workspace_id=request.execution_context.workspace_id)
-            if evt: current_cause = evt.event_id
+            if evt:
+                current_cause = evt.event_id
 
             # Si hay herramienta por defecto (Legacy behavior para tests pre-3B)
             if default_tool_id:
@@ -116,8 +118,22 @@ class AgentExecutor:
                     raise AgentException(str(e))
                 
                 if capability:
+                    if getattr(capability, "requires_confirmation", False):
+                        raise AgentPolicyViolation(
+                            f"La capacidad '{capability.capability_name}' requiere autorización previa del usuario (ADR-002).",
+                            details={"capability_name": capability.capability_name},
+                        )
                     sandbox = CapabilitySandbox(timeout_seconds=5.0)
-                    evt = self._publish_event("CapabilityExecutionStarted", correlation_id=request.mission_id, causation_id=current_cause, payload={"capability_name": capability.capability_name}, workspace_id=request.execution_context.workspace_id)
+                    cap_payload: Dict[str, Any] = {"capability_name": capability.capability_name}
+                    if isinstance(request.parameters, dict) and "tool" in request.parameters:
+                        cap_payload["tool"] = str(request.parameters["tool"])
+                    evt = self._publish_event(
+                        "CapabilityExecutionStarted",
+                        correlation_id=request.mission_id,
+                        causation_id=current_cause,
+                        payload=cap_payload,
+                        workspace_id=request.execution_context.workspace_id,
+                    )
                     
                     cap_result = sandbox.execute_in_sandbox(capability, request)
                     
@@ -131,7 +147,13 @@ class AgentExecutor:
             # Transición final exitosa
             current_state = AgentState.SUCCESS
             total_time = time.time() - start_time
-            self._publish_event("AgentCompleted", correlation_id=request.mission_id, causation_id=current_cause, payload={"status": "SUCCESS"}, workspace_id=request.execution_context.workspace_id)
+            self._publish_event(
+                "AgentCompleted",
+                correlation_id=request.mission_id,
+                causation_id=current_cause,
+                payload={"status": "SUCCESS", "output": str(cap_output) if cap_output is not None else ""},
+                workspace_id=request.execution_context.workspace_id,
+            )
 
             report = ExecutionReport(
                 report_id=f"rep_{uuid.uuid4().hex[:8]}",

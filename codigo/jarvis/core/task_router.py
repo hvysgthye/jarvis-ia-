@@ -21,7 +21,7 @@ class TaskRouter:
         steps = [
             f"Step 1: Context resolution for {context.workspace_id}",
             f"Step 2: Dispatch to {intent.target_capability}",
-            f"Step 3: Output synthesis"
+            "Step 3: Output synthesis"
         ]
 
         return ExecutionPlan(

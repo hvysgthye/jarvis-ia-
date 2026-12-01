@@ -27,17 +27,19 @@ from jarvis.agents.tools import (
 class TestRealAgentTools(unittest.TestCase):
 
     def test_01_file_tools_workflow(self):
-        """Verifica el flujo de WriteFileTool, ReadFileTool y SearchFilesTool."""
-        write_tool = WriteFileTool()
-        read_tool = ReadFileTool()
-        search_tool = SearchFilesTool()
-
-        self.assertTrue(write_tool.requires_confirmation)
-        self.assertFalse(read_tool.requires_confirmation)
-
+        """Verifica el flujo de WriteFileTool, ReadFileTool y SearchFilesTool confinados al workspace."""
         with tempfile.TemporaryDirectory() as tmpdir:
-            test_file = Path(tmpdir) / "test_doc.txt"
-            
+            write_tool = WriteFileTool(workspace_root=tmpdir)
+            read_tool = ReadFileTool(workspace_root=tmpdir)
+            search_tool = SearchFilesTool(workspace_root=tmpdir)
+
+            self.assertTrue(write_tool.requires_confirmation)
+            self.assertFalse(read_tool.requires_confirmation)
+
+            ws_dir = Path(tmpdir) / "ws_test"
+            ws_dir.mkdir(parents=True, exist_ok=True)
+            test_file = ws_dir / "test_doc.txt"
+
             # 1. Escribir
             w_res = write_tool.execute("ws_test", {"file_path": str(test_file), "content": "Contenido de prueba JARVIS AI."})
             self.assertTrue(w_res.success)
@@ -48,14 +50,14 @@ class TestRealAgentTools(unittest.TestCase):
             self.assertIn("Contenido de prueba JARVIS AI.", r_res.output_text)
 
             # 3. Buscar
-            s_res = search_tool.execute("ws_test", {"directory": tmpdir, "pattern": "*.txt"})
+            s_res = search_tool.execute("ws_test", {"directory": str(ws_dir), "pattern": "*.txt"})
             self.assertTrue(s_res.success)
             self.assertEqual(len(s_res.data["matches"]), 1)
 
     def test_02_execute_python_tool(self):
-        """Verifica la ejecución de código Python en subproceso."""
+        """Verifica la ejecución de código Python en subproceso y confirmación ADR-002 obligatoria (TASK-B3)."""
         py_tool = ExecutePythonTool()
-        self.assertFalse(py_tool.requires_confirmation)
+        self.assertTrue(py_tool.requires_confirmation)
 
         code = "print(21 + 21)"
         res = py_tool.execute("ws_test", {"code": code})

@@ -39,19 +39,21 @@ class TestEndToEndPhaseII(unittest.TestCase):
         gateway_engine = self.runtime.container.resolve("GatewayEngine")
         agent_engine = self.runtime.container.resolve("AgentEngine")
         
-        # Registrar herramientas reales en el catálogo del AgentEngine
-        read_tool = ReadFileTool()
-        write_tool = WriteFileTool()
-        search_tool = SearchFilesTool()
-
-        agent_engine.register_tool(read_tool)
-        agent_engine.register_tool(write_tool)
-        agent_engine.register_tool(search_tool)
-
         cli_adapter = CLIChannelAdapter(gateway_engine)
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            test_doc = Path(tmpdir) / "mision_doc.txt"
+            # Registrar herramientas reales confinadas al workspace temporal
+            read_tool = ReadFileTool(workspace_root=tmpdir)
+            write_tool = WriteFileTool(workspace_root=tmpdir)
+            search_tool = SearchFilesTool(workspace_root=tmpdir)
+
+            agent_engine.register_tool(read_tool)
+            agent_engine.register_tool(write_tool)
+            agent_engine.register_tool(search_tool)
+
+            ws_dir = Path(tmpdir) / "ws_phase2"
+            ws_dir.mkdir(parents=True, exist_ok=True)
+            test_doc = ws_dir / "mision_doc.txt"
 
             # 1. Probar ejecución de consulta de estado
             resp = cli_adapter.send_request(

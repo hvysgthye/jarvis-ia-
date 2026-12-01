@@ -3,18 +3,35 @@ import time
 import uuid
 import threading
 import logging
-from typing import Any
-from jarvis.core.contracts import ExecutionPlan, EnrichedContext
+from typing import Any, Mapping, Optional, Protocol, TYPE_CHECKING
 from jarvis.agents.contracts import AgentTaskRequest, ExecutionContext, AgentTaskResult, ExecutionReport
 from jarvis.events.contracts import SystemEvent
 from jarvis.events.event_bus import SystemEventBus
 from jarvis.events.subscribers import EventSubscriber, SubscriberPool
 from jarvis.cognition.engine import CognitiveEngine
-from jarvis.agents.cooperation.consensus import ConsensusManager
+from jarvis.agents.cooperation.consensus import ConsensusManager, Proposal, Vote
+
+if TYPE_CHECKING:
+    from .engine import AgentEngine
 
 _logger = logging.getLogger(__name__)
 
-from jarvis.agents.cooperation.consensus import ConsensusManager, Proposal, Vote
+
+class SwarmExecutionSpec(Protocol):
+    """Contrato estructural desacoplado de jarvis.core.ExecutionPlan (DAG estricto)."""
+
+    plan_id: str
+    intent: Optional[Any]
+    assigned_target: str
+
+
+class SwarmContextView(Protocol):
+    """Contrato estructural desacoplado de jarvis.core.EnrichedContext (DAG estricto)."""
+
+    workspace_id: str
+    user_id: str
+    session_metadata: Mapping[str, Any]
+
 
 class SwarmOrchestrator(EventSubscriber):
     """Orquestador de enjambre cognitivo con Consenso (ARB-17)."""
@@ -145,7 +162,7 @@ class SwarmOrchestrator(EventSubscriber):
         )
         self.event_bus.publish(res_event)
 
-    def execute_swarm(self, plan: ExecutionPlan, context: EnrichedContext) -> AgentTaskResult:
+    def execute_swarm(self, plan: SwarmExecutionSpec, context: SwarmContextView) -> AgentTaskResult:
         """Inicializa un debate de Swarm y emite las tareas de los agentes."""
         corr_id = context.session_metadata.get("correlation_id", f"mission_{plan.plan_id}")
         base_cause_id = context.session_metadata.get("causation_id", f"task_{plan.plan_id}")
@@ -234,80 +251,96 @@ class SwarmOrchestrator(EventSubscriber):
             execution_report=ExecutionReport(report_id="rep", task_id=base_cause_id, mission_id=corr_id, agent_type="swarm", total_steps_executed=0),
             summary="Mision de Swarm despachada asincronamente."
         )
-class AgentDispatcherSubscriber(EventSubscriber):
-    """Escucha AgentTaskDispatched y ejecuta la tarea (ARB-12-C)."""
-    def __init__(self, event_bus: SystemEventBus, agent_engine: 'AgentEngine'):
+class _BaseTaskDispatchSubscriber(EventSubscriber):
+    """Base compartida para despacho reactivo de AgentTaskDispatched (TASK-C3: elimina duplicidad)."""
+
+    def __init__(self, event_bus: SystemEventBus):
         self.event_bus = event_bus
-        self.agent_engine = agent_engine
         self.event_bus.subscribe("AgentTaskDispatched", self)
-        
+
     @property
     def pool_type(self) -> SubscriberPool:
         return SubscriberPool.CPU_BOUND
-        
+
+    def _build_task_request(self, event: SystemEvent) -> AgentTaskRequest:
+        payload = event.payload or {}
+        return AgentTaskRequest(
+            task_id=payload.get("task_id"),
+            mission_id=payload.get("mission_id", ""),
+            agent_type=payload.get("agent_type"),
+            objective=payload.get("objective", ""),
+            execution_context=ExecutionContext(
+                workspace_id=event.workspace_id,
+                user_id=payload.get("user_id", "system"),
+                active_memory_snippets=[],
+            ),
+            parameters=payload.get("parameters") or {},
+        )
+
+    def _publish_completed(self, event: SystemEvent, result: AgentTaskResult) -> None:
+        res_event = SystemEvent(
+            event_id=f"evt_{uuid.uuid4().hex[:8]}",
+            timestamp=time.time(),
+            correlation_id=event.correlation_id,
+            causation_id=event.causation_id,
+            aggregate_id=event.aggregate_id,
+            aggregate_type="Swarm",
+            event_type="AgentTaskCompleted",
+            payload={
+                "task_id": result.task_id,
+                "success": result.success,
+                "status_name": result.status_name,
+                "summary": result.summary,
+                "data": dict(result.data) if result.data else {},
+            },
+            metadata={},
+            workspace_id=event.workspace_id,
+        )
+        self.event_bus.publish(res_event)
+
+    def _publish_failed(self, event: SystemEvent, task_id: Any, error_message: str) -> None:
+        err_event = SystemEvent(
+            event_id=f"evt_{uuid.uuid4().hex[:8]}",
+            timestamp=time.time(),
+            correlation_id=event.correlation_id,
+            causation_id=event.causation_id,
+            aggregate_id=event.aggregate_id,
+            aggregate_type="Swarm",
+            event_type="AgentTaskFailed",
+            payload={"task_id": task_id, "error_message": error_message},
+            metadata={},
+            workspace_id=event.workspace_id,
+        )
+        self.event_bus.publish(err_event)
+
+    def _execute_request(self, req: AgentTaskRequest) -> AgentTaskResult:
+        raise NotImplementedError
+
     def handle_event(self, event: SystemEvent) -> None:
-        if event.event_type == "AgentTaskDispatched":
-            payload = event.payload
-            agent_type = payload.get("agent_type")
-            task_id = payload.get("task_id")
-            
-            # Recuperar o simular el agente
-            # En la version original de SwarmOrchestrator, se mockeaba si no existia.
-            # Aqui usaremos el AgentEngine real
-            req = AgentTaskRequest(
-                task_id=task_id,
-                mission_id=payload.get("mission_id", ""),
-                agent_type=agent_type,
-                objective=payload.get("objective", ""),
-                execution_context=ExecutionContext(
-                    workspace_id=event.workspace_id,
-                    user_id=payload.get("user_id", "system"),
-                    active_memory_snippets=[]
-                ),
-                parameters=payload.get("parameters") or {}
-            )
-            
-            try:
-                result = self.agent_engine.execute_task(req)
-                res_event = SystemEvent(
-                    event_id=f"evt_{uuid.uuid4().hex[:8]}",
-                    timestamp=time.time(),
-                    correlation_id=event.correlation_id,
-                    causation_id=event.causation_id,
-                    aggregate_id=event.aggregate_id,
-                    aggregate_type="Swarm",
-                    event_type="AgentTaskCompleted",
-                    payload={
-                        "task_id": result.task_id,
-                        "success": result.success,
-                        "status_name": result.status_name,
-                        "summary": result.summary,
-                        "data": dict(result.data) if result.data else {}
-                    },
-                    metadata={},
-                    workspace_id=event.workspace_id
-                )
-                self.event_bus.publish(res_event)
-            except Exception as e:
-                err_event = SystemEvent(
-                    event_id=f"evt_{uuid.uuid4().hex[:8]}",
-                    timestamp=time.time(),
-                    correlation_id=event.correlation_id,
-                    causation_id=event.causation_id,
-                    aggregate_id=event.aggregate_id,
-                    aggregate_type="Swarm",
-                    event_type="AgentTaskFailed",
-                    payload={
-                        "task_id": task_id,
-                        "error_message": str(e)
-                    },
-                    metadata={},
-                    workspace_id=event.workspace_id
-                )
-                self.event_bus.publish(err_event)
+        if event.event_type != "AgentTaskDispatched":
+            return
+        req = self._build_task_request(event)
+        try:
+            result = self._execute_request(req)
+            self._publish_completed(event, result)
+        except Exception as e:
+            self._publish_failed(event, req.task_id, str(e))
+
+
+class AgentDispatcherSubscriber(_BaseTaskDispatchSubscriber):
+    """Escucha AgentTaskDispatched y ejecuta la tarea vía AgentEngine (ARB-12-C)."""
+
+    def __init__(self, event_bus: SystemEventBus, agent_engine: "AgentEngine"):
+        self.agent_engine = agent_engine
+        super().__init__(event_bus)
+
+    def _execute_request(self, req: AgentTaskRequest) -> AgentTaskResult:
+        return self.agent_engine.execute_task(req)
+
 
 class AgentRegistry:
-    """Catlogo inmutable de agentes especializados."""
+    """Catálogo de agentes especializados."""
+
     def __init__(self):
         self._agents = {}
 
@@ -317,87 +350,17 @@ class AgentRegistry:
     def get_agent(self, agent_type: str) -> BaseAgent:
         return self._agents.get(agent_type)
 
-class AgentRuntime(EventSubscriber):
-    """Ejecutor asncrono de agentes suscrito al EventBus."""
+
+class AgentRuntime(_BaseTaskDispatchSubscriber):
+    """Ejecutor asíncrono de agentes registrados en AgentRegistry suscrito al EventBus."""
+
     def __init__(self, registry: AgentRegistry, event_bus: SystemEventBus, cognitive_engine=None):
         self.registry = registry
-        self.event_bus = event_bus
         self.cognitive_engine = cognitive_engine
-        self.event_bus.subscribe("AgentTaskDispatched", self)
+        super().__init__(event_bus)
 
-    @property
-    def pool_type(self) -> SubscriberPool:
-        return SubscriberPool.CPU_BOUND
-
-    def handle_event(self, event: SystemEvent) -> None:
-        if event.event_type == "AgentTaskDispatched":
-            payload = event.payload
-            agent_type = payload.get("agent_type")
-            task_id = payload.get("task_id")
-            
-            agent = self.registry.get_agent(agent_type)
-            if not agent:
-                # Handle error
-                err_event = SystemEvent(
-                    event_id=f"evt_{uuid.uuid4().hex[:8]}",
-                    timestamp=time.time(),
-                    correlation_id=event.correlation_id,
-                    causation_id=event.causation_id,
-                    aggregate_id=event.aggregate_id,
-                    aggregate_type="Swarm",
-                    event_type="AgentTaskFailed",
-                    payload={"task_id": task_id, "error_message": f"Agent {agent_type} not registered."},
-                    metadata={},
-                    workspace_id=event.workspace_id
-                )
-                self.event_bus.publish(err_event)
-                return
-
-            req = AgentTaskRequest(
-                task_id=task_id,
-                mission_id=payload.get("mission_id", ""),
-                agent_type=agent_type,
-                objective=payload.get("objective", ""),
-                execution_context=ExecutionContext(
-                    workspace_id=event.workspace_id,
-                    user_id=payload.get("user_id", "system"),
-                    active_memory_snippets=[]
-                ),
-                parameters=payload.get("parameters") or {}
-            )
-            
-            try:
-                result = agent.execute_task(req)
-                res_event = SystemEvent(
-                    event_id=f"evt_{uuid.uuid4().hex[:8]}",
-                    timestamp=time.time(),
-                    correlation_id=event.correlation_id,
-                    causation_id=event.causation_id,
-                    aggregate_id=event.aggregate_id,
-                    aggregate_type="Swarm",
-                    event_type="AgentTaskCompleted",
-                    payload={
-                        "task_id": result.task_id,
-                        "success": result.success,
-                        "status_name": result.status_name,
-                        "summary": result.summary,
-                        "data": dict(result.data) if result.data else {}
-                    },
-                    metadata={},
-                    workspace_id=event.workspace_id
-                )
-                self.event_bus.publish(res_event)
-            except Exception as e:
-                err_event = SystemEvent(
-                    event_id=f"evt_{uuid.uuid4().hex[:8]}",
-                    timestamp=time.time(),
-                    correlation_id=event.correlation_id,
-                    causation_id=event.causation_id,
-                    aggregate_id=event.aggregate_id,
-                    aggregate_type="Swarm",
-                    event_type="AgentTaskFailed",
-                    payload={"task_id": task_id, "error_message": str(e)},
-                    metadata={},
-                    workspace_id=event.workspace_id
-                )
-                self.event_bus.publish(err_event)
+    def _execute_request(self, req: AgentTaskRequest) -> AgentTaskResult:
+        agent = self.registry.get_agent(req.agent_type)
+        if not agent:
+            raise LookupError(f"Agent {req.agent_type} not registered.")
+        return agent.execute_task(req)

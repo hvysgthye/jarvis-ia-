@@ -27,25 +27,25 @@ class IntentAnalyzer:
             re.search(rf"\b{kw}\b", message_lower) for kw in self.CRITICAL_ACTION_KEYWORDS
         )
 
-        # Clasificación heurística determinista para la Fase I
+        # Clasificación heurística determinista hacia capacidades reales registradas
         if requires_confirmation:
             intent_type = IntentType.ACTION_EXECUTION
             target_capability = "system_action"
-        elif any(kw in message_lower for kw in ["buscar", "search", "query", "qué es", "quien es", "como"]):
-            intent_type = IntentType.QUERY
-            target_capability = "query_processor"
-        elif any(kw in message_lower for kw in ["guardar", "memorizar", "store", "save", "recuerda"]):
-            intent_type = IntentType.MEMORY_STORE
-            target_capability = "memory_agent"
-        elif any(kw in message_lower for kw in ["workspace", "cambiar espacio", "switch workspace"]):
-            intent_type = IntentType.WORKSPACE_SWITCH
-            target_capability = "workspace_agent"
         elif "mission_health_check" in message_lower:
             intent_type = IntentType.ACTION_EXECUTION
             target_capability = "MISSION_HEALTH_CHECK"
+        elif any(kw in message_lower for kw in ["buscar", "search", "query", "qué es", "quien es", "como"]):
+            intent_type = IntentType.QUERY
+            target_capability = "LLM_CAPABILITY"
+        elif any(kw in message_lower for kw in ["guardar", "memorizar", "store", "save", "recuerda"]):
+            intent_type = IntentType.MEMORY_STORE
+            target_capability = "LLM_CAPABILITY"
+        elif any(kw in message_lower for kw in ["workspace", "cambiar espacio", "switch workspace"]):
+            intent_type = IntentType.WORKSPACE_SWITCH
+            target_capability = "LLM_CAPABILITY"
         else:
             intent_type = IntentType.QUERY
-            target_capability = "general_processor"
+            target_capability = "LLM_CAPABILITY"
 
         return ParsedIntent(
             intent_type=intent_type,

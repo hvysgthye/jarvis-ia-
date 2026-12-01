@@ -3,12 +3,6 @@ Formateador de Respuestas (ResponseFormatter) del Gateway Oficial.
 """
 
 import time
-import sys
-from pathlib import Path
-
-codigo_path = Path(__file__).resolve().parent.parent
-if str(codigo_path) not in sys.path:
-    sys.path.insert(0, str(codigo_path))
 
 from jarvis.core.contracts import CoreResponse, CoreStatus
 from .contracts import (

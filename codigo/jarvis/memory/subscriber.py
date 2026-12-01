@@ -9,7 +9,7 @@ class MemorySubscriber(EventSubscriber):
 
     def handle_event(self, event: SystemEvent) -> None:
         if event.event_type == "AgentCompleted":
-            # Extraer resultados gtiles
+            # Extraer resultados útiles
             output = event.payload.get("output", "")
             if output:
                 self._engine.evaluate_and_store(

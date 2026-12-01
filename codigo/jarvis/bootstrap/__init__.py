@@ -6,6 +6,11 @@ from .configuration import SystemConfiguration
 from .registry import Scope, ServiceRegistration
 from .providers import SystemProviders
 from .container import DependencyContainer, DependencyContainerException
+from .app_factory import create_api_app
+from jarvis.gateway.api import register_container_factory
+
+# Registrar la fábrica oficial de contenedores desde la raíz de composición (sin ciclo gateway -> bootstrap)
+register_container_factory(DependencyContainer.build_default)
 
 __all__ = [
     "SystemConfiguration",
@@ -14,4 +19,5 @@ __all__ = [
     "SystemProviders",
     "DependencyContainer",
     "DependencyContainerException",
+    "create_api_app",
 ]

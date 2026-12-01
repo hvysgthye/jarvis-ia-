@@ -1,5 +1,5 @@
 # ============================================================
-# JARVIS IA â€” .gitignore
+# JARVIS IA — .gitignore
 # ============================================================
 
 # Python Byte-compiled / optimized / DLL files
@@ -128,3 +128,12 @@ dmypy.json
 # Ruff / linters
 # ============================================================
 .ruff_cache/
+
+# ============================================================
+# Herramientas locales Antigravity y Frontend Node/Next.js
+# ============================================================
+.agent/
+.agents/
+skills-lock.json
+frontend/node_modules/
+frontend/.next/

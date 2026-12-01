@@ -17,14 +17,22 @@ class PersistentEventStore(EventStore):
     def __init__(self, db_path: str = "events.db"):
         self.db_path = db_path
         self._local = threading.local()
+        self._lock = threading.RLock()
+        self._connections: List[sqlite3.Connection] = []
+        self._closed = False
         self._init_db()
 
     def _get_conn(self) -> sqlite3.Connection:
-        if not hasattr(self._local, "conn"):
-            # WAL mode allows better concurrency
-            self._local.conn = sqlite3.connect(self.db_path, isolation_level=None)
-            self._local.conn.execute("PRAGMA journal_mode=WAL")
-        return self._local.conn
+        with self._lock:
+            if self._closed:
+                raise EventStorageException("PersistentEventStore is closed.")
+            if not hasattr(self._local, "conn"):
+                # WAL mode allows better concurrency; track all thread connections for deterministic close()
+                conn = sqlite3.connect(self.db_path, isolation_level=None, check_same_thread=False)
+                conn.execute("PRAGMA journal_mode=WAL")
+                self._local.conn = conn
+                self._connections.append(conn)
+            return self._local.conn
 
     def _init_db(self):
         conn = sqlite3.connect(self.db_path)
@@ -64,32 +72,34 @@ class PersistentEventStore(EventStore):
 
     def append(self, event: SystemEvent) -> None:
         self._validate_workspace(event.workspace_id)
-        conn = self._get_conn()
-        try:
-            conn.execute(
-                "INSERT INTO system_events (event_id, workspace_id, causation_id, correlation_id, aggregate_id, aggregate_type, event_type, timestamp, payload, metadata, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (event.event_id, event.workspace_id, event.causation_id, event.correlation_id, event.aggregate_id, event.aggregate_type, event.event_type, event.timestamp, json.dumps(dict(event.payload)), json.dumps(dict(event.metadata)), event.version)
-            )
-        except sqlite3.IntegrityError:
-            from .exceptions import EventAlreadyExistsException
-            raise EventAlreadyExistsException(f"El evento {event.event_id} ya existe en el repositorio persistente.")
-        except sqlite3.Error as e:
-            raise EventStorageException(f"Failed to append event: {e}")
+        with self._lock:
+            conn = self._get_conn()
+            try:
+                conn.execute(
+                    "INSERT INTO system_events (event_id, workspace_id, causation_id, correlation_id, aggregate_id, aggregate_type, event_type, timestamp, payload, metadata, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (event.event_id, event.workspace_id, event.causation_id, event.correlation_id, event.aggregate_id, event.aggregate_type, event.event_type, event.timestamp, json.dumps(dict(event.payload)), json.dumps(dict(event.metadata)), event.version)
+                )
+            except sqlite3.IntegrityError:
+                from .exceptions import EventAlreadyExistsException
+                raise EventAlreadyExistsException(f"El evento {event.event_id} ya existe en el repositorio persistente.")
+            except sqlite3.Error as e:
+                raise EventStorageException(f"Failed to append event: {e}")
 
     def persist_security_alert(self, event: SystemEvent) -> None:
         if event.event_type != 'SecurityAlert':
             raise ValueError('Only SecurityAlert events are allowed via this bypass.')
-        conn = self._get_conn()
-        try:
-            conn.execute(
-                "INSERT INTO system_events (event_id, workspace_id, causation_id, correlation_id, aggregate_id, aggregate_type, event_type, timestamp, payload, metadata, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (event.event_id, event.workspace_id, event.causation_id, event.correlation_id, event.aggregate_id, event.aggregate_type, event.event_type, event.timestamp, json.dumps(dict(event.payload)), json.dumps(dict(event.metadata)), event.version)
-            )
-        except sqlite3.IntegrityError:
-            from .exceptions import EventAlreadyExistsException
-            raise EventAlreadyExistsException(f"El evento {event.event_id} ya existe en el repositorio persistente.")
-        except sqlite3.Error as e:
-            raise EventStorageException(f"Failed to append security alert: {e}")
+        with self._lock:
+            conn = self._get_conn()
+            try:
+                conn.execute(
+                    "INSERT INTO system_events (event_id, workspace_id, causation_id, correlation_id, aggregate_id, aggregate_type, event_type, timestamp, payload, metadata, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (event.event_id, event.workspace_id, event.causation_id, event.correlation_id, event.aggregate_id, event.aggregate_type, event.event_type, event.timestamp, json.dumps(dict(event.payload)), json.dumps(dict(event.metadata)), event.version)
+                )
+            except sqlite3.IntegrityError:
+                from .exceptions import EventAlreadyExistsException
+                raise EventAlreadyExistsException(f"El evento {event.event_id} ya existe en el repositorio persistente.")
+            except sqlite3.Error as e:
+                raise EventStorageException(f"Failed to append security alert: {e}")
 
     def _row_to_event(self, row) -> SystemEvent:
         event_id, workspace_id, causation_id, correlation_id, aggregate_id, aggregate_type, event_type, timestamp, payload, metadata, version = row
@@ -115,47 +125,60 @@ class PersistentEventStore(EventStore):
 
     def get(self, event_id: str, workspace_id: Optional[str] = None) -> Optional[SystemEvent]:
         self._validate_workspace(workspace_id)
-        conn = self._get_conn()
-        try:
-            cursor = conn.execute("SELECT * FROM system_events WHERE event_id = ? AND workspace_id = ?", (event_id, workspace_id))
-            row = cursor.fetchone()
-            if row:
-                return self._row_to_event(row)
-        except sqlite3.Error as e:
-            raise EventStorageException(f"Failed to get event: {e}")
-        return None
+        with self._lock:
+            conn = self._get_conn()
+            try:
+                cursor = conn.execute("SELECT * FROM system_events WHERE event_id = ? AND workspace_id = ?", (event_id, workspace_id))
+                row = cursor.fetchone()
+                if row:
+                    return self._row_to_event(row)
+            except sqlite3.Error as e:
+                raise EventStorageException(f"Failed to get event: {e}")
+            return None
 
     def list(self, workspace_id: Optional[str] = None) -> List[SystemEvent]:
         self._validate_workspace(workspace_id)
-        conn = self._get_conn()
-        try:
-            cursor = conn.execute("SELECT * FROM system_events WHERE workspace_id = ? ORDER BY timestamp ASC", (workspace_id,))
-            return [self._row_to_event(row) for row in cursor.fetchall()]
-        except sqlite3.Error as e:
-            raise EventStorageException(f"Failed to list events: {e}")
+        with self._lock:
+            conn = self._get_conn()
+            try:
+                cursor = conn.execute("SELECT * FROM system_events WHERE workspace_id = ? ORDER BY timestamp ASC", (workspace_id,))
+                return [self._row_to_event(row) for row in cursor.fetchall()]
+            except sqlite3.Error as e:
+                raise EventStorageException(f"Failed to list events: {e}")
 
     def query(self, event_type: str, workspace_id: Optional[str] = None) -> List[SystemEvent]:
         self._validate_workspace(workspace_id)
-        conn = self._get_conn()
-        try:
-            cursor = conn.execute("SELECT * FROM system_events WHERE event_type = ? AND workspace_id = ? ORDER BY timestamp ASC", (event_type, workspace_id))
-            return [self._row_to_event(row) for row in cursor.fetchall()]
-        except sqlite3.Error as e:
-            raise EventStorageException(f"Failed to query events: {e}")
+        with self._lock:
+            conn = self._get_conn()
+            try:
+                cursor = conn.execute("SELECT * FROM system_events WHERE event_type = ? AND workspace_id = ? ORDER BY timestamp ASC", (event_type, workspace_id))
+                return [self._row_to_event(row) for row in cursor.fetchall()]
+            except sqlite3.Error as e:
+                raise EventStorageException(f"Failed to query events: {e}")
+
     def check_correlation_exists(self, correlation_id: str) -> bool:
-        conn = self._get_conn()
-        cursor = conn.cursor()
-        cursor.execute("SELECT 1 FROM system_events WHERE correlation_id = ? LIMIT 1", (correlation_id,))
-        return cursor.fetchone() is not None
+        with self._lock:
+            conn = self._get_conn()
+            cursor = conn.cursor()
+            cursor.execute("SELECT 1 FROM system_events WHERE correlation_id = ? LIMIT 1", (correlation_id,))
+            return cursor.fetchone() is not None
 
     def get_events_by_correlation(self, correlation_id: str, workspace_id: str) -> List[SystemEvent]:
         self._validate_workspace(workspace_id)
-        conn = self._get_conn()
-        cursor = conn.cursor()
-        cursor.execute("SELECT * FROM system_events WHERE workspace_id = ? AND correlation_id = ? ORDER BY timestamp ASC", (workspace_id, correlation_id))
-        return [self._row_to_event(r) for r in cursor.fetchall()]
+        with self._lock:
+            conn = self._get_conn()
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM system_events WHERE workspace_id = ? AND correlation_id = ? ORDER BY timestamp ASC", (workspace_id, correlation_id))
+            return [self._row_to_event(r) for r in cursor.fetchall()]
 
     def close(self):
-        if hasattr(self._local, "conn"):
-            self._local.conn.close()
-            delattr(self._local, "conn")
+        with self._lock:
+            self._closed = True
+            for conn in self._connections:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+            self._connections.clear()
+            if hasattr(self._local, "conn"):
+                delattr(self._local, "conn")

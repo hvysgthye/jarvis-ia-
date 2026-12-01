@@ -109,7 +109,7 @@ class StepEngine:
         if tool_res.success:
             self._publish_event("ToolSucceeded", correlation_id=request.task_id, causation_id=request.task_id, payload={"tool_name": tool.name}, workspace_id=ctx.workspace_id)
         else:
-            self._publish_event("ToolFailed", correlation_id=request.task_id, causation_id=request.task_id, payload={"tool_name": tool.name, "error": tool_res.error}, workspace_id=ctx.workspace_id)
+            self._publish_event("ToolFailed", correlation_id=request.task_id, causation_id=request.task_id, payload={"tool_name": tool.name, "error": tool_res.error_message}, workspace_id=ctx.workspace_id)
 
         step_res = StepResult(
             step_index=state.current_step_index + 1,

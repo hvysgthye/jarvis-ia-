@@ -5,7 +5,7 @@ Facade central que coordina el flujo completo según el Diseño Técnico (Misió
 
 import time
 import uuid
-from typing import Callable, Optional, Dict, Any
+from typing import Callable, Optional, Dict, Any, List
 from jarvis.events import SystemEvent
 from jarvis.events.exceptions import (
     EventStorageException,
@@ -96,6 +96,14 @@ class CoreEngine(EventSubscriber):
     def state(self) -> CoreState:
         return self._lifecycle.state
 
+    @property
+    def active_mission_count(self) -> int:
+        return self._lifecycle.active_mission_count
+
+    @property
+    def active_missions(self):
+        return self._lifecycle.active_missions
+
     def start(self) -> None:
         """Inicia el ciclo de vida del Core."""
         self._lifecycle.start()
@@ -121,7 +129,7 @@ class CoreEngine(EventSubscriber):
         if getattr(self, "_logger_ext", None):
             self._logger_ext.info(f"Processing mission {req_id}", trace_ctx=trace_ctx)
 
-        if self._lifecycle.state != CoreState.READY:
+        if not self._lifecycle.begin_mission(req_id):
             try:
                 self._publish_event("MissionRejected", correlation_id=req_id, causation_id=req_id, payload={"reason": "CORE_NOT_READY"}, workspace_id=request.workspace_id)
             except (EventStorageException, InvalidEventPayloadException):
@@ -156,17 +164,18 @@ class CoreEngine(EventSubscriber):
                     )
                 raise e
             
-            if evt: current_causation = evt.event_id
+            if evt:
+                current_causation = evt.event_id
             
-            self._lifecycle.set_running()
             # 1. Análisis de intención
             intent = self._intent_analyzer.analyze(request)
 
-            # 2. Resolución de contexto
-            context = self._context_manager.resolve_context(request, intent)
-            context.session_metadata["correlation_id"] = req_id
-            context.session_metadata["causation_id"] = current_causation
-            context.session_metadata["trace_context"] = trace_ctx
+            # 2. Resolución de contexto inmutable
+            context = self._context_manager.resolve_context(request, intent).with_metadata(
+                correlation_id=req_id,
+                causation_id=current_causation,
+                trace_context=trace_ctx,
+            )
 
             # 3. Enrutamiento a plan de ejecución
             plan = self._task_router.resolve_route(intent, context)
@@ -176,6 +185,43 @@ class CoreEngine(EventSubscriber):
 
             # 5. Ejecución coordinada
             result = self._orchestrator.execute_plan(plan, context)
+
+            if not result.success:
+                error_msg = (
+                    (result.data.get("error") if isinstance(result.data, dict) else None)
+                    or result.output_text
+                    or "La capacidad falló durante la ejecución."
+                )
+                try:
+                    self._publish_event(
+                        "MissionFailed",
+                        correlation_id=req_id,
+                        causation_id=current_causation,
+                        payload={
+                            "execution_id": result.execution_id,
+                            "code": "CAPABILITY_EXECUTION_FAILED",
+                            "message": error_msg,
+                        },
+                        workspace_id=request.workspace_id,
+                    )
+                except (EventStorageException, InvalidEventPayloadException, WorkspaceAccessDeniedException, SecurityPolicyException):
+                    pass
+                return CoreResponse(
+                    request_id=req_id,
+                    status=CoreStatus.ERROR,
+                    execution_id=result.execution_id,
+                    text_output=result.output_text,
+                    data=result.data,
+                    error=CoreErrorDetails(
+                        code="CAPABILITY_EXECUTION_FAILED",
+                        message=error_msg,
+                        details={
+                            "plan_id": plan.plan_id,
+                            "target": result.data.get("target") if isinstance(result.data, dict) else plan.assigned_target,
+                        },
+                    ),
+                    timestamp=timestamp_now,
+                )
 
             self._publish_event("MissionCompleted", correlation_id=req_id, causation_id=current_causation, payload={"execution_id": result.execution_id}, workspace_id=request.workspace_id)
             return CoreResponse(
@@ -259,6 +305,7 @@ class CoreEngine(EventSubscriber):
             )
 
         finally:
+            self._lifecycle.end_mission(req_id)
             if self._lifecycle.state != CoreState.FAILED:
                 self._lifecycle.set_idle()
 
@@ -354,15 +401,43 @@ class CoreEngine(EventSubscriber):
             )
 
             intent_obj = self._intent_analyzer.analyze(recovery_req)
-            context = self._context_manager.resolve_context(recovery_req, intent_obj)
-            context.session_metadata["correlation_id"] = corr_id
-            context.session_metadata["causation_id"] = current_causation
-            context.session_metadata["is_recovery"] = True
-            context.session_metadata["start_step"] = start_step
+            context = self._context_manager.resolve_context(recovery_req, intent_obj).with_metadata(
+                correlation_id=corr_id,
+                causation_id=current_causation,
+                is_recovery=True,
+                start_step=start_step,
+            )
 
             plan = self._task_router.resolve_route(intent_obj, context)
             self._gatekeeper.verify_authorization(plan)
             result = self._orchestrator.execute_plan(plan, context)
+
+            if not result.success:
+                error_msg = (
+                    (result.data.get("error") if isinstance(result.data, dict) else None)
+                    or result.output_text
+                    or "La capacidad falló durante la recuperación."
+                )
+                self._publish_event(
+                    event_type="MissionFailed",
+                    correlation_id=corr_id,
+                    causation_id=current_causation,
+                    payload={
+                        "execution_id": result.execution_id,
+                        "recovered": True,
+                        "code": "CAPABILITY_EXECUTION_FAILED",
+                        "message": error_msg,
+                    },
+                    workspace_id=workspace_id,
+                    event_id=f"MF_{corr_id}"
+                )
+                recovered_results.append({
+                    "mission_id": corr_id,
+                    "status": "FAILED",
+                    "execution_id": result.execution_id,
+                    "error": error_msg,
+                })
+                continue
 
             # Publicar MissionCompleted enlazando la causación de recuperación
             self._publish_event(

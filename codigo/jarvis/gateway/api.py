@@ -1,32 +1,175 @@
 import asyncio
-import time
-import uuid
-import sqlite3
-from typing import Optional, Set
-from fastapi import FastAPI, Header, HTTPException, Request, Depends, WebSocket, WebSocketDisconnect
-from starlette import status
-from pydantic import BaseModel
-
-try:
-    from jarvis.bootstrap.container import DependencyContainer
-    from jarvis.core.contracts import CoreRequest
-    from jarvis.events.contracts import SystemEvent
-    from jarvis.events.subscribers import EventSubscriber, SubscriberPool
-    from jarvis.resilience.rate_limiter import RateLimiter, RateLimiterExceededException
-except ImportError:
-    from codigo.bootstrap.container import DependencyContainer
-    from codigo.core.contracts import CoreRequest
-    from codigo.events.contracts import SystemEvent
-    from codigo.events.subscribers import EventSubscriber, SubscriberPool
-    from codigo.resilience.rate_limiter import RateLimiter, RateLimiterExceededException
-
-
+from collections.abc import Mapping
+from contextlib import asynccontextmanager
 import logging
+import os
+import time
+from typing import Any, Callable, Optional, Protocol, Set
+import uuid
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field, field_validator
+from starlette import status
+
+from jarvis.core.lifecycle import CoreState
+from jarvis.events.contracts import SystemEvent
+from jarvis.events.exceptions import SecurityPolicyException, WorkspaceAccessDeniedException
+from jarvis.events.subscribers import EventSubscriber, SubscriberPool
+from jarvis.events.workspace_registry import WorkspaceRegistry
+from jarvis.resilience.rate_limiter import RateLimiter, RateLimiterExceededException
+from jarvis.security.contracts import UserIdentity
 
 _logger = logging.getLogger(__name__)
+_RESERVED_WORKSPACES = frozenset({"system", "system_security"})
 
-app = FastAPI(title="JARVIS API Gateway", version="1.0.0")
 
+class ContainerResolver(Protocol):
+    """Contrato estructural de contenedor IoC (rompe ciclo gateway <-> bootstrap)."""
+
+    def resolve(self, token: str) -> Any: ...
+
+
+_container_factory: Optional[Callable[[], Any]] = None
+_runtime_factory: Optional[Callable[[Any], Any]] = None
+
+
+def register_container_factory(factory: Callable[[], Any]) -> None:
+    """Registra la fábrica de contenedores IoC desde la raíz de composición (bootstrap)."""
+    global _container_factory
+    _container_factory = factory
+
+
+def register_runtime_factory(factory: Callable[[Any], Any]) -> None:
+    """Registra la fábrica de RuntimeEngine desde la capa runtime (sin acoplamiento inverso)."""
+    global _runtime_factory
+    _runtime_factory = factory
+
+
+def _is_auth_enabled() -> bool:
+    """Evalúa dinámicamente si la autenticación HTTP/WS está habilitada (fail-closed por defecto)."""
+    raw = os.environ.get("JARVIS_AUTH_ENABLED", "true").strip().lower()
+    return raw not in ("false", "0", "no", "off")
+
+
+def _extract_bearer_token(auth_header: Optional[str]) -> Optional[str]:
+    if not auth_header or not isinstance(auth_header, str):
+        return None
+    scheme, sep, token = auth_header.strip().partition(" ")
+    if not sep or scheme.lower() != "bearer":
+        return None
+    cleaned = token.strip()
+    return cleaned or None
+
+
+def _authenticate_http_request(
+    authorization: Optional[str],
+    workspace_id: str,
+    required_permission: str,
+    container: ContainerResolver,
+) -> Optional[UserIdentity]:
+    ws_id = workspace_id.strip()
+    if not ws_id:
+        raise HTTPException(status_code=400, detail="X-Workspace-ID header is required")
+
+    if ws_id in _RESERVED_WORKSPACES:
+        raise HTTPException(status_code=403, detail="Access denied: reserved workspace")
+
+    if not _is_auth_enabled():
+        return None
+
+    token = _extract_bearer_token(authorization)
+    if not token:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    try:
+        session_mgr = container.resolve("SessionManager")
+        rbac = container.resolve("RBACManager")
+    except Exception as exc:  # noqa: BLE001
+        _logger.error("Security subsystems unavailable in container: %s", exc)
+        raise HTTPException(status_code=503, detail="Security service unavailable")
+
+    identity = session_mgr.validate_session(token)
+    if identity is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    if not rbac.has_permission(identity, required_permission):
+        raise HTTPException(status_code=403, detail="Insufficient permissions")
+
+    if not rbac.can_access_workspace(identity, ws_id, external_api=True):
+        raise HTTPException(status_code=403, detail="Access denied for workspace")
+
+    return identity
+
+
+@asynccontextmanager
+async def lifespan(fastapi_app: FastAPI):
+    c = get_container()
+    bus = c.resolve("SystemEventBus")
+    core = c.resolve("CoreEngine")
+
+    runtime = None
+    started_bus = False
+    started_core = False
+
+    if _runtime_factory is not None and core.state in (CoreState.UNINITIALIZED, CoreState.SHUTDOWN):
+        runtime = _runtime_factory(c)
+        runtime.bootstrap_and_start()
+        fastapi_app.state.runtime = runtime
+    else:
+        if not bus.is_running:
+            bus.start()
+            started_bus = True
+
+        if core.state in (CoreState.UNINITIALIZED, CoreState.SHUTDOWN):
+            core.start()
+            started_core = True
+
+    try:
+        yield
+    finally:
+        if runtime is not None:
+            try:
+                runtime.shutdown()
+            finally:
+                if hasattr(fastapi_app.state, "runtime"):
+                    delattr(fastapi_app.state, "runtime")
+        else:
+            if started_core and core.state != CoreState.SHUTDOWN:
+                core.shutdown()
+            if started_bus and bus.is_running:
+                bus.stop()
+
+
+app = FastAPI(title="JARVIS API Gateway", version="1.0.0", lifespan=lifespan)
+
+# CORS restrictivo por defecto (nunca wildcard '*')
+_raw_cors_origins = os.environ.get("JARVIS_CORS_ORIGINS", "")
+_cors_origins = [origin.strip() for origin in _raw_cors_origins.split(",") if origin.strip() and origin.strip() != "*"]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Authorization", "Content-Type", "X-Workspace-ID", "X-Idempotency-Key"],
+)
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
 
 
 def get_container():
@@ -36,17 +179,41 @@ def get_container():
     if override is not None:
         return override()
     if not hasattr(app.state, "container"):
-        app.state.container = DependencyContainer.build_default()
+        if _container_factory is None:
+            raise RuntimeError(
+                "No container factory registered for JARVIS API Gateway. "
+                "Import jarvis.bootstrap or construct via jarvis.bootstrap.create_api_app()."
+            )
+        app.state.container = _container_factory()
     return app.state.container
+
+
+def create_gateway_app(container_factory: Optional[Callable[[], Any]] = None) -> FastAPI:
+    """Configura la fábrica de contenedores y devuelve la instancia FastAPI del Gateway."""
+    if container_factory is not None:
+        register_container_factory(container_factory)
+        if hasattr(app.state, "container"):
+            delattr(app.state, "container")
+    return app
+
 
 def get_rate_limiter() -> RateLimiter:
     if not hasattr(app.state, "rate_limiter"):
         app.state.rate_limiter = RateLimiter(max_calls_per_window=10, window_seconds=1.0)
     return app.state.rate_limiter
 
+
 class MissionPayload(BaseModel):
-    intent: str
+    intent: str = Field(..., min_length=1, max_length=10000)
     metadata: Optional[dict] = None
+
+    @field_validator("intent")
+    @classmethod
+    def intent_must_not_be_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("intent must not be empty or whitespace")
+        return value
+
 
 class WebSocketMissionSubscriber(EventSubscriber):
     """Suscriptor FAST que filtra eventos por workspace y mission_id (ARB-13 Fase D)."""
@@ -72,6 +239,18 @@ class WebSocketMissionSubscriber(EventSubscriber):
                 except Exception as _exc:  # noqa: BLE001
                     _logger.debug("WebSocket queue push error for mission %s: %s", self.mission_id, _exc)
 
+
+def _to_json_safe(value: Any) -> Any:
+    """Convierte recursivamente MappingProxyType/Mapping/tuplas a estructuras serializables en JSON."""
+    if isinstance(value, Mapping):
+        return {str(k): _to_json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_to_json_safe(item) for item in value]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
+
+
 def serialize_event(event: SystemEvent) -> dict:
     """Serialización determinista de eventos para clientes WebSocket."""
     return {
@@ -83,33 +262,25 @@ def serialize_event(event: SystemEvent) -> dict:
         "aggregate_type": event.aggregate_type,
         "workspace_id": event.workspace_id,
         "timestamp": event.timestamp,
-        "payload": dict(event.payload) if event.payload else {},
-        "version": event.version
+        "payload": _to_json_safe(event.payload) if event.payload else {},
+        "version": event.version,
     }
 
-@app.on_event("startup")
-def startup_event():
-    c = get_container()
-    bus = c.resolve("SystemEventBus")
-    if not bus.is_running:
-        bus.start()
-
-@app.on_event("shutdown")
-def shutdown_event():
-    if hasattr(app.state, "container"):
-        bus = app.state.container.resolve("SystemEventBus")
-        bus.stop()
 
 @app.post("/api/v1/missions", status_code=202)
 def create_mission(
     payload: MissionPayload,
     x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
     x_idempotency_key: Optional[str] = Header(None, alias="X-Idempotency-Key"),
-    container: DependencyContainer = Depends(get_container)
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
 ):
     ws_id = x_workspace_id.strip()
-    if not ws_id:
-        raise HTTPException(status_code=400, detail="X-Workspace-ID header is required")
+    identity = _authenticate_http_request(authorization, ws_id, "execute", container)
+
+    # Validar registro del workspace ANTES de rate_limiter para prevenir OOM por fuzzing de headers
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
 
     # RateLimiter Fail-Closed por workspace (ARB-13 Fase E)
     rate_limiter = get_rate_limiter()
@@ -122,6 +293,9 @@ def create_mission(
         raise e
 
     correlation_id = x_idempotency_key if x_idempotency_key else f"MISSION_{uuid.uuid4().hex}"
+    evt_metadata = {"source": "api"}
+    if identity is not None:
+        evt_metadata["user_id"] = identity.user_id
 
     bus = container.resolve("SystemEventBus")
     evt = SystemEvent(
@@ -133,24 +307,35 @@ def create_mission(
         aggregate_type="GatewayAPI",
         event_type="MissionReceived",
         payload={"intent": payload.intent, "metadata": payload.metadata or {}},
-        metadata={"source": "api"},
-        workspace_id=ws_id
+        metadata=evt_metadata,
+        workspace_id=ws_id,
     )
 
     try:
         bus.publish(evt)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except (WorkspaceAccessDeniedException, SecurityPolicyException) as exc:
+        _logger.warning("Mission rejected by security/governance policy in workspace '%s': %s", ws_id, exc)
+        raise HTTPException(status_code=403, detail="Operation denied by security policy")
+    except Exception:  # noqa: BLE001
+        _logger.exception("Unhandled error publishing mission in workspace '%s'", ws_id)
+        raise HTTPException(status_code=500, detail="Internal server error")
 
     return {"status": "ACCEPTED", "correlation_id": correlation_id}
+
 
 @app.get("/api/v1/missions/{mission_id}")
 def get_mission_status(
     mission_id: str,
     x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
-    container: DependencyContainer = Depends(get_container)
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
 ):
     ws_id = x_workspace_id.strip()
+    _authenticate_http_request(authorization, ws_id, "read", container)
+
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
     store = container.resolve("EventStore")
 
     workspace_events = store.get_events_by_correlation(mission_id, ws_id)
@@ -164,29 +349,61 @@ def get_mission_status(
         return {"status": "COMPLETED", "mission_id": mission_id}
     elif "MissionFailed" in event_types:
         return {"status": "FAILED", "mission_id": mission_id}
+    elif "MissionRejected" in event_types:
+        return {"status": "REJECTED", "mission_id": mission_id}
     elif "MissionAccepted" in event_types:
         return {"status": "IN_PROGRESS", "mission_id": mission_id}
     else:
         return {"status": "PENDING", "mission_id": mission_id}
 
+
 @app.websocket("/api/v1/ws/missions/{mission_id}")
 async def websocket_mission_stream(
     websocket: WebSocket,
-    mission_id: str
+    mission_id: str,
 ):
     """
-    Endpoint WebSocket para streaming reactivo de misiones (ARB-13 Fase D).
-    Valida workspace_id del contexto autorizado, aísla multi-tenant y resuelve carreras replay/vivo.
+    Endpoint WebSocket para streaming reactivo de misiones (ARB-13 Fase D + Auth/RBAC Fase B).
+    Valida autenticación Bearer/token, RBAC multi-tenant, workspace autorizado y carreras replay/vivo.
     """
-    # 1. Validación de contexto de autorización: header o query param
+    # 1. Validación de contexto de workspace: header o query param
     raw_ws = websocket.headers.get("x-workspace-id") or websocket.query_params.get("workspace_id")
     if not raw_ws or not raw_ws.strip():
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="X-Workspace-ID header is required")
         return
 
     workspace_id = raw_ws.strip()
+    if workspace_id in _RESERVED_WORKSPACES:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Access denied: reserved workspace")
+        return
 
     container = get_container()
+
+    if _is_auth_enabled():
+        raw_auth = websocket.headers.get("authorization")
+        token = _extract_bearer_token(raw_auth) or websocket.query_params.get("token")
+        if not token:
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Authentication required")
+            return
+        try:
+            session_mgr = container.resolve("SessionManager")
+            rbac = container.resolve("RBACManager")
+        except Exception:  # noqa: BLE001
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Authentication unavailable")
+            return
+
+        identity = session_mgr.validate_session(token)
+        if identity is None:
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Invalid or expired token")
+            return
+        if not rbac.has_permission(identity, "read") or not rbac.can_access_workspace(identity, workspace_id, external_api=True):
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Access denied")
+            return
+
+    if not WorkspaceRegistry.is_authorized(workspace_id):
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Workspace not authorized")
+        return
+
     store = container.resolve("EventStore")
     bus = container.resolve("SystemEventBus")
 
@@ -243,9 +460,10 @@ async def websocket_mission_stream(
         pass
     except Exception as _exc:  # noqa: BLE001
         _logger.warning("WebSocket stream error for mission %s: %s", mission_id, _exc)
+        try:
+            await websocket.close(code=status.WS_1011_INTERNAL_ERROR)
+        except Exception:  # noqa: BLE001
+            pass
     finally:
         # 6. Desuscripción limpia garantizada en todo camino de terminación
         bus.unsubscribe("*", subscriber)
-
-
-

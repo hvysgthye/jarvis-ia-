@@ -97,8 +97,10 @@ class DependencyContainer:
         
         if cfg.infrastructure_mode == 'real':
             from jarvis.events.persistent_event_store import PersistentEventStore
+            from jarvis.events.workspace_registry import WorkspaceRegistry
             from jarvis.observability.metrics import SQLiteMetricsEngine
             from jarvis.observability.logger import SQLiteLogger
+            WorkspaceRegistry.configure_persistence(cfg.db_path)
             container.register_instance('EventStore', PersistentEventStore(db_path=cfg.db_path))
             container.register_instance('MetricsEngine', SQLiteMetricsEngine(db_path=getattr(cfg, "telemetry_db_path", "telemetry.db")))
             container.register_instance('Logger', SQLiteLogger(db_path=getattr(cfg, "telemetry_db_path", "telemetry.db")))
@@ -111,6 +113,43 @@ class DependencyContainer:
             container.register_instance('Logger', EnterpriseLogger())
             
         container.register_factory("SystemEventBus", lambda c: SystemEventBus(store=c.resolve("EventStore")), Scope.SINGLETON)
+
+        # 1.5 Registrar Subsistemas de Seguridad (TASK-B1 / TASK-B2)
+        from jarvis.security import (
+            AuthenticationManager,
+            CredentialStore,
+            IdentityProvider,
+            RBACManager,
+            SessionManager,
+        )
+        container.register_factory("CredentialStore", lambda c: CredentialStore(), Scope.SINGLETON)
+        container.register_factory("IdentityProvider", lambda c: IdentityProvider(), Scope.SINGLETON)
+        container.register_factory("SessionManager", lambda c: SessionManager(), Scope.SINGLETON)
+        container.register_factory(
+            "AuthenticationManager",
+            lambda c: AuthenticationManager(
+                c.resolve("CredentialStore"),
+                c.resolve("IdentityProvider"),
+                c.resolve("SessionManager"),
+            ),
+            Scope.SINGLETON,
+        )
+        container.register_factory("RBACManager", lambda c: RBACManager(), Scope.SINGLETON)
+
+        # 1.6 Conectar Subpaquetes de Persistencia y Caché Multi-Tenant en DI (TASK-C3)
+        from jarvis.performance.cache import ToolCache
+        from jarvis.persistence.snapshot import SnapshotEngine
+        from jarvis.persistence.sqlite_snapshot_engine import SQLiteSnapshotEngine
+
+        container.register_factory("ToolCache", lambda c: ToolCache(capacity=256, ttl_seconds=60.0), Scope.SINGLETON)
+        if cfg.infrastructure_mode == "real":
+            container.register_factory(
+                "SnapshotEngine",
+                lambda c: SQLiteSnapshotEngine(db_path=cfg.db_path),
+                Scope.SINGLETON,
+            )
+        else:
+            container.register_factory("SnapshotEngine", lambda c: SnapshotEngine(), Scope.SINGLETON)
 
         # 2. Registrar Subsistemas
         container.register_factory("MemoryEngine", lambda c: SystemProviders.provide_memory_engine(c.resolve("SystemConfiguration"), c.resolve("SystemEventBus")), Scope.SINGLETON)

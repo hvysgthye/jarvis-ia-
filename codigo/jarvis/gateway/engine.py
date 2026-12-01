@@ -4,13 +4,7 @@ Facade central de frontera que coordina validación, normalización, despacho y 
 """
 
 import time
-import sys
-from pathlib import Path
 from typing import Optional
-
-codigo_path = Path(__file__).resolve().parent.parent
-if str(codigo_path) not in sys.path:
-    sys.path.insert(0, str(codigo_path))
 
 from jarvis.core import CoreEngine, CoreState
 from .contracts import (
