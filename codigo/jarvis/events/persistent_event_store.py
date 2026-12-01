@@ -7,11 +7,23 @@ Implements durable storage for SystemEvents using SQLite.
 import sqlite3
 import json
 import threading
-from typing import List, Optional
+from collections.abc import Mapping
+from typing import Any, List, Optional
 from .contracts import SystemEvent
 from .event_store import EventStore
 from .exceptions import WorkspaceAccessDeniedException, EventStorageException
 from .workspace_registry import WorkspaceRegistry
+
+
+def _normalize_payload(obj: Any) -> Any:
+    """Convierte recursivamente MappingProxyType, tuple, set y frozenset a tipos JSON nativos."""
+    if isinstance(obj, Mapping):
+        return {str(k): _normalize_payload(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        return [_normalize_payload(item) for item in obj]
+    if isinstance(obj, (str, int, float, bool)) or obj is None:
+        return obj
+    return str(obj)
 
 class PersistentEventStore(EventStore):
     def __init__(self, db_path: str = "events.db"):
@@ -77,7 +89,19 @@ class PersistentEventStore(EventStore):
             try:
                 conn.execute(
                     "INSERT INTO system_events (event_id, workspace_id, causation_id, correlation_id, aggregate_id, aggregate_type, event_type, timestamp, payload, metadata, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (event.event_id, event.workspace_id, event.causation_id, event.correlation_id, event.aggregate_id, event.aggregate_type, event.event_type, event.timestamp, json.dumps(dict(event.payload)), json.dumps(dict(event.metadata)), event.version)
+                    (
+                        event.event_id,
+                        event.workspace_id,
+                        event.causation_id,
+                        event.correlation_id,
+                        event.aggregate_id,
+                        event.aggregate_type,
+                        event.event_type,
+                        event.timestamp,
+                        json.dumps(_normalize_payload(event.payload)) if event.payload else "{}",
+                        json.dumps(_normalize_payload(event.metadata)) if event.metadata else "{}",
+                        event.version,
+                    ),
                 )
             except sqlite3.IntegrityError:
                 from .exceptions import EventAlreadyExistsException
@@ -93,7 +117,19 @@ class PersistentEventStore(EventStore):
             try:
                 conn.execute(
                     "INSERT INTO system_events (event_id, workspace_id, causation_id, correlation_id, aggregate_id, aggregate_type, event_type, timestamp, payload, metadata, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (event.event_id, event.workspace_id, event.causation_id, event.correlation_id, event.aggregate_id, event.aggregate_type, event.event_type, event.timestamp, json.dumps(dict(event.payload)), json.dumps(dict(event.metadata)), event.version)
+                    (
+                        event.event_id,
+                        event.workspace_id,
+                        event.causation_id,
+                        event.correlation_id,
+                        event.aggregate_id,
+                        event.aggregate_type,
+                        event.event_type,
+                        event.timestamp,
+                        json.dumps(_normalize_payload(event.payload)) if event.payload else "{}",
+                        json.dumps(_normalize_payload(event.metadata)) if event.metadata else "{}",
+                        event.version,
+                    ),
                 )
             except sqlite3.IntegrityError:
                 from .exceptions import EventAlreadyExistsException

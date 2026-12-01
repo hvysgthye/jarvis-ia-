@@ -247,14 +247,24 @@ class Orchestrator:
                 details={"plan_id": plan.plan_id}
             )
 
-    def configure_dependencies(self, agent_engine: AgentEngine, memory_engine=None, logger=None, metrics_engine=None) -> None:
-        """Inyecta dependencias de AgentEngine y MemoryEngine sin exponer atributos privados."""
+    def configure_dependencies(
+        self,
+        agent_engine: AgentEngine,
+        memory_engine=None,
+        logger=None,
+        metrics_engine=None,
+        cognitive_engine=None,
+    ) -> None:
+        """Inyecta dependencias de AgentEngine, MemoryEngine y CognitiveEngine sin exponer privados."""
         self._agent_engine = agent_engine
         self._memory_engine = memory_engine
         self._logger_ext = logger
         self._metrics_ext = metrics_engine
+        self._cognitive_engine = cognitive_engine
         if getattr(self, "_swarm_orch", None):
             self._swarm_orch._logger_ext = logger
+            if cognitive_engine is not None:
+                self._swarm_orch.cognitive = cognitive_engine
 
     def recover_swarm(self, events) -> None:
         if getattr(self, "_swarm_orch", None):

@@ -3,8 +3,13 @@ Motor de Métricas (MetricsEngine) para JARVIS AI.
 Fase III — Programa B.
 """
 
-import time
+import atexit
+import json
+import queue
+import sqlite3
+import sys
 import threading
+import time
 from collections import deque
 from typing import Dict, List, Optional
 from .contracts import MetricEntry
@@ -42,20 +47,15 @@ class MetricsEngine:
             return list(self._metrics)
 
 
-import sqlite3
-import json
-import threading
-import queue
-import time
-import atexit
-
 class SQLiteMetricsEngine(MetricsEngine):
     """Motor de metricas respaldado por SQLite asincrono."""
 
-    def __init__(self, db_path: str, max_entries: int = 1000):
+    def __init__(self, db_path: str, max_entries: int = 1000, max_queue_size: int = 5000):
         super().__init__(max_entries)
         self.db_path = db_path
-        self._queue = queue.Queue()
+        self._max_queue_size = max_queue_size
+        self._dropped_count = 0
+        self._queue = queue.Queue(maxsize=max_queue_size)
         self._stop_event = threading.Event()
         self._init_db()
         self._worker_thread = threading.Thread(target=self._worker_loop, daemon=True)
@@ -83,51 +83,77 @@ class SQLiteMetricsEngine(MetricsEngine):
 
     def _worker_loop(self):
         conn = sqlite3.connect(self.db_path, isolation_level=None)
-        conn.execute("PRAGMA journal_mode=WAL")
-        while not self._stop_event.is_set() or not self._queue.empty():
-            item = None
-            try:
-                item = self._queue.get(timeout=0.1)
-            except queue.Empty:
-                continue
-            # task_done() must be called exactly once per successful get(),
-            # regardless of whether the INSERT succeeds or fails (M3-A fix).
-            try:
-                conn.execute(
-                    "INSERT INTO system_metrics (metric_name, value, unit, tags, timestamp) VALUES (?, ?, ?, ?, ?)",
-                    item
-                )
-            except Exception as exc:  # noqa: BLE001
-                # sys.stderr avoids recursion through SQLiteLogger / SQLiteMetricsEngine.
-                import sys as _sys
-                _sys.stderr.write(
-                    f"[SQLiteMetricsEngine] worker INSERT failed, item dropped: {exc!r}\n"
-                )
-            finally:
-                self._queue.task_done()
-        conn.close()
-        
-    def _shutdown(self):
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            while not self._stop_event.is_set() or not self._queue.empty():
+                item = None
+                try:
+                    item = self._queue.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                # task_done() must be called exactly once per successful get(),
+                # regardless of whether the INSERT succeeds or fails (M3-A fix).
+                try:
+                    conn.execute(
+                        "INSERT INTO system_metrics (metric_name, value, unit, tags, timestamp) VALUES (?, ?, ?, ?, ?)",
+                        item
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    # sys.stderr avoids recursion through SQLiteLogger / SQLiteMetricsEngine.
+                    sys.stderr.write(
+                        f"[SQLiteMetricsEngine] worker INSERT failed, item dropped: {exc!r}\n"
+                    )
+                finally:
+                    self._queue.task_done()
+        finally:
+            conn.close()
+
+    def shutdown(self) -> None:
         self._stop_event.set()
         if self._worker_thread.is_alive():
             self._worker_thread.join(timeout=2.0)
+        try:
+            atexit.unregister(self._shutdown)
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        self.shutdown()
+
+    def _shutdown(self) -> None:
+        self.shutdown()
 
     def record_metric(self, name: str, value: float, unit: str = "ms", tags: Dict[str, str] = None) -> None:
         super().record_metric(name, value, unit, tags)
-        self._queue.put((name, value, unit, json.dumps(tags or {}), time.time()))
+        item = (name, value, unit, json.dumps(tags or {}), time.time())
+        try:
+            self._queue.put_nowait(item)
+        except queue.Full:
+            try:
+                self._queue.get_nowait()
+                self._queue.task_done()
+                self._dropped_count += 1
+            except queue.Empty:
+                pass
+            try:
+                self._queue.put_nowait(item)
+            except queue.Full:
+                self._dropped_count += 1
 
     def get_metrics_by_name(self, name: str) -> List[MetricEntry]:
         self._queue.join()
         conn = sqlite3.connect(self.db_path)
-        cursor = conn.execute("SELECT * FROM system_metrics WHERE metric_name = ? ORDER BY timestamp ASC", (name,))
-        results = []
-        for row in cursor.fetchall():
-            results.append(MetricEntry(
-                metric_name=row[1],
-                value=row[2],
-                unit=row[3],
-                tags=json.loads(row[4]),
-                timestamp=row[5]
-            ))
-        conn.close()
-        return results
+        try:
+            cursor = conn.execute("SELECT * FROM system_metrics WHERE metric_name = ? ORDER BY timestamp ASC", (name,))
+            results = []
+            for row in cursor.fetchall():
+                results.append(MetricEntry(
+                    metric_name=row[1],
+                    value=row[2],
+                    unit=row[3],
+                    tags=json.loads(row[4]),
+                    timestamp=row[5]
+                ))
+            return results
+        finally:
+            conn.close()

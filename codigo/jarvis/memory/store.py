@@ -115,18 +115,28 @@ class CognitiveMemoryStore(IMemoryStore):
                 ON CONFLICT(projection_name) DO UPDATE SET last_sequence_number = excluded.last_sequence_number
                 """, (sequence_number,))
 
-    def update_lifecycle(self, memory_id: str, new_lifecycle: Lifecycle, sequence_number: int) -> None:
+    def update_lifecycle(
+        self,
+        memory_id: str,
+        new_lifecycle: Lifecycle,
+        sequence_number: int,
+        workspace_id: Optional[str] = None,
+    ) -> None:
         import contextlib
         with contextlib.closing(self._get_connection()) as conn:
             with self._transaction(conn):
                 cursor = conn.cursor()
-                cursor.execute("SELECT lifecycle, content FROM memories WHERE memory_id = ?", (memory_id,))
+                cursor.execute("SELECT lifecycle, content, workspace_id FROM memories WHERE memory_id = ?", (memory_id,))
                 row = cursor.fetchone()
                 if not row:
                     raise ValueError(f"Memory {memory_id} not found for lifecycle update")
 
                 current_lifecycle = Lifecycle(row[0])
                 content = row[1]
+                stored_workspace_id = row[2]
+
+                if workspace_id is not None and stored_workspace_id != workspace_id:
+                    raise ValueError(f"Workspace mismatch for memory {memory_id}: expected {workspace_id}, found {stored_workspace_id}")
 
                 if current_lifecycle == Lifecycle.FORGOTTEN:
                     raise ValueError("Invalid transition: Memory is already FORGOTTEN and cannot be mutated")
@@ -142,6 +152,10 @@ class CognitiveMemoryStore(IMemoryStore):
                 VALUES ('cognitive_memory', 1, ?)
                 ON CONFLICT(projection_name) DO UPDATE SET last_sequence_number = excluded.last_sequence_number
                 """, (sequence_number,))
+
+    def close(self) -> None:
+        """Cierre idempotente del store (las conexiones se cierran por operacion)."""
+        return None
 
 
     def get_last_sequence_number(self) -> int:

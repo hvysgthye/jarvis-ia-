@@ -85,6 +85,23 @@ class DependencyContainer:
         finally:
             self._resolving_stack.remove(token)
 
+    def shutdown_resources(self) -> None:
+        """Cierra de forma ordenada todas las instancias resueltas que expongan shutdown o close."""
+        seen_ids = set()
+        for reg in reversed(list(self._registrations.values())):
+            instance = reg.instance
+            if instance is None or id(instance) in seen_ids:
+                continue
+            seen_ids.add(id(instance))
+            for method_name in ("stop", "shutdown", "close"):
+                method = getattr(instance, method_name, None)
+                if callable(method):
+                    try:
+                        method()
+                    except Exception:
+                        pass
+                    break
+
     @classmethod
     def build_default(cls, config: Optional[SystemConfiguration] = None) -> "DependencyContainer":
         """Construye e inicializa el grafo oficial de dependencias de JARVIS AI."""
@@ -152,14 +169,45 @@ class DependencyContainer:
             container.register_factory("SnapshotEngine", lambda c: SnapshotEngine(), Scope.SINGLETON)
 
         # 2. Registrar Subsistemas
-        container.register_factory("MemoryEngine", lambda c: SystemProviders.provide_memory_engine(c.resolve("SystemConfiguration"), c.resolve("SystemEventBus")), Scope.SINGLETON)
-        container.register_factory("AgentEngine", lambda c: SystemProviders.provide_agent_engine(c.resolve("SystemConfiguration"), c.resolve("SystemEventBus")), Scope.SINGLETON)
-        container.register_factory("CoreEngine", lambda c: SystemProviders.provide_core_engine(c.resolve("SystemConfiguration"), c.resolve("AgentEngine"), c.resolve("SystemEventBus"), c.resolve("MemoryEngine"), logger=c.resolve("Logger"), metrics_engine=c.resolve("MetricsEngine")), Scope.SINGLETON)
-        
-        # Cognitive & Learning Engine
-        from jarvis.cognition.engine import CognitiveEngine
+        container.register_factory(
+            "MemoryEngine",
+            lambda c: SystemProviders.provide_memory_engine(
+                c.resolve("SystemConfiguration"),
+                c.resolve("SystemEventBus"),
+            ),
+            Scope.SINGLETON,
+        )
+        container.register_factory(
+            "CognitiveEngine",
+            lambda c: SystemProviders.provide_cognitive_engine(c.resolve("SystemConfiguration")),
+            Scope.SINGLETON,
+        )
+        container.register_factory(
+            "AgentEngine",
+            lambda c: SystemProviders.provide_agent_engine(
+                c.resolve("SystemConfiguration"),
+                c.resolve("SystemEventBus"),
+                cognitive_engine=c.resolve("CognitiveEngine"),
+                memory_engine=c.resolve("MemoryEngine"),
+            ),
+            Scope.SINGLETON,
+        )
+        container.register_factory(
+            "CoreEngine",
+            lambda c: SystemProviders.provide_core_engine(
+                c.resolve("SystemConfiguration"),
+                c.resolve("AgentEngine"),
+                c.resolve("SystemEventBus"),
+                c.resolve("MemoryEngine"),
+                cognitive_engine=c.resolve("CognitiveEngine"),
+                logger=c.resolve("Logger"),
+                metrics_engine=c.resolve("MetricsEngine"),
+            ),
+            Scope.SINGLETON,
+        )
+
+        # Learning Engine
         from jarvis.learning.engine import LearningEngine
-        container.register_factory("CognitiveEngine", lambda c: SystemProviders.provide_cognitive_engine(c.resolve("SystemConfiguration")), Scope.SINGLETON)
         container.register_factory("LearningEngine", lambda c: LearningEngine(c.resolve("SystemEventBus"), c.resolve("MemoryEngine"), c.resolve("CognitiveEngine")), Scope.SINGLETON)
 
         container.register_factory("GatewayEngine", lambda c: SystemProviders.provide_gateway_engine(c.resolve("SystemConfiguration"), c.resolve("CoreEngine")), Scope.SINGLETON)

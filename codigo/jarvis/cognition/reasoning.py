@@ -1,7 +1,6 @@
-import time
 import uuid
 from typing import Any, Dict, List, Optional
-from .contracts import Hypothesis, Observation, ReasoningPlan
+from .contracts import Hypothesis, ReasoningPlan
 from .translation import PromptBuilder, OutputParser
 from jarvis.adapters.mock_adapter import MockLLMAdapter
 
@@ -72,39 +71,42 @@ class ReasoningEngine:
 
     def execute_reasoning_pipeline(self, target_goal: str, context_data: Optional[Dict[str, Any]] = None) -> ReasoningPlan:
         context_data = context_data or {}
-        
-        allowed_caps = ["OBSIDIAN_CAPABILITY", "FAKE_CAPABILITY", "FAIL_CAPABILITY", "UNKNOWN"]
-        if "target" in context_data:
-            allowed_caps.append(context_data["target"])
-            
+
+        raw_caps: List[Any] = []
+        extra_caps = context_data.get("allowed_capabilities")
+        if isinstance(extra_caps, (list, tuple, set)):
+            raw_caps.extend(extra_caps)
+        if context_data.get("target"):
+            raw_caps.append(context_data["target"])
+        if context_data.get("default_target"):
+            raw_caps.append(context_data["default_target"])
+        raw_caps.extend([
+            "LLM_CAPABILITY",
+            "MISSION_HEALTH_CHECK",
+            "OBSIDIAN_CAPABILITY",
+            "OS_TOOL_CAPABILITY",
+            "WORKSPACE_FILE_READ",
+            "FAKE_CAPABILITY",
+            "FAIL_CAPABILITY",
+            "UNKNOWN",
+        ])
+
+        allowed_caps: List[str] = []
+        seen = set()
+        for cap in raw_caps:
+            if isinstance(cap, str) and cap and cap not in seen:
+                seen.add(cap)
+                allowed_caps.append(cap)
+
         req = self._prompt_builder.build_reasoning_request(
             target_goal=target_goal,
             context_data=context_data,
             allowed_capabilities=allowed_caps
         )
-        
+
         res = self._adapter.generate(req)
-        
+
         if not res.success or res.error_message:
             raise ValueError(f"LLM Adapter failure: {res.error_message}")
-            
-        plan = self._output_parser.parse_reasoning_response(res.text_output, allowed_caps)
-        
-        if "target" in context_data:
-            # Overwrite for strict backward compatibility with ARB-4 tests
-            h = Hypothesis(
-                hypothesis_id=plan.selected_hypothesis.hypothesis_id,
-                description=plan.selected_hypothesis.description,
-                confidence_score=plan.selected_hypothesis.confidence_score,
-                target_capability=context_data["target"],
-                parameters=plan.selected_hypothesis.parameters,
-                required_steps=plan.selected_hypothesis.required_steps
-            )
-            plan = ReasoningPlan(
-                plan_id=plan.plan_id,
-                selected_hypothesis=h,
-                rationale=plan.rationale,
-                confidence=plan.confidence
-            )
-            
-        return plan
+
+        return self._output_parser.parse_reasoning_response(res.text_output, allowed_caps)

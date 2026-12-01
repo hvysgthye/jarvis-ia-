@@ -3,7 +3,14 @@ Logger Enterprise Estructurado (EnterpriseLogger).
 Fase III — Programa B.
 """
 
+import atexit
+import json
+import queue
+import sqlite3
+import sys
+import threading
 import time
+from collections import deque
 from typing import Any, Dict, List, Optional
 from .contracts import LogEntry, LogLevel, TraceContext
 
@@ -11,9 +18,15 @@ from .contracts import LogEntry, LogLevel, TraceContext
 class EnterpriseLogger:
     """Logger de nivel Enterprise con niveles TRACE, DEBUG, INFO, WARNING, ERROR, CRITICAL."""
 
-    def __init__(self, min_level: LogLevel = LogLevel.INFO):
+    def __init__(self, min_level: LogLevel = LogLevel.INFO, max_entries: int = 1000):
         self._min_level = min_level
-        self._logs: List[LogEntry] = []
+        self._max_entries = max_entries
+        self._logs: deque = deque(maxlen=max_entries)
+        self._lock = threading.Lock()
+
+    @property
+    def max_entries(self) -> int:
+        return self._max_entries
 
     def log(self, level: LogLevel, message: str, trace_ctx: Optional[TraceContext] = None, extra: Dict[str, Any] = None) -> None:
         if level.value < self._min_level.value:
@@ -26,7 +39,8 @@ class EnterpriseLogger:
             extra=extra or {},
             timestamp=time.time()
         )
-        self._logs.append(entry)
+        with self._lock:
+            self._logs.append(entry)
 
     def info(self, message: str, trace_ctx: Optional[TraceContext] = None) -> None:
         self.log(LogLevel.INFO, message, trace_ctx)
@@ -38,23 +52,27 @@ class EnterpriseLogger:
         self.log(LogLevel.ERROR, message, trace_ctx)
 
     def get_logs(self) -> List[LogEntry]:
-        return self._logs.copy()
+        with self._lock:
+            return list(self._logs)
 
-
-import sqlite3
-import json
-import threading
-import queue
-import sys
-import atexit
 
 class SQLiteLogger(EnterpriseLogger):
     """Logger respaldado por SQLite con cola asincrona para no bloquear el hilo principal (Gate 4)."""
-    
-    def __init__(self, db_path: str, min_level: LogLevel = LogLevel.INFO):
-        super().__init__(min_level)
+
+    def __init__(
+        self,
+        db_path: str,
+        min_level: LogLevel = LogLevel.INFO,
+        max_entries: int = 1000,
+        max_queue_size: int = 5000,
+        max_db_rows: int = 50000,
+    ):
+        super().__init__(min_level, max_entries=max_entries)
         self.db_path = db_path
-        self._queue = queue.Queue()
+        self._max_queue_size = max_queue_size
+        self._max_db_rows = max_db_rows
+        self._dropped_count = 0
+        self._queue = queue.Queue(maxsize=max_queue_size)
         self._stop_event = threading.Event()
         self._init_db()
         self._worker_thread = threading.Thread(target=self._worker_loop, daemon=True)
@@ -84,59 +102,87 @@ class SQLiteLogger(EnterpriseLogger):
 
     def _worker_loop(self):
         conn = sqlite3.connect(self.db_path, isolation_level=None)
-        conn.execute("PRAGMA journal_mode=WAL")
-        while not self._stop_event.is_set() or not self._queue.empty():
-            try:
-                # 100ms timeout
-                item = self._queue.get(timeout=0.1)
-            except queue.Empty:
-                continue
-            # task_done() debe llamarse exactamente una vez por cada get() exitoso,
-            # incluso si falla INSERT, evitando deadlocks en get_logs_by_trace()/_queue.join().
-            try:
-                conn.execute(
-                    "INSERT INTO system_logs (level, message, trace_id, span_id, correlation_id, extra, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    item
-                )
-            except Exception as exc:  # noqa: BLE001
-                sys.stderr.write(
-                    f"[SQLiteLogger] worker INSERT failed, item dropped: {exc!r}\n"
-                )
-            finally:
-                self._queue.task_done()
-        conn.close()
-        
-    def _shutdown(self):
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            while not self._stop_event.is_set() or not self._queue.empty():
+                try:
+                    # 100ms timeout
+                    item = self._queue.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                try:
+                    conn.execute(
+                        "INSERT INTO system_logs (level, message, trace_id, span_id, correlation_id, extra, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        item
+                    )
+                    if self._max_db_rows > 0:
+                        conn.execute(
+                            "DELETE FROM system_logs WHERE id <= (SELECT id FROM system_logs ORDER BY id DESC LIMIT 1 OFFSET ?)",
+                            (self._max_db_rows,)
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    sys.stderr.write(f"[SQLiteLogger] worker INSERT failed, item dropped: {exc!r}\n")
+                finally:
+                    self._queue.task_done()
+        finally:
+            conn.close()
+
+    def shutdown(self) -> None:
         self._stop_event.set()
         if self._worker_thread.is_alive():
             self._worker_thread.join(timeout=2.0)
+        try:
+            atexit.unregister(self._shutdown)
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        self.shutdown()
+
+    def _shutdown(self) -> None:
+        self.shutdown()
 
     def log(self, level: LogLevel, message: str, trace_ctx: Optional[TraceContext] = None, extra: Dict[str, Any] = None) -> None:
         if level.value < self._min_level.value:
             return
-        
+
         super().log(level, message, trace_ctx, extra)
 
         trace_id = trace_ctx.trace_id if trace_ctx else None
         span_id = trace_ctx.span_id if trace_ctx else None
         corr_id = trace_ctx.correlation_id if trace_ctx else None
-        
-        # Enqueue de forma asincrona para no bloquear I/O
-        self._queue.put((level.name, message, trace_id, span_id, corr_id, json.dumps(extra or {}), time.time()))
+
+        # Enqueue de forma asincrona y no bloqueante; si esta llena descarta el mas antiguo
+        item = (level.name, message, trace_id, span_id, corr_id, json.dumps(extra or {}), time.time())
+        try:
+            self._queue.put_nowait(item)
+        except queue.Full:
+            try:
+                self._queue.get_nowait()
+                self._queue.task_done()
+                self._dropped_count += 1
+            except queue.Empty:
+                pass
+            try:
+                self._queue.put_nowait(item)
+            except queue.Full:
+                self._dropped_count += 1
 
     def get_logs_by_trace(self, trace_id: str) -> List[LogEntry]:
         self._queue.join() # Flush events for accurate reading
         conn = sqlite3.connect(self.db_path)
-        cursor = conn.execute("SELECT * FROM system_logs WHERE trace_id = ? ORDER BY timestamp ASC", (trace_id,))
-        results = []
-        for row in cursor.fetchall():
-            tc = TraceContext(trace_id=row[3], span_id=row[4], correlation_id=row[5]) if row[3] else None
-            results.append(LogEntry(
-                level=LogLevel[row[1]],
-                message=row[2],
-                trace_context=tc,
-                extra=json.loads(row[6]),
-                timestamp=row[7]
-            ))
-        conn.close()
-        return results
+        try:
+            cursor = conn.execute("SELECT * FROM system_logs WHERE trace_id = ? ORDER BY timestamp ASC", (trace_id,))
+            results = []
+            for row in cursor.fetchall():
+                tc = TraceContext(trace_id=row[3], span_id=row[4], correlation_id=row[5]) if row[3] else None
+                results.append(LogEntry(
+                    level=LogLevel[row[1]],
+                    message=row[2],
+                    trace_context=tc,
+                    extra=json.loads(row[6]),
+                    timestamp=row[7]
+                ))
+            return results
+        finally:
+            conn.close()

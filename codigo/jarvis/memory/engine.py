@@ -1,6 +1,8 @@
+import json
+import sqlite3
 import uuid
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from jarvis.events import SystemEvent, SystemEventBus
 from .contracts import (
     EvaluationVerdict,
@@ -17,6 +19,8 @@ from .vector_provider import VectorStorageProvider
 from .embedding import DeterministicEmbeddingProvider
 from .retriever import ContextRetriever
 from .longterm.knowledge_graph import KnowledgeGraphManager
+from .models import CognitiveMemory, Lifecycle, MemoryType as CognitiveMemoryType
+from .store import IMemoryStore
 
 class MemoryEngine:
     def __init__(self, provider: Optional[BaseStorageProvider] = None, event_bus: Optional[SystemEventBus] = None):
@@ -73,13 +77,21 @@ class MemoryEngine:
 
     def forget(self, workspace_id: str, memory_id: str) -> None:
         self._provider.update_lifecycle(workspace_id, memory_id, LifecycleState.DELETED)
-# --- ARB-19 COGNITIVE MEMORY ENGINE ---
-from typing import List, Dict, Any, Optional
-from jarvis.events.contracts import SystemEvent
-from .models import CognitiveMemory, MemoryType, Lifecycle
-from .store import IMemoryStore
 
+    def close(self) -> None:
+        if hasattr(self._provider, "close") and callable(self._provider.close):
+            self._provider.close()
+
+
+# --- ARB-19 COGNITIVE MEMORY ENGINE ---
 class CognitiveMemoryEngine:
+    _COGNITIVE_EVENT_TYPES = (
+        "CognitiveMemoryProposed",
+        "CognitiveMemoryActivated",
+        "CognitiveMemoryArchived",
+        "CognitiveMemoryForgotten",
+    )
+
     def __init__(self, store: IMemoryStore):
         self._store = store
 
@@ -97,7 +109,7 @@ class CognitiveMemoryEngine:
                 causation_id=event.causation_id or "",
                 correlation_id=event.correlation_id,
                 workspace_id=event.workspace_id,
-                type=MemoryType(payload.get("type", "FACT")),
+                type=CognitiveMemoryType(payload.get("type", "FACT")),
                 lifecycle=Lifecycle.PROPOSED,
                 content=payload.get("content", ""),
                 timestamp=event.timestamp
@@ -105,25 +117,99 @@ class CognitiveMemoryEngine:
             self._store.upsert_projection(memory, sequence_number)
 
         elif event.event_type == "CognitiveMemoryActivated":
-            self._store.update_lifecycle(memory_id, Lifecycle.ACTIVE, sequence_number)
+            self._update_store_lifecycle(memory_id, Lifecycle.ACTIVE, sequence_number, event.workspace_id)
 
         elif event.event_type == "CognitiveMemoryArchived":
-            self._store.update_lifecycle(memory_id, Lifecycle.ARCHIVED, sequence_number)
+            self._update_store_lifecycle(memory_id, Lifecycle.ARCHIVED, sequence_number, event.workspace_id)
 
         elif event.event_type == "CognitiveMemoryForgotten":
-            self._store.update_lifecycle(memory_id, Lifecycle.FORGOTTEN, sequence_number)
+            self._update_store_lifecycle(memory_id, Lifecycle.FORGOTTEN, sequence_number, event.workspace_id)
 
-    def replay_from_store(self, event_store: Any) -> None:
+    def _update_store_lifecycle(
+        self,
+        memory_id: str,
+        new_lifecycle: Lifecycle,
+        sequence_number: int,
+        workspace_id: Optional[str],
+    ) -> None:
+        from .store import CognitiveMemoryStore
+        if isinstance(self._store, CognitiveMemoryStore):
+            self._store.update_lifecycle(memory_id, new_lifecycle, sequence_number, workspace_id=workspace_id)
+        else:
+            self._store.update_lifecycle(memory_id, new_lifecycle, sequence_number)
+
+    def replay_from_store(self, event_store: Any, workspace_id: Optional[str] = None) -> int:
         '''
         Full rebuild/replay algorithm from EventStore.
-        event_store must expose a method to get events after a sequence_number.
+        Soporta stores con get_events_after, PersistentEventStore (SQLite db_path),
+        e InMemoryEventStore (_events).
         '''
         last_seq = self._store.get_last_sequence_number()
-        # In this Gate 1 stub, we assume event_store.get_events_after returns (sequence, SystemEvent)
-        events = event_store.get_events_after(last_seq, event_types=[
-            "CognitiveMemoryProposed", "CognitiveMemoryActivated",
-            "CognitiveMemoryArchived", "CognitiveMemoryForgotten"
-        ])
+        count = 0
 
-        for seq, evt in events:
-            self.process_event(evt, seq)
+        if hasattr(event_store, "get_events_after"):
+            events = event_store.get_events_after(last_seq, event_types=list(self._COGNITIVE_EVENT_TYPES))
+            for seq, evt in events:
+                if workspace_id is not None and evt.workspace_id != workspace_id:
+                    continue
+                self.process_event(evt, seq)
+                count += 1
+            return count
+
+        if hasattr(event_store, "db_path"):
+            conn = sqlite3.connect(event_store.db_path)
+            try:
+                query = (
+                    "SELECT rowid, event_id, workspace_id, causation_id, correlation_id, "
+                    "aggregate_id, aggregate_type, event_type, timestamp, payload, metadata, version "
+                    "FROM system_events "
+                    "WHERE rowid > ? AND event_type IN ("
+                    "'CognitiveMemoryProposed','CognitiveMemoryActivated',"
+                    "'CognitiveMemoryArchived','CognitiveMemoryForgotten'"
+                    ")"
+                )
+                params: List[Any] = [last_seq]
+                if workspace_id is not None:
+                    query += " AND workspace_id = ?"
+                    params.append(workspace_id)
+                query += " ORDER BY rowid ASC"
+                rows = conn.execute(query, tuple(params)).fetchall()
+            finally:
+                conn.close()
+
+            for row in rows:
+                (
+                    rowid, event_id, evt_ws_id, causation_id, correlation_id,
+                    aggregate_id, aggregate_type, event_type, timestamp,
+                    payload_raw, metadata_raw, version
+                ) = row
+                evt = SystemEvent(
+                    event_id=event_id,
+                    timestamp=timestamp,
+                    correlation_id=correlation_id,
+                    causation_id=causation_id,
+                    aggregate_id=aggregate_id,
+                    aggregate_type=aggregate_type,
+                    event_type=event_type,
+                    payload=json.loads(payload_raw),
+                    metadata=json.loads(metadata_raw),
+                    workspace_id=evt_ws_id,
+                    version=version,
+                )
+                self.process_event(evt, rowid)
+                count += 1
+            return count
+
+        if hasattr(event_store, "_events"):
+            for rowid, evt in enumerate(event_store._events, start=1):
+                if rowid <= last_seq:
+                    continue
+                if evt.event_type not in self._COGNITIVE_EVENT_TYPES:
+                    continue
+                if workspace_id is not None and evt.workspace_id != workspace_id:
+                    continue
+                self.process_event(evt, rowid)
+                count += 1
+            return count
+
+        return 0

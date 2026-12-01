@@ -158,6 +158,27 @@ class RuntimeEngine:
             self._event_bus.stop()
             self._started_bus = False
 
+        self._close_registered_instances()
+
+    def _close_registered_instances(self) -> None:
+        """Cierra instancias ya resueltas en el contenedor sin instanciar servicios nuevos."""
+        registrations = getattr(self._container, "_registrations", None)
+        if not isinstance(registrations, dict):
+            return
+        for token in ("Logger", "MetricsEngine", "MemoryEngine", "EventStore", "SnapshotEngine"):
+            reg = registrations.get(token)
+            instance = getattr(reg, "instance", None) if reg is not None else None
+            if instance is None:
+                continue
+            for method_name in ("shutdown", "_shutdown", "close"):
+                method = getattr(instance, method_name, None)
+                if callable(method):
+                    try:
+                        method()
+                    except Exception as _exc:  # noqa: BLE001
+                        _logger.debug("%s.%s() raised during teardown: %s", token, method_name, _exc)
+                    break
+
     def generate_report(self) -> RuntimeReport:
         """Genera el reporte inmutable de observabilidad operacional."""
         health_map = self._supervisor.inspect_all()

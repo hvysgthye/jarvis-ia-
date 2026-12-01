@@ -1,25 +1,27 @@
-import pytest
-import sqlite3
 import os
-import uuid
+import sqlite3
 import time
-from typing import Mapping, Any
+import uuid
+import pytest
 
 from jarvis.events.contracts import SystemEvent
-from jarvis.memory.models import CognitiveMemory, MemoryType, Lifecycle
+from jarvis.events.persistent_event_store import PersistentEventStore
+from jarvis.events.workspace_registry import WorkspaceRegistry
 from jarvis.memory.store import CognitiveMemoryStore
 from jarvis.memory.engine import CognitiveMemoryEngine
 
-DB_PATH = "test_cognitive_memory.db"
 
 @pytest.fixture
-def store():
-    if os.path.exists(DB_PATH):
-        os.remove(DB_PATH)
-    store = CognitiveMemoryStore(db_path=DB_PATH)
-    yield store
-    if os.path.exists(DB_PATH):
-        os.remove(DB_PATH)
+def db_path(tmp_path):
+    return str(tmp_path / "test_cognitive_memory.db")
+
+
+@pytest.fixture
+def store(db_path):
+    mem_store = CognitiveMemoryStore(db_path=db_path)
+    yield mem_store
+    mem_store.close()
+
 
 def create_event(event_type: str, seq: int, memory_id: str, content: str = "", proposal_event_id: str = "") -> tuple[int, SystemEvent]:
     if not proposal_event_id:
@@ -88,10 +90,12 @@ def test_t5b_idempotency_conflict(store):
 class DummyEventStore:
     def __init__(self, events):
         self.events = events
+
     def get_events_after(self, seq, event_types):
         return [e for e in self.events if e[0] > seq and e[1].event_type in event_types]
 
-def test_t6_full_read_model_recovery(store):
+
+def test_t6_full_read_model_recovery(store, db_path):
     events = [
         create_event("CognitiveMemoryProposed", 1, "m1", "Content 1"),
         create_event("CognitiveMemoryProposed", 2, "m2", "Content 2"),
@@ -103,23 +107,26 @@ def test_t6_full_read_model_recovery(store):
 
     state_before = store.get_canonical_state()
 
-    # Delete DB and recreate
-    if os.path.exists(DB_PATH):
-        os.remove(DB_PATH)
+    # Delete DB and recreate inside tmp_path
+    if os.path.exists(db_path):
+        os.remove(db_path)
 
-    store2 = CognitiveMemoryStore(db_path=DB_PATH)
-    engine2 = CognitiveMemoryEngine(store2)
-    engine2.replay_from_store(DummyEventStore(events))
+    store2 = CognitiveMemoryStore(db_path=db_path)
+    try:
+        engine2 = CognitiveMemoryEngine(store2)
+        engine2.replay_from_store(DummyEventStore(events))
 
-    state_after = store2.get_canonical_state()
-    assert state_before == state_after
+        state_after = store2.get_canonical_state()
+        assert state_before == state_after
 
-    # FTS consistency check
-    assert len(state_after["fts"]) == 2
-    assert state_after["checkpoint"] == 3
+        # FTS consistency check
+        assert len(state_after["fts"]) == 2
+        assert state_after["checkpoint"] == 3
+    finally:
+        store2.close()
 
 
-def test_t6b_forgotten_survives_replay(store):
+def test_t6b_forgotten_survives_replay(store, db_path):
     prop_id = "p1"
     events = [
         create_event("CognitiveMemoryProposed", 1, "m1", "Forget me", proposal_event_id=prop_id),
@@ -129,23 +136,26 @@ def test_t6b_forgotten_survives_replay(store):
     engine = CognitiveMemoryEngine(store)
     engine.replay_from_store(DummyEventStore(events))
 
-    # Delete DB and recreate
-    if os.path.exists(DB_PATH):
-        os.remove(DB_PATH)
+    # Delete DB and recreate inside tmp_path
+    if os.path.exists(db_path):
+        os.remove(db_path)
 
-    store2 = CognitiveMemoryStore(db_path=DB_PATH)
-    engine2 = CognitiveMemoryEngine(store2)
-    engine2.replay_from_store(DummyEventStore(events))
+    store2 = CognitiveMemoryStore(db_path=db_path)
+    try:
+        engine2 = CognitiveMemoryEngine(store2)
+        engine2.replay_from_store(DummyEventStore(events))
 
-    state = store2.get_canonical_state()
+        state = store2.get_canonical_state()
 
-    # The memory row is retained in FORGOTTEN state
-    assert len(state["memories"]) == 1
-    assert state["memories"][0]["lifecycle"] == "FORGOTTEN"
+        # The memory row is retained in FORGOTTEN state
+        assert len(state["memories"]) == 1
+        assert state["memories"][0]["lifecycle"] == "FORGOTTEN"
 
-    # The FTS index must be purged
-    assert len(state["fts"]) == 0
-    assert state["checkpoint"] == 2
+        # The FTS index must be purged
+        assert len(state["fts"]) == 0
+        assert state["checkpoint"] == 2
+    finally:
+        store2.close()
 
 
 def test_t9_atomic_projection_checkpoint(store):
@@ -164,7 +174,7 @@ def test_t9_atomic_projection_checkpoint(store):
     assert state["checkpoint"] == 0
 
 
-def test_t10_exact_replay_identity(store):
+def test_t10_exact_replay_identity(store, db_path):
     events = [
         create_event("CognitiveMemoryProposed", 1, "m1", "C1"),
         create_event("CognitiveMemoryProposed", 2, "m2", "C2"),
@@ -176,15 +186,19 @@ def test_t10_exact_replay_identity(store):
     engine1.replay_from_store(DummyEventStore(events))
     state1 = store.get_canonical_state()
 
-    if os.path.exists(DB_PATH):
-        os.remove(DB_PATH)
+    if os.path.exists(db_path):
+        os.remove(db_path)
 
-    store2 = CognitiveMemoryStore(db_path=DB_PATH)
-    engine2 = CognitiveMemoryEngine(store2)
-    engine2.replay_from_store(DummyEventStore(events))
-    state2 = store2.get_canonical_state()
+    store2 = CognitiveMemoryStore(db_path=db_path)
+    try:
+        engine2 = CognitiveMemoryEngine(store2)
+        engine2.replay_from_store(DummyEventStore(events))
+        state2 = store2.get_canonical_state()
 
-    assert state1 == state2
+        assert state1 == state2
+    finally:
+        store2.close()
+
 
 def test_t11_semantic_collision(store):
     engine = CognitiveMemoryEngine(store)
@@ -201,6 +215,8 @@ def test_t11_semantic_collision(store):
     assert len(state["memories"]) == 2
     assert state["memories"][0]["memory_id"] == "m1"
     assert state["memories"][1]["memory_id"] == "m2"
+
+
 def test_t6c_lifecycle_transitions(store):
     engine = CognitiveMemoryEngine(store)
 
@@ -251,6 +267,7 @@ def test_t6c_lifecycle_transitions(store):
     assert_integrity(state, "FORGOTTEN", False)
     assert state["checkpoint"] == 4
 
+
 def test_t6d_invalid_transitions(store):
     engine = CognitiveMemoryEngine(store)
 
@@ -269,5 +286,37 @@ def test_t6d_invalid_transitions(store):
         engine.process_event(evt3, seq3)
 
     state_after = store.get_canonical_state()
-    assert state_after == state_before # Must be perfectly uncorrupted
-    assert state_after["checkpoint"] == 2 # Checkpoint not advanced
+    assert state_after == state_before  # Must be perfectly uncorrupted
+    assert state_after["checkpoint"] == 2  # Checkpoint not advanced
+
+
+def test_t12_replay_from_real_persistent_event_store(tmp_path):
+    """Reconstruye el read model cognitivo desde un PersistentEventStore SQLite real sin DummyEventStore."""
+    WorkspaceRegistry.register("ws_1")
+    event_store = PersistentEventStore(db_path=str(tmp_path / "events.db"))
+    cog_store = CognitiveMemoryStore(db_path=str(tmp_path / "cognitive_read_model.db"))
+    try:
+        events = [
+            create_event("CognitiveMemoryProposed", 1, "mem_active", "Hecho activo persistido", proposal_event_id="prop_active")[1],
+            create_event("CognitiveMemoryActivated", 2, "mem_active", proposal_event_id="act_active")[1],
+            create_event("CognitiveMemoryProposed", 3, "mem_forgotten", "Hecho olvidado persistido", proposal_event_id="prop_forgotten")[1],
+            create_event("CognitiveMemoryForgotten", 4, "mem_forgotten", proposal_event_id="forg_forgotten")[1],
+        ]
+        for evt in events:
+            event_store.append(evt)
+
+        engine = CognitiveMemoryEngine(cog_store)
+        replayed = engine.replay_from_store(event_store, workspace_id="ws_1")
+
+        assert replayed == 4
+        state = cog_store.get_canonical_state()
+        assert state["checkpoint"] == 4
+        by_id = {m["memory_id"]: m for m in state["memories"]}
+        assert by_id["mem_active"]["lifecycle"] == "ACTIVE"
+        assert by_id["mem_forgotten"]["lifecycle"] == "FORGOTTEN"
+        assert len(state["fts"]) == 1
+        assert state["fts"][0]["memory_id"] == "mem_active"
+    finally:
+        cog_store.close()
+        event_store.close()
+        WorkspaceRegistry.unregister("ws_1")
