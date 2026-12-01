@@ -29,3 +29,9 @@ class SnapshotEngine:
 
     def get_snapshot(self, snapshot_id: str) -> Optional[SnapshotData]:
         return self._snapshots.get(snapshot_id)
+
+    def get_latest_snapshot_by_runtime(self, runtime_id: str) -> Optional[SnapshotData]:
+        matches = [snap for snap in self._snapshots.values() if snap.runtime_id == runtime_id]
+        if not matches:
+            return None
+        return max(matches, key=lambda snap: snap.timestamp)

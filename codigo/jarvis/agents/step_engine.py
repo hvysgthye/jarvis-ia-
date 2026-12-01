@@ -65,7 +65,11 @@ class StepEngine:
 
     def validate_policy(self, request: AgentTaskRequest, tool: BaseTool) -> None:
         """Paso 2 del Ciclo Constitucional: Validar políticas y detección ADR-002."""
-        if tool.requires_confirmation:
+        is_user_confirmed = bool(
+            (request.parameters or {}).get("user_confirmed")
+            or (request.execution_context.security_policies or {}).get("user_confirmed")
+        )
+        if tool.requires_confirmation and not is_user_confirmed:
             raise AgentPolicyViolation(
                 f"La herramienta '{tool.name}' requiere autorización previa del usuario (ADR-002).",
                 details={"tool_id": tool.tool_id}

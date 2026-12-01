@@ -7,7 +7,7 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
-from jarvis.adapters.contracts import LLMRequest
+from jarvis.adapters.contracts import ChatMessage, LLMRequest, ToolDefinition
 from jarvis.agents.base_agent import BaseAgent
 from jarvis.agents.contracts import (
     AgentTaskRequest,
@@ -16,7 +16,7 @@ from jarvis.agents.contracts import (
     StepResult,
     ToolCall,
 )
-from jarvis.agents.exceptions import AgentToolError
+from jarvis.agents.exceptions import AgentPolicyViolation, AgentToolError
 from jarvis.agents.tool_registry import ToolRegistry
 from jarvis.cognition.engine import CognitiveEngine
 from jarvis.memory.contracts import MemoryQuery
@@ -152,6 +152,23 @@ class _BaseSpecializedAgent(BaseAgent):
 
         return steps, tools_used, tool_res.output_text, None
 
+    def _build_permitted_tool_definitions(self, request: AgentTaskRequest) -> Tuple[ToolDefinition, ...]:
+        if self._tool_registry is None:
+            return ()
+        defs: List[ToolDefinition] = []
+        for tool_id in (request.execution_context.permitted_tools or ()):
+            tool = self._tool_registry.get_tool(str(tool_id))
+            if tool is None:
+                continue
+            defs.append(
+                ToolDefinition(
+                    name=tool.tool_id,
+                    description=getattr(tool, "description", tool.name),
+                    parameters_schema={"type": "object", "properties": {}, "additionalProperties": True},
+                )
+            )
+        return tuple(defs)
+
     def _run_llm_delegation(
         self,
         request: AgentTaskRequest,
@@ -174,39 +191,130 @@ class _BaseSpecializedAgent(BaseAgent):
         if request.parameters:
             prompt_parts.append(f"Parámetros: {request.parameters}")
 
-        llm_req = LLMRequest(
-            prompt="\n\n".join(prompt_parts),
-            system_instruction=role_instruction,
+        base_prompt = "\n\n".join(prompt_parts)
+        use_react = bool((request.parameters or {}).get("use_react"))
+        tool_defs = self._build_permitted_tool_definitions(request) if (use_react or self._tool_registry) else ()
+        max_iterations = min(5, max(1, int(getattr(request.execution_context, "max_steps", 5) or 5)))
+        messages: List[ChatMessage] = [ChatMessage(role="user", content=base_prompt)]
+        steps = list(steps_history)
+        used = list(tools_used)
+        user_confirmed = bool(
+            (request.parameters or {}).get("user_confirmed")
+            or (request.execution_context.security_policies or {}).get("user_confirmed")
         )
-        try:
-            llm_resp = self._cognitive_engine.reasoning._adapter.generate(llm_req)
-        except Exception as exc:
-            err = str(exc)
-            return self._build_result(
-                request=request,
-                success=False,
-                status_name="FAILED",
-                summary=f"Fallo de inferencia para '{request.objective}': {err}",
-                final_output="",
-                steps_history=steps_history,
-                tools_used=tools_used,
-                error_message=err,
-                start_time=start_time,
-            )
 
-        if not llm_resp.success:
-            err = llm_resp.error_message or "Fallo de inferencia LLM."
-            return self._build_result(
-                request=request,
-                success=False,
-                status_name="FAILED",
-                summary=f"Fallo de inferencia para '{request.objective}': {err}",
-                final_output="",
-                steps_history=steps_history,
-                tools_used=tools_used,
-                error_message=err,
-                start_time=start_time,
+        llm_resp = None
+        for _iteration in range(max_iterations if (use_react or tool_defs) else 1):
+            try:
+                llm_resp = self._cognitive_engine.generate_with_tools(
+                    prompt=base_prompt,
+                    system_instruction=role_instruction,
+                    messages=tuple(messages),
+                    tools=tool_defs if (use_react and tool_defs) else (),
+                    workspace_id=request.execution_context.workspace_id,
+                )
+            except Exception as exc:
+                err = str(exc)
+                return self._build_result(
+                    request=request,
+                    success=False,
+                    status_name="FAILED",
+                    summary=f"Fallo de inferencia para '{request.objective}': {err}",
+                    final_output="",
+                    steps_history=steps,
+                    tools_used=used,
+                    error_message=err,
+                    start_time=start_time,
+                )
+
+            if not llm_resp.success:
+                err = llm_resp.error_message or "Fallo de inferencia LLM."
+                return self._build_result(
+                    request=request,
+                    success=False,
+                    status_name="FAILED",
+                    summary=f"Fallo de inferencia para '{request.objective}': {err}",
+                    final_output="",
+                    steps_history=steps,
+                    tools_used=used,
+                    error_message=err,
+                    start_time=start_time,
+                )
+
+            tool_calls = getattr(llm_resp, "tool_calls", ()) or ()
+            if not tool_calls or self._tool_registry is None:
+                break
+
+            messages.append(
+                ChatMessage(
+                    role="assistant",
+                    content=llm_resp.text_output or "",
+                    tool_calls=tuple(tool_calls),
+                )
             )
+            for tc in tool_calls:
+                try:
+                    tool = self._tool_registry.validate_tool_access(
+                        str(tc.name), list(request.execution_context.permitted_tools)
+                    )
+                except AgentToolError as exc:
+                    return self._build_result(
+                        request=request,
+                        success=False,
+                        status_name="FAILED",
+                        summary=f"Acceso denegado a herramienta '{tc.name}' en ReAct: {exc}",
+                        final_output="",
+                        steps_history=steps,
+                        tools_used=used,
+                        error_message=str(exc),
+                        start_time=start_time,
+                    )
+
+                if getattr(tool, "requires_confirmation", False) and not user_confirmed:
+                    reason = f"La herramienta '{tool.tool_id}' requiere autorización previa (ADR-002)."
+                    return AgentTaskResult(
+                        task_id=request.task_id,
+                        mission_id=request.mission_id,
+                        success=False,
+                        status_name="REQUIRES_CONFIRMATION",
+                        execution_report=self._build_result(
+                            request=request,
+                            success=False,
+                            status_name="REQUIRES_CONFIRMATION",
+                            summary=reason,
+                            final_output="",
+                            steps_history=steps,
+                            tools_used=used,
+                            start_time=start_time,
+                        ).execution_report,
+                        summary=reason,
+                        confirmation_reason=reason,
+                        error_message=reason,
+                    )
+
+                tc_args = dict(tc.arguments) if tc.arguments else {}
+                tool_res = tool.execute(request.execution_context.workspace_id, tc_args)
+                steps.append(
+                    StepResult(
+                        step_index=len(steps) + 1,
+                        tool_call=ToolCall(call_id=tc.call_id, tool_name=tool.tool_id, parameters=tc_args),
+                        tool_result=tool_res,
+                        thought_summary=f"ReAct ejecutó '{tool.tool_id}'.",
+                        success=tool_res.success,
+                        timestamp=time.time(),
+                    )
+                )
+                if tool.tool_id not in used:
+                    used.append(tool.tool_id)
+                obs_text = tool_res.output_text if tool_res.success else (tool_res.error_message or "Tool error")
+                messages.append(
+                    ChatMessage(
+                        role="tool",
+                        name=tool.tool_id,
+                        tool_call_id=tc.call_id,
+                        content=obs_text,
+                    )
+                )
 
         summary = f"{summary_prefix} para '{request.objective}': {llm_resp.text_output}"
         return self._build_result(
@@ -215,8 +323,8 @@ class _BaseSpecializedAgent(BaseAgent):
             status_name="COMPLETED",
             summary=summary,
             final_output=summary,
-            steps_history=steps_history,
-            tools_used=tools_used,
+            steps_history=steps,
+            tools_used=used,
             data={
                 "llm_output": llm_resp.text_output,
                 "model_name": llm_resp.model_name,

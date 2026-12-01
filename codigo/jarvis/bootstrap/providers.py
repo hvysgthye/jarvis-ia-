@@ -219,8 +219,9 @@ class SystemProviders:
         cognitive_engine=None,
         logger=None,
         metrics_engine=None,
+        snapshot_engine=None,
     ) -> CoreEngine:
-        services = CoreServices.create_default(event_bus=event_bus)
+        services = CoreServices.create_default(event_bus=event_bus, snapshot_engine=snapshot_engine)
         engine = CoreEngine(services=services)
         engine._logger_ext = logger
         engine._metrics_ext = metrics_engine
@@ -232,6 +233,32 @@ class SystemProviders:
             cognitive_engine=cognitive_engine,
         )
         return engine
+
+    @staticmethod
+    def provide_skill_loader(
+        config: SystemConfiguration,
+        agent_engine: AgentEngine,
+        cognitive_engine=None,
+    ):
+        from jarvis.skills import SkillExecutionCapability, SkillLoader
+
+        loader = SkillLoader()
+        skills_dir = os.environ.get("JARVIS_SKILLS_DIR", "").strip()
+        if skills_dir and os.path.isdir(skills_dir):
+            for spec in loader.load_directory(skills_dir):
+                cap = SkillExecutionCapability(
+                    spec=spec,
+                    cognitive_engine=cognitive_engine,
+                    tool_registry=agent_engine.tool_registry,
+                )
+                if not agent_engine.capability_registry.has_capability(cap.capability_name):
+                    agent_engine.register_capability(cap)
+        return loader
+
+    @staticmethod
+    def provide_mcp_registry():
+        from jarvis.mcp import MCPRegistry
+        return MCPRegistry()
 
     @staticmethod
     def provide_gateway_engine(config: SystemConfiguration, core_engine: CoreEngine) -> GatewayEngine:

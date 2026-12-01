@@ -52,48 +52,49 @@ class SwarmOrchestrator(EventSubscriber):
         
     def handle_event(self, event: SystemEvent) -> None:
         corr_id = event.correlation_id
-        
+
         with self._results_lock:
             if corr_id not in self._pending_missions:
                 return
             mission = self._pending_missions[corr_id]
-            
+            proposals = mission.setdefault("proposals", [])
+            votes = mission.setdefault("votes", [])
+            results = mission.setdefault("results", [])
+
             if event.event_type == "AgentProposed":
-                mission["proposals"].append(Proposal(
+                proposals.append(Proposal(
                     proposal_id=event.payload["proposal_id"],
                     agent_id=event.payload["agent_id"],
                     content=event.payload["content"],
                     confidence=event.payload.get("confidence", 1.0)
                 ))
             elif event.event_type == "AgentVoted":
-                mission["votes"].append(Vote(
+                votes.append(Vote(
                     agent_id=event.payload["agent_id"],
                     proposal_id=event.payload["proposal_id"],
                     in_favor=event.payload["in_favor"],
                     justification=event.payload.get("justification", "")
                 ))
             elif event.event_type in ("AgentTaskCompleted", "AgentTaskFailed"):
-                mission["results"].append(event)
-                
+                results.append(event)
+
             # Logic: If we have proposals and enough votes, we reach consensus
             expected = mission["expected"]
-            if len(mission["votes"]) >= expected - 1 and len(mission["proposals"]) > 0:
+            if len(votes) >= expected - 1 and len(proposals) > 0:
                 if not mission.get("consensus_reached"):
                     mission["consensus_reached"] = True
                     self._resolve_consensus(corr_id, mission)
-                    # FOR TESTS: Wait if we have an event
                     evt = mission.get("event")
-                    if evt: 
+                    if evt:
                         evt.set()
-            elif len(mission["results"]) >= expected and len(mission["votes"]) == 0 and len(mission["proposals"]) == 0:
-                # LEGACY MODE (Fallback for Mock Agents that don't vote)
+            elif len(results) >= expected and len(votes) == 0 and len(proposals) == 0:
+                # LEGACY / FAST MODE: resolver inmediatamente cuando terminan todos los branches
                 if not mission.get("consensus_reached"):
                     mission["consensus_reached"] = True
-                    # Fake a proposal based on task result
-                    winner_evt = mission["results"][0]
+                    winner_evt = results[0]
                     content = winner_evt.payload.get("summary", "")
-                    mission["proposals"].append(Proposal(proposal_id="p_legacy", agent_id="legacy", content=content, confidence=1.0))
-                    mission["votes"].append(Vote(agent_id="legacy_critic", proposal_id="p_legacy", in_favor=winner_evt.payload.get("success", False), justification="legacy"))
+                    proposals.append(Proposal(proposal_id="p_legacy", agent_id="legacy", content=content, confidence=1.0))
+                    votes.append(Vote(agent_id="legacy_critic", proposal_id="p_legacy", in_favor=winner_evt.payload.get("success", False), justification="legacy"))
                     self._resolve_consensus(corr_id, mission)
                     evt = mission.get("event")
                     if evt:

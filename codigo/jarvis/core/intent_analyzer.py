@@ -23,12 +23,17 @@ class IntentAnalyzer:
         message_lower = request.message.strip().lower()
 
         # Detección de necesidad de confirmación del usuario (ADR-002)
-        requires_confirmation = any(
+        already_confirmed = bool((request.metadata or {}).get("user_confirmed"))
+        requires_confirmation = (not already_confirmed) and any(
             re.search(rf"\b{kw}\b", message_lower) for kw in self.CRITICAL_ACTION_KEYWORDS
         )
 
         # Clasificación heurística determinista hacia capacidades reales registradas
-        if requires_confirmation:
+        override_target = (request.metadata or {}).get("target")
+        if override_target and str(override_target).strip():
+            intent_type = IntentType.ACTION_EXECUTION
+            target_capability = str(override_target).strip()
+        elif requires_confirmation:
             intent_type = IntentType.ACTION_EXECUTION
             target_capability = "system_action"
         elif "mission_health_check" in message_lower:

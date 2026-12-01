@@ -19,7 +19,7 @@ from .gatekeeper import UserGatekeeper
 from jarvis.events import SystemEventBus
 from jarvis.observability.contracts import TraceContext
 from jarvis.observability.tracing import DistributedTracing
-from typing import Optional
+from typing import Any, Optional
 
 @dataclass(frozen=True)
 class CoreServices:
@@ -30,9 +30,10 @@ class CoreServices:
     orchestrator: Orchestrator
     gatekeeper: UserGatekeeper
     event_bus: Optional[SystemEventBus] = None
+    snapshot_engine: Optional[Any] = None
 
     @classmethod
-    def create_default(cls, event_bus: Optional[SystemEventBus] = None) -> "CoreServices":
+    def create_default(cls, event_bus: Optional[SystemEventBus] = None, snapshot_engine: Optional[Any] = None) -> "CoreServices":
         from jarvis.agents import AgentEngine
         from jarvis.agents.capabilities.health_check import MissionHealthCheckCapability
         from jarvis.agents.capabilities.llm import LLMCapability
@@ -48,5 +49,6 @@ class CoreServices:
             task_router=TaskRouter(),
             orchestrator=Orchestrator(agent_engine=default_agent_engine, event_bus=event_bus),
             gatekeeper=UserGatekeeper(),
-            event_bus=event_bus
+            event_bus=event_bus,
+            snapshot_engine=snapshot_engine,
         )

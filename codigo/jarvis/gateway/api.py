@@ -11,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
 from starlette import status
 
+from jarvis.core.exceptions import CoreException
 from jarvis.core.lifecycle import CoreState
 from jarvis.events.contracts import SystemEvent
 from jarvis.events.exceptions import SecurityPolicyException, WorkspaceAccessDeniedException
@@ -215,6 +216,11 @@ class MissionPayload(BaseModel):
         return value
 
 
+class MissionConfirmationPayload(BaseModel):
+    approved: bool
+    reason: Optional[str] = Field(default=None, max_length=1000)
+
+
 class WebSocketMissionSubscriber(EventSubscriber):
     """Suscriptor FAST que filtra eventos por workspace y mission_id (ARB-13 Fase D)."""
 
@@ -345,16 +351,81 @@ def get_mission_status(
         raise HTTPException(status_code=404, detail="Mission not found")
     event_types = [e.event_type for e in workspace_events]
 
-    if "MissionCompleted" in event_types:
-        return {"status": "COMPLETED", "mission_id": mission_id}
-    elif "MissionFailed" in event_types:
-        return {"status": "FAILED", "mission_id": mission_id}
-    elif "MissionRejected" in event_types:
-        return {"status": "REJECTED", "mission_id": mission_id}
-    elif "MissionAccepted" in event_types:
-        return {"status": "IN_PROGRESS", "mission_id": mission_id}
-    else:
-        return {"status": "PENDING", "mission_id": mission_id}
+    terminal_status = None
+    for evt_type in reversed(event_types):
+        if evt_type == "MissionCompleted":
+            terminal_status = "COMPLETED"
+            break
+        if evt_type == "MissionFailed":
+            terminal_status = "FAILED"
+            break
+        if evt_type == "MissionRejected":
+            terminal_status = "REJECTED"
+            break
+        if evt_type == "ConfirmationRequested":
+            terminal_status = "AWAITING_CONFIRMATION"
+            break
+        if evt_type in ("ConfirmationApproved", "MissionAccepted"):
+            terminal_status = "IN_PROGRESS"
+            break
+
+    return {"status": terminal_status or "PENDING", "mission_id": mission_id}
+
+
+@app.post("/api/v1/missions/{mission_id}/confirm")
+def confirm_mission(
+    mission_id: str,
+    payload: MissionConfirmationPayload,
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    ws_id = x_workspace_id.strip()
+    identity = _authenticate_http_request(authorization, ws_id, "execute", container)
+
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    store = container.resolve("EventStore")
+    workspace_events = store.get_events_by_correlation(mission_id, ws_id)
+    if not workspace_events:
+        if store.check_correlation_exists(mission_id):
+            raise HTTPException(status_code=403, detail="Access denied")
+        raise HTTPException(status_code=404, detail="Mission not found")
+
+    core = container.resolve("CoreEngine")
+    user_id = identity.user_id if identity is not None else "api_user"
+    try:
+        resp = core.confirm_mission(
+            mission_id=mission_id,
+            workspace_id=ws_id,
+            approved=payload.approved,
+            reason=payload.reason,
+            user_id=user_id,
+        )
+    except WorkspaceAccessDeniedException:
+        raise HTTPException(status_code=403, detail="Access denied")
+    except CoreException as exc:
+        if exc.code == "MISSION_NOT_FOUND":
+            raise HTTPException(status_code=404, detail="Mission not found")
+        if exc.code == "MISSION_ALREADY_TERMINATED":
+            raise HTTPException(status_code=409, detail=exc.message)
+        raise HTTPException(status_code=400, detail=exc.message)
+
+    status_label = "COMPLETED"
+    if not payload.approved or (resp.error and resp.error.code == "MISSION_REJECTED"):
+        status_label = "REJECTED"
+    elif resp.status.name == "ERROR":
+        status_label = "FAILED"
+    elif resp.status.name == "REQUIRES_USER_CONFIRMATION":
+        status_label = "AWAITING_CONFIRMATION"
+
+    return {
+        "status": status_label,
+        "mission_id": mission_id,
+        "execution_id": resp.execution_id,
+        "text_output": resp.text_output,
+    }
 
 
 @app.websocket("/api/v1/ws/missions/{mission_id}")
@@ -431,7 +502,7 @@ async def websocket_mission_stream(
         for h_evt in historical_events:
             seen_event_ids.add(h_evt.event_id)
             await websocket.send_json(serialize_event(h_evt))
-            if h_evt.event_type in ("MissionCompleted", "MissionFailed"):
+            if h_evt.event_type in ("MissionCompleted", "MissionFailed", "MissionRejected"):
                 terminal_reached = True
                 break
 
@@ -452,7 +523,7 @@ async def websocket_mission_stream(
             seen_event_ids.add(evt.event_id)
             await websocket.send_json(serialize_event(evt))
 
-            if evt.event_type in ("MissionCompleted", "MissionFailed"):
+            if evt.event_type in ("MissionCompleted", "MissionFailed", "MissionRejected"):
                 await websocket.close()
                 break
 

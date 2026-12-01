@@ -9,7 +9,7 @@ Dependencias Permitidas:
 - .reasoning, .reflection, .improvement, .contracts
 """
 
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
 from .reasoning import ReasoningEngine
 from .reflection import ReflectionEngine, InternalCritic
 from .improvement import EvaluationEngine, SelfImprovementEngine, PromptInterpreter
@@ -33,6 +33,26 @@ class CognitiveEngine:
         self.evaluation = evaluation_engine or EvaluationEngine()
         self.improvement = improvement_engine or SelfImprovementEngine()
         self.interpreter = prompt_interpreter or PromptInterpreter()
+
+    def generate_with_tools(
+        self,
+        prompt: str,
+        system_instruction: Optional[str] = None,
+        messages: Tuple[Any, ...] = (),
+        tools: Tuple[Any, ...] = (),
+        workspace_id: str = "default",
+    ) -> Any:
+        """Fachada ADR-010 para inferencia multi-turno y tool calling estructurado."""
+        from jarvis.adapters.contracts import LLMRequest
+
+        req = LLMRequest(
+            prompt=prompt,
+            system_instruction=system_instruction,
+            messages=tuple(messages or ()),
+            tools=tuple(tools or ()),
+            workspace_id=workspace_id,
+        )
+        return self.reasoning._adapter.generate(req)
 
     def evaluate_reflection(self, reflection_report, current_step: int, max_steps: int) -> str:
         """Determina la próxima acción en el ciclo cognitivo."""

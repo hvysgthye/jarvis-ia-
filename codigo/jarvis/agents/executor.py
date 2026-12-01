@@ -118,7 +118,11 @@ class AgentExecutor:
                     raise AgentException(str(e))
                 
                 if capability:
-                    if getattr(capability, "requires_confirmation", False):
+                    is_user_confirmed = bool(
+                        (request.parameters or {}).get("user_confirmed")
+                        or (request.execution_context.security_policies or {}).get("user_confirmed")
+                    )
+                    if getattr(capability, "requires_confirmation", False) and not is_user_confirmed:
                         raise AgentPolicyViolation(
                             f"La capacidad '{capability.capability_name}' requiere autorización previa del usuario (ADR-002).",
                             details={"capability_name": capability.capability_name},

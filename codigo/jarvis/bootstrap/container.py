@@ -210,7 +210,22 @@ class DependencyContainer:
                 cognitive_engine=c.resolve("CognitiveEngine"),
                 logger=c.resolve("Logger"),
                 metrics_engine=c.resolve("MetricsEngine"),
+                snapshot_engine=c.resolve("SnapshotEngine"),
             ),
+            Scope.SINGLETON,
+        )
+        container.register_factory(
+            "SkillLoader",
+            lambda c: SystemProviders.provide_skill_loader(
+                c.resolve("SystemConfiguration"),
+                c.resolve("AgentEngine"),
+                cognitive_engine=c.resolve("CognitiveEngine"),
+            ),
+            Scope.SINGLETON,
+        )
+        container.register_factory(
+            "MCPRegistry",
+            lambda c: SystemProviders.provide_mcp_registry(),
             Scope.SINGLETON,
         )
 
