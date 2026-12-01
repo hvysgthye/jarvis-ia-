@@ -61,6 +61,7 @@ class SystemConfiguration:
         ollama_model = os.environ.get("JARVIS_OLLAMA_MODEL", "llama3").strip() or "llama3"
         ollama_host = (
             os.environ.get("OLLAMA_BASE_URL")
+            or os.environ.get("OLLAMA_HOST")
             or os.environ.get("JARVIS_OLLAMA_HOST")
             or "http://localhost:11434"
         ).strip()

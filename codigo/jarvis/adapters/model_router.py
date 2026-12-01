@@ -155,6 +155,9 @@ class ModelRouter(BaseLLMAdapter):
         with self._usage_lock:
             return {ws: dict(vals) for ws, vals in self._workspace_usage.items()}
 
+    def get_usage_snapshot(self) -> Dict[str, Dict[str, float]]:
+        return self.get_all_usage()
+
     def generate(self, request: LLMRequest) -> LLMResponse:
         bounded_request = self._trim_request_context(request)
         errors: List[str] = []

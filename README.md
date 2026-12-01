@@ -1,57 +1,52 @@
 # JARVIS IA — Cognitive Autonomous System
 
-Plataforma cognitiva autónoma multi-tenant *event-driven* con arquitectura hexagonal estricta (DAG acíclico entre subpaquetes, contratos inmutables validados por AST), soporte exclusivo de IA para **Google Gemini API** y **Ollama local** con failover automático (`ModelRouter` + `CircuitBreaker`), flujo humano **ADR-002**, **Skills declarativas (`SKILL.md`)**, **cliente MCP**, memoria híbrida **FTS5 BM25 + Vector RRF (ARB-19)**, CLI oficial y consola web en **Next.js / React TypeScript**.
+Plataforma cognitiva autónoma multi-tenant *event-driven* con arquitectura hexagonal en DAG estricto (validación AST de invariantes y ciclos), soporte exclusivo de IA para **Google Gemini API** y **Ollama local** con failover (`ModelRouter` + `CircuitBreaker`), confirmación humana **ADR-002**, **Skills declarativas (`SKILL.md`)**, **cliente MCP**, memoria híbrida **FTS5 BM25 + Vector RRF (ARB-19)**, CLI y consola web separada en **Next.js / React TypeScript**.
 
 ---
 
-## Arquitectura Principal
+## Estado y Alcance Verificado
 
-- **Gateway HTTP + WebSocket (`codigo/jarvis/gateway/`)**: FastAPI + Uvicorn con autenticación Bearer/RBAC fail-closed (`JARVIS_AUTH_ENABLED=true`), aislamiento estricto por `X-Workspace-ID`, rate limiting por workspace, streaming en tiempo real (`/api/v1/ws/missions/{id}`), endpoints ADR-002 (`/api/v1/missions/{id}/confirm`), historial (`/api/v1/missions`), estado (`/api/v1/system/status`) y sondas SRE (`/healthz`, `/readyz`, `/metrics`).
-- **Core & Orquestación (`codigo/jarvis/core/`)**: Enrutamiento cognitivo de intenciones, ejecución concurrente por misión sin bloqueos globales, flujo `AWAITING_CONFIRMATION` (ADR-002) y recuperación de estado persistida.
-- **Proveedores IA (`codigo/jarvis/adapters/`)**: `GeminiAdapter` (Google Gemini API `/v1beta/models/...:generateContent` + tools + streaming SSE), `OllamaAdapter` (Ollama `/api/chat` + tools + streaming NDJSON) y `ModelRouter` con failover, recorte de contexto y telemetría de tokens/coste por workspace.
-- **Agentes, Swarm, Skills & MCP (`codigo/jarvis/agents/`, `skills/`, `mcp/`)**: Bucle ReAct acotado en agentes especializados, `SwarmOrchestrator` orientado a eventos, cargador declarativo de `SKILL.md` (`SkillExecutionCapability`) y cliente MCP sobre `StdioMCPTransport` y `StreamableHTTPMCPTransport`.
-- **Memoria Híbrida & Sesiones (`codigo/jarvis/memory/`)**: Persistencia WAL SQLite (`EventStore`, `PersistentVectorMemoryProvider` + tabla `FTS5`, `ConversationStore` multi-turno) con embeddings Gemini / Ollama / Determinista.
-- **Observabilidad, Respaldo & Watchdog (`observability/`, `persistence/`, `runtime/`)**: Redacción automática de secretos en logs, logs JSON opcionales (`JARVIS_LOG_JSON=true`), métricas Prometheus, respaldo online SQLite (`PRAGMA wal_checkpoint` + `sqlite3.Connection.backup()` + `PRAGMA integrity_check`) y `SystemSupervisor` con watchdog periódico.
+- **Estado:** **PREPRODUCCIÓN (`85.64 / 100`)** — Ver detalle completo por dimensión en [AUDITORIA_FORENSE_JARVIS_IA.md](file:///C:/Users/susig/.gemini/antigravity/worktrees/JARVIS%20IA/jarvis_forensic_audit/AUDITORIA_FORENSE_JARVIS_IA.md).
+- **Verificado localmente con pruebas automáticas:** Suite completa (`415 passed`, `87.82%` cobertura), seguridad fail-closed (`JARVIS_AUTH_ENABLED=true`, `22 passed`), benchmark concurrente de `1,000` misiones (`8.91s`), bootstrap real de workspaces/tokens vía CLI y `/api/v1/auth/login`, respaldos SQLite WAL, watchdog y compilación `tsc --noEmit` + `next build` standalone de `frontend/`.
+- **Pendiente fuera de este entorno:** Construcción/ejecución real de `Dockerfile` y `docker-compose.yml` (Docker Engine no instalado en este host Windows) y pruebas continuas en vivo contra APIs externas Gemini/Ollama (validadas mediante `httpx.MockTransport`).
 
 ---
 
-## Requisitos e Instalación Local
+## Instalación y Configuración
 
 ```bash
 python -m pip install -e ".[dev]"
-# Opcional: copiar variables base
 cp .env.example .env
 ```
 
-Configurar en `.env` o variables de entorno:
-- `GEMINI_API_KEY`: Clave API para Google Gemini (`JARVIS_LLM_PROVIDER=gemini` o `router`).
-- `OLLAMA_HOST`: URL local de Ollama (por defecto `http://127.0.0.1:11434`, `JARVIS_LLM_FALLBACK_PROVIDER=ollama`).
-- `JARVIS_AUTH_ENABLED=true` (producción) o `false` (solo laboratorio/tests locales).
+Variables principales en `.env` (todas leídas directamente por el código):
+- **IA:** `GEMINI_API_KEY`, `JARVIS_GEMINI_MODEL`, `JARVIS_GEMINI_EMBEDDING_MODEL`, `OLLAMA_BASE_URL` (también `OLLAMA_HOST`), `JARVIS_OLLAMA_MODEL`, `JARVIS_OLLAMA_EMBEDDING_MODEL`, `JARVIS_LLM_PROVIDER=router`.
+- **Seguridad y Bootstrap (`JARVIS_AUTH_ENABLED=true`):**
+  - `JARVIS_AUTHORIZED_WORKSPACES=default_workspace`
+  - `JARVIS_API_TOKEN` (mínimo 16 caracteres) y/o `JARVIS_ADMIN_USERNAME` + `JARVIS_ADMIN_PASSWORD` (`>= 8` caracteres) para `POST /api/v1/auth/login`.
 
 ---
 
-## Uso del CLI Oficial (`jarvis` / `python -m jarvis`)
+## CLI Oficial (`python -m jarvis` / `jarvis`)
 
 ```bash
-# 1. Verificación de salud del runtime
+# Bootstrap de workspace y token Bearer persistido en SQLite compartida
+python -m jarvis workspace add ws_demo --db-path data/jarvis.db --json
+python -m jarvis token create --user ops --role OPERATOR --workspaces ws_demo --db-path data/jarvis.db --json
+
+# Estado de salud, misiones y chat
 python -m jarvis health --json
+python -m jarvis mission --workspace ws_demo --intent "Resume los eventos recientes" --db-path data/jarvis.db --json
+python -m jarvis chat --workspace ws_demo --once "Hola turno 1" --db-path data/jarvis.db
 
-# 2. Ejecutar una misión única
-python -m jarvis mission --workspace default_workspace --intent "Resume los eventos recientes" --json
-
-# 3. Sesión conversacional multi-turno
-python -m jarvis chat --workspace default_workspace --session-id demo_1
-
-# 4. Iniciar API Gateway + WebSockets
+# API FastAPI + WebSockets y respaldos SQLite
 python -m jarvis serve --host 127.0.0.1 --port 8000
-
-# 5. Crear y verificar respaldo SQLite en caliente
 python -m jarvis backup --db-path data/jarvis.db --out-dir data/backups --max-backups 7
 ```
 
 ---
 
-## Consola Web Separada (`frontend/` — Next.js + React + TypeScript)
+## Consola Web Separada (`frontend/` — Next.js 14 + TypeScript)
 
 ```bash
 cd frontend
@@ -61,34 +56,28 @@ npm run build
 npm run dev
 ```
 
-Abrir `http://localhost:3000`, configurar `API Gateway URL`, `X-Workspace-ID` y (si aplica) `Bearer Token`, despachar misiones con `Session ID`, observar eventos WebSocket en vivo y aprobar/rechazar acciones sensibles **ADR-002** directamente desde la interfaz.
+Abrir `http://localhost:3000`, introducir `API Gateway URL`, `X-Workspace-ID` y el `Bearer Token` obtenido vía `jarvis token create`, `JARVIS_API_TOKEN` o `POST /api/v1/auth/login`.
 
 ---
 
-## Despliegue 24/7 con Docker Compose
+## Docker Compose (Requiere Host con Docker Engine)
 
 ```bash
 cp .env.example .env
-# Añadir GEMINI_API_KEY en .env (o activar perfil local-llm para Ollama)
 docker compose up --build -d
 # Con Ollama local incluido:
 docker compose --profile local-llm up --build -d
 ```
 
-Ver guía operacional completa en [RUNBOOK_24_7.md](file:///C:/Users/susig/.gemini/antigravity/worktrees/JARVIS%20IA/jarvis_forensic_audit/documentacion/RUNBOOK_24_7.md).
+Ver detalles operacionales y endpoints en [RUNBOOK_24_7.md](file:///C:/Users/susig/.gemini/antigravity/worktrees/JARVIS%20IA/jarvis_forensic_audit/documentacion/RUNBOOK_24_7.md).
 
 ---
 
 ## Pruebas y Validación Arquitectónica
 
 ```bash
-# Verificación de compilación, invariantes constitucionales (5/5) y DAG (0 ciclos)
 python -m compileall -q codigo tests
 python -m pytest tests/test_phase_c_architecture.py tests/test_constitution_validator.py -q
-
-# Suite de seguridad fail-closed (AUTH=true)
-JARVIS_AUTH_ENABLED=true python -m pytest tests/test_security.py tests/test_security_integration.py -q
-
-# Suite completa + cobertura mínima >= 85%
+JARVIS_AUTH_ENABLED=true python -m pytest tests/test_security.py tests/test_security_integration.py tests/test_phase_i_j_sre_cli.py -q
 JARVIS_AUTH_ENABLED=false python -m pytest tests/ --ignore=tests/test_security_integration.py --cov=jarvis --cov-fail-under=85 -q
 ```

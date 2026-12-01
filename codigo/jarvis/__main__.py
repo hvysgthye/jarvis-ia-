@@ -15,6 +15,9 @@ from jarvis.core.contracts import CoreRequest, CoreStatus
 from jarvis.events.workspace_registry import WorkspaceRegistry
 from jarvis.persistence.backup import BackupManager
 from jarvis.runtime.engine import RuntimeEngine
+from jarvis.security.contracts import Role, UserIdentity
+from jarvis.security.identity import SessionManager
+from jarvis.security.rbac import RBACManager
 
 
 def _build_runtime_from_args(args: argparse.Namespace) -> RuntimeEngine:
@@ -188,6 +191,62 @@ def _cmd_backup(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _cmd_token(args: argparse.Namespace) -> int:
+    if args.token_action != "create":
+        print("Acción de token no soportada", file=sys.stderr)
+        return 1
+    role_enum = Role[args.role.strip().upper()]
+    workspaces = [w.strip() for w in (args.workspaces or "").split(",") if w.strip()]
+    perms = list(RBACManager.DEFAULT_ROLE_PERMISSIONS.get(role_enum, ["read"]))
+    db_path = args.db_path or os.environ.get("JARVIS_DB_PATH", "jarvis_events.db")
+    sess_mgr = SessionManager(db_path=db_path)
+    identity = UserIdentity(
+        user_id=args.user_id or f"usr_{args.user.strip()}",
+        username=args.user.strip(),
+        role=role_enum,
+        permissions=perms,
+        metadata={"workspaces": workspaces, "source": "cli_token_create"},
+    )
+    token = sess_mgr.create_session(identity, ttl_seconds=float(args.ttl))
+    payload = {
+        "token": token,
+        "username": identity.username,
+        "role": role_enum.value,
+        "workspaces": workspaces,
+        "ttl_seconds": float(args.ttl),
+        "db_path": db_path,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(token)
+    return 0
+
+
+def _cmd_workspace(args: argparse.Namespace) -> int:
+    db_path = args.db_path or os.environ.get("JARVIS_DB_PATH", "jarvis_events.db")
+    WorkspaceRegistry.configure_persistence(db_path)
+    if args.ws_action == "add":
+        ws_id = args.workspace_id.strip()
+        if ws_id in ("system", "system_security"):
+            print("No se puede registrar un workspace reservado del sistema", file=sys.stderr)
+            return 1
+        WorkspaceRegistry.register(ws_id)
+        payload = {"workspace_id": ws_id, "status": "authorized", "db_path": db_path}
+        print(json.dumps(payload, ensure_ascii=False, indent=2) if args.json else ws_id)
+        return 0
+    if args.ws_action == "list":
+        workspaces = WorkspaceRegistry.list_authorized(include_reserved=False)
+        payload = {"workspaces": workspaces, "db_path": db_path}
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            for ws in workspaces:
+                print(ws)
+        return 0
+    return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="jarvis", description="JARVIS IA Cognitive Autonomous CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -223,6 +282,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_backup.add_argument("--max-backups", type=int, default=7)
     p_backup.add_argument("--verify", default=None)
     p_backup.set_defaults(func=_cmd_backup)
+
+    p_token = sub.add_parser("token", help="Gestiona tokens Bearer persistidos en SQLite")
+    token_sub = p_token.add_subparsers(dest="token_action", required=True)
+    p_tok_create = token_sub.add_parser("create", help="Emite un token Bearer persistido")
+    p_tok_create.add_argument("--user", required=True)
+    p_tok_create.add_argument("--user-id", default=None)
+    p_tok_create.add_argument("--role", default="OPERATOR", choices=["ADMIN", "DEVELOPER", "OPERATOR", "GUEST"])
+    p_tok_create.add_argument("--workspaces", default="default_workspace")
+    p_tok_create.add_argument("--ttl", type=float, default=86400.0)
+    p_tok_create.add_argument("--db-path", default=None)
+    p_tok_create.add_argument("--json", action="store_true")
+    p_tok_create.set_defaults(func=_cmd_token)
+
+    p_ws = sub.add_parser("workspace", help="Administra workspaces autorizados")
+    ws_sub = p_ws.add_subparsers(dest="ws_action", required=True)
+    p_ws_add = ws_sub.add_parser("add", help="Registra un workspace autorizado")
+    p_ws_add.add_argument("workspace_id")
+    p_ws_add.add_argument("--db-path", default=None)
+    p_ws_add.add_argument("--json", action="store_true")
+    p_ws_add.set_defaults(func=_cmd_workspace)
+
+    p_ws_list = ws_sub.add_parser("list", help="Lista workspaces autorizados")
+    p_ws_list.add_argument("--db-path", default=None)
+    p_ws_list.add_argument("--json", action="store_true")
+    p_ws_list.set_defaults(func=_cmd_workspace)
 
     return parser
 

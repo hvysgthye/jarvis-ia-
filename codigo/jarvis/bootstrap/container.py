@@ -11,6 +11,7 @@ Dependencias Permitidas:
 - .configuration, .registry, .providers.
 """
 
+import os
 from typing import Any, Callable, Dict, Optional, Type
 from .configuration import SystemConfiguration
 from .registry import Scope, ServiceRegistration
@@ -131,17 +132,56 @@ class DependencyContainer:
             
         container.register_factory("SystemEventBus", lambda c: SystemEventBus(store=c.resolve("EventStore")), Scope.SINGLETON)
 
-        # 1.5 Registrar Subsistemas de Seguridad (TASK-B1 / TASK-B2)
+        # 1.5 Registrar Subsistemas de Seguridad (TASK-B1 / TASK-B2 + Bootstrap Auth/Workspaces)
+        from jarvis.events.workspace_registry import WorkspaceRegistry
         from jarvis.security import (
             AuthenticationManager,
             CredentialStore,
             IdentityProvider,
             RBACManager,
+            Role,
             SessionManager,
+            UserIdentity,
         )
-        container.register_factory("CredentialStore", lambda c: CredentialStore(), Scope.SINGLETON)
-        container.register_factory("IdentityProvider", lambda c: IdentityProvider(), Scope.SINGLETON)
-        container.register_factory("SessionManager", lambda c: SessionManager(), Scope.SINGLETON)
+        raw_workspaces = os.environ.get("JARVIS_AUTHORIZED_WORKSPACES", "").strip()
+        for ws_item in raw_workspaces.split(","):
+            ws_clean = ws_item.strip()
+            if ws_clean and ws_clean not in ("system", "system_security"):
+                WorkspaceRegistry.register(ws_clean)
+
+        cred_store = CredentialStore()
+        id_provider = IdentityProvider()
+        session_db = cfg.db_path if (cfg.infrastructure_mode == "real" and cfg.db_path) else None
+        sess_manager = SessionManager(db_path=session_db)
+
+        bootstrap_token = os.environ.get("JARVIS_API_TOKEN", "").strip()
+        if bootstrap_token and bootstrap_token != "change-me-strong-bootstrap-token" and len(bootstrap_token) >= 16:
+            bootstrap_admin = UserIdentity(
+                user_id="bootstrap_admin",
+                username="admin",
+                role=Role.ADMIN,
+                permissions=["read", "write", "execute", "admin", "*"],
+                metadata={"source": "bootstrap_env"},
+            )
+            id_provider.register_identity(bootstrap_admin)
+            sess_manager.register_token(bootstrap_token, bootstrap_admin, ttl_seconds=31536000.0)
+
+        admin_user = os.environ.get("JARVIS_ADMIN_USERNAME", "").strip()
+        admin_pass = os.environ.get("JARVIS_ADMIN_PASSWORD", "")
+        if admin_user and admin_pass and len(admin_pass) >= 8:
+            cred_store.register_user(admin_user, admin_pass)
+            admin_identity = UserIdentity(
+                user_id=f"admin_{admin_user}",
+                username=admin_user,
+                role=Role.ADMIN,
+                permissions=["read", "write", "execute", "admin", "*"],
+                metadata={"source": "bootstrap_env"},
+            )
+            id_provider.register_identity(admin_identity)
+
+        container.register_instance("CredentialStore", cred_store)
+        container.register_instance("IdentityProvider", id_provider)
+        container.register_instance("SessionManager", sess_manager)
         container.register_factory(
             "AuthenticationManager",
             lambda c: AuthenticationManager(

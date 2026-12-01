@@ -271,3 +271,233 @@ def test_cli_health_mission_and_backup_subcommands(tmp_path, monkeypatch, capsys
     assert rc_verify == 0
     verify_payload = json.loads(capsys.readouterr().out)
     assert verify_payload["integrity_ok"] is True
+
+
+def test_cli_token_and_workspace_bootstrap_end_to_end(tmp_path, monkeypatch, capsys):
+    db_path = str(tmp_path / "shared_auth.db")
+    assert cli_main(["workspace", "add", "ws_prod_e2e", "--db-path", db_path, "--json"]) == 0
+    ws_add_out = json.loads(capsys.readouterr().out)
+    assert ws_add_out["workspace_id"] == "ws_prod_e2e"
+
+    assert cli_main(["workspace", "list", "--db-path", db_path, "--json"]) == 0
+    ws_list_out = json.loads(capsys.readouterr().out)
+    assert "ws_prod_e2e" in ws_list_out["workspaces"]
+
+    assert (
+        cli_main(
+            [
+                "token",
+                "create",
+                "--user",
+                "ops_user",
+                "--role",
+                "OPERATOR",
+                "--workspaces",
+                "ws_prod_e2e",
+                "--db-path",
+                db_path,
+                "--json",
+            ]
+        )
+        == 0
+    )
+    tok_out = json.loads(capsys.readouterr().out)
+    minted_token = tok_out["token"]
+    assert minted_token.startswith("sess_")
+
+    monkeypatch.setenv("JARVIS_AUTH_ENABLED", "true")
+    monkeypatch.setenv("JARVIS_INFRA_MODE", "real")
+    monkeypatch.setenv("JARVIS_LLM_PROVIDER", "mock")
+    cfg = SystemConfiguration(
+        infrastructure_mode="real",
+        llm_provider="mock",
+        db_path=db_path,
+        vector_db_path=str(tmp_path / "vec.db"),
+        telemetry_db_path=str(tmp_path / "tel.db"),
+    )
+    container = DependencyContainer.build_default(config=cfg)
+    bus = container.resolve("SystemEventBus")
+    app.dependency_overrides[get_container] = lambda: container
+    try:
+        with TestClient(app) as client:
+            headers = {"Authorization": f"Bearer {minted_token}", "X-Workspace-ID": "ws_prod_e2e"}
+            post_resp = client.post("/api/v1/missions", json={"intent": "Audit health"}, headers=headers)
+            assert post_resp.status_code == 202
+            missions_resp = client.get("/api/v1/missions", headers=headers)
+            assert missions_resp.status_code == 200
+            status_resp = client.get("/api/v1/system/status", headers=headers)
+            assert status_resp.status_code == 200
+    finally:
+        app.dependency_overrides.clear()
+        if bus.is_running:
+            bus.stop()
+        container.resolve("EventStore").close()
+
+
+def test_gateway_login_bootstrap_token_and_workspace_admin_endpoints(tmp_path, monkeypatch):
+    monkeypatch.setenv("JARVIS_AUTH_ENABLED", "true")
+    monkeypatch.setenv("JARVIS_API_TOKEN", "bootstrap_admin_secret_token_999")
+    monkeypatch.setenv("JARVIS_ADMIN_USERNAME", "root_ops")
+    monkeypatch.setenv("JARVIS_ADMIN_PASSWORD", "StrongPassword!123")
+    monkeypatch.setenv("JARVIS_AUTHORIZED_WORKSPACES", "ws_boot_1")
+
+    cfg = SystemConfiguration(
+        infrastructure_mode="real",
+        llm_provider="mock",
+        db_path=str(tmp_path / "admin_events.db"),
+        vector_db_path=str(tmp_path / "admin_vec.db"),
+        telemetry_db_path=str(tmp_path / "admin_tel.db"),
+    )
+    container = DependencyContainer.build_default(config=cfg)
+    bus = container.resolve("SystemEventBus")
+    app.dependency_overrides[get_container] = lambda: container
+    try:
+        with TestClient(app) as client:
+            bad_login = client.post("/api/v1/auth/login", json={"username": "root_ops", "password": "wrong"})
+            assert bad_login.status_code == 401
+
+            good_login = client.post(
+                "/api/v1/auth/login",
+                json={"username": "root_ops", "password": "StrongPassword!123"},
+            )
+            assert good_login.status_code == 200
+            access_token = good_login.json()["access_token"]
+            assert access_token.startswith("sess_")
+
+            boot_headers = {"Authorization": "Bearer bootstrap_admin_secret_token_999"}
+            reserved = client.post("/api/v1/workspaces", json={"workspace_id": "system"}, headers=boot_headers)
+            assert reserved.status_code == 403
+
+            created = client.post("/api/v1/workspaces", json={"workspace_id": "ws_boot_2"}, headers=boot_headers)
+            assert created.status_code == 201
+            assert created.json()["workspace_id"] == "ws_boot_2"
+
+            listed = client.get("/api/v1/workspaces", headers={"Authorization": f"Bearer {access_token}"})
+            assert listed.status_code == 200
+            ws_names = listed.json()["workspaces"]
+            assert "ws_boot_1" in ws_names
+            assert "ws_boot_2" in ws_names
+    finally:
+        app.dependency_overrides.clear()
+        if bus.is_running:
+            bus.stop()
+        container.resolve("EventStore").close()
+
+
+def test_gateway_metrics_and_system_status_wire_router_and_mcp(tmp_path, monkeypatch):
+    from jarvis.adapters.contracts import LLMRequest
+    from jarvis.adapters.mock_adapter import MockLLMAdapter
+    from jarvis.adapters.model_router import ModelRouter
+    from jarvis.mcp.client import MCPClient
+    from jarvis.mcp.contracts import MCPCallResult, MCPServerConfig, MCPToolSpec
+    from jarvis.mcp.transports import BaseMCPTransport
+
+    class _FakeTransport(BaseMCPTransport):
+        def send_request(self, method: str, params=None):
+            if method == "initialize":
+                return {"serverInfo": {"name": "docs-mcp"}}
+            if method == "tools/list":
+                return {"tools": [{"name": "search_docs", "description": "Search"}]}
+            return {}
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setenv("JARVIS_AUTH_ENABLED", "false")
+    monkeypatch.setenv("JARVIS_METRICS_PUBLIC", "true")
+    WorkspaceRegistry.register("ws_tel")
+
+    cfg = SystemConfiguration(
+        infrastructure_mode="real",
+        llm_provider="mock",
+        db_path=str(tmp_path / "tel_events.db"),
+        vector_db_path=str(tmp_path / "tel_vec.db"),
+        telemetry_db_path=str(tmp_path / "tel_tel.db"),
+    )
+    container = DependencyContainer.build_default(config=cfg)
+    router = ModelRouter([MockLLMAdapter()])
+    router.generate(LLMRequest(prompt="ping telemetry", workspace_id="ws_tel"))
+    container.register_instance("ModelRouter", router)
+
+    mcp_reg = container.resolve("MCPRegistry")
+    fake_client = MCPClient(MCPServerConfig(name="docs-mcp", transport="stdio", command=("echo",)), transport=_FakeTransport())
+    mcp_reg.register_client(fake_client, discover=True)
+
+    bus = container.resolve("SystemEventBus")
+    app.dependency_overrides[get_container] = lambda: container
+    try:
+        with TestClient(app) as client:
+            metrics_resp = client.get("/metrics")
+            assert metrics_resp.status_code == 200
+            assert 'jarvis_llm_tokens_total{workspace="ws_tel"}' in metrics_resp.text
+            assert 'jarvis_llm_cost_usd_total{workspace="ws_tel"}' in metrics_resp.text
+
+            status_resp = client.get("/api/v1/system/status", headers={"X-Workspace-ID": "ws_tel"})
+            assert status_resp.status_code == 200
+            body = status_resp.json()
+            assert body["llm"]["providers"][0]["role"] == "primary"
+            assert body["llm"]["workspace_usage"]["calls"] >= 1
+            assert body["mcp_servers"] == ["docs-mcp"]
+            assert "docs-mcp:search_docs" in body["mcp_tools"]
+    finally:
+        app.dependency_overrides.clear()
+        if bus.is_running:
+            bus.stop()
+        container.resolve("EventStore").close()
+
+
+def test_cli_chat_once_and_serve_invokes_uvicorn(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("JARVIS_INFRA_MODE", "mock")
+    monkeypatch.setenv("JARVIS_LLM_PROVIDER", "mock")
+    db_path = str(tmp_path / "chat_events.db")
+
+    rc_chat = cli_main(["chat", "--workspace", "ws_chat", "--once", "Hola turno 1", "--db-path", db_path])
+    assert rc_chat == 0
+    assert "[SUCCESS]" in capsys.readouterr().out
+
+    called = {}
+
+    def _fake_uvicorn_run(app_obj, host="127.0.0.1", port=8000, log_level="info"):
+        called["app"] = app_obj
+        called["host"] = host
+        called["port"] = port
+
+    monkeypatch.setattr("uvicorn.run", _fake_uvicorn_run)
+    rc_serve = cli_main(["serve", "--host", "127.0.0.1", "--port", "8099"])
+    assert rc_serve == 0
+    assert called["host"] == "127.0.0.1"
+    assert called["port"] == 8099
+    assert called["app"] is app
+
+
+def test_env_alignment_and_honest_health_checker(monkeypatch):
+    from jarvis.memory.embedding import GeminiEmbeddingProvider, OllamaEmbeddingProvider
+    from jarvis.runtime.health import GenericComponentHealthChecker
+
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+    monkeypatch.setenv("OLLAMA_HOST", "http://127.0.0.1:11435")
+    monkeypatch.setenv("JARVIS_GEMINI_EMBEDDING_MODEL", "custom-gemini-emb")
+    monkeypatch.setenv("JARVIS_OLLAMA_EMBEDDING_MODEL", "custom-ollama-emb")
+
+    cfg = SystemConfiguration.from_env()
+    assert cfg.ollama_host == "http://127.0.0.1:11435"
+
+    g_emb = GeminiEmbeddingProvider(api_key="test-key")
+    o_emb = OllamaEmbeddingProvider()
+    assert g_emb.model == "custom-gemini-emb"
+    assert o_emb.host_url == "http://127.0.0.1:11435"
+    assert o_emb.model == "custom-ollama-emb"
+
+    class _StateObj:
+        def __init__(self, state):
+            self.state = state
+
+    class _BusObj:
+        def __init__(self, running: bool):
+            self.is_running = running
+
+    assert GenericComponentHealthChecker("stopped_comp", _StateObj("CoreState.SHUTDOWN")).check_health().status == HealthStatus.UNHEALTHY
+    assert GenericComponentHealthChecker("down_bus", _BusObj(False)).check_health().status == HealthStatus.UNHEALTHY
+    assert GenericComponentHealthChecker("up_bus", _BusObj(True)).check_health().status == HealthStatus.HEALTHY
+    bound_res = GenericComponentHealthChecker("plain", object()).check_health()
+    assert bound_res.details["check_mode"] == "instance_bound"

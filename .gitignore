@@ -17,7 +17,7 @@ dist/
 downloads/
 eggs/
 .eggs/
-lib/
+/lib/
 lib64/
 parts/
 sdist/
@@ -137,3 +137,4 @@ dmypy.json
 skills-lock.json
 frontend/node_modules/
 frontend/.next/
+*.tsbuildinfo

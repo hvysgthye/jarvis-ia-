@@ -1142,44 +1142,56 @@ flowchart LR
 
 ---
 
-## Anexo 19: Certificación Producción 24/7 (Fases 0 y D–J)
+## Anexo 19: Evaluación Post-Remediación y Estado Real (Fases 0 y D–J)
 
-Tras la auditoría forense inicial (**24.23 / 100 — `PROTOTIPO`**) y la certificación intermedia de estabilización (`Fases A–C`), se ejecutó el programa integral de cierre a producción sobre la rama `jarvis_forensic_audit` (`Fases 0` y `D–J`), alcanzando madurez certificada de **Producción 24/7 (`91.25 / 100`)**.
+Tras la auditoría forense inicial (**24.23 / 100 — `PROTOTIPO`** en la Sección 14) y la consolidación de las Fases A–C, se ejecutó el programa de remediación sobre la rama `jarvis_forensic_audit` (`Fases 0` y `D–J`, más el cierre de brechas de trazabilidad y bootstrap). Aplicando exactamente las **mismas 15 dimensiones y pesos de la Sección 14**, la evaluación verificada alcanza **`85.64 / 100`**, clasificado honestamente como **`PREPRODUCCIÓN`** según los criterios de la Sección 17 (seguridad endurecida, bootstrap funcional, pruebas de carga y UI/CLI verificados en local; pendiente de build/ejecución en Docker Engine y prueba continua en vivo con APIs externas para declarar `PRODUCCIÓN`).
 
-### 1. Evolución Comparativa por Dimensión Ponderada
+### 1. Reevaluación Exacta sobre las 15 Dimensiones y Pesos de la Sección 14
 
-| Dimensión Técnica | Baseline Inicial | Estado Certificado (Fases 0 y A–J) | Evidencia Verificada |
-| :--- | :---: | :---: | :--- |
-| Arquitectura e Invariantes (DAG / AST) | 48 | **96** | `ConstitutionValidator` `5/5`, `0` ciclos en grafo de subpaquetes (`test_phase_c_architecture.py`), ADR-010/ADR-005 cumplidos. |
-| Core Engine & Concurrencia | 22 | **92** | `LifecycleManager` no bloqueante, propagación real de errores y benchmark `1,000` misiones en 4 workspaces (`10 passed in 9.24s`). |
-| Proveedores IA y Enrutamiento | 12 | **90** | Solo Google Gemini (`GeminiAdapter`) + Ollama local (`OllamaAdapter`) + `ModelRouter` (failover, `CircuitBreaker`, recorte contexto, uso/coste); `0` referencias legacy OpenAI/Anthropic. |
-| Agentes, ReAct, Swarm, Skills y MCP | 15 | **89** | Bucle ReAct acotado, **ADR-002** `/confirm` E2E, `SwarmOrchestrator` reactivo, loader `SKILL.md` y cliente MCP (`Stdio` / `StreamableHTTP`). |
-| Memoria Híbrida & Sesiones (ARB-19) | 30 | **91** | Cursor incremental `get_events_after_rowid()`, embeddings Gemini/Ollama, SQLite **FTS5 BM25 + Vector RRF** y `ConversationStore` multi-turno. |
-| Seguridad, Auth/AuthZ y Sandboxing | 10 | **92** | Auth HTTP/WS fail-closed (`JARVIS_AUTH_ENABLED=true`), RBAC multi-tenant, `scrypt` + HMAC, pool acotado no bloqueante; `17 passed in 6.93s`. |
-| Observabilidad, Resiliencia & SRE 24/7 | 28 | **92** | Redacción de secretos y logs JSON, `/healthz`, `/readyz` (`503` si degradado), `/metrics` Prometheus, `BackupManager` online SQLite + `SystemSupervisor` watchdog. |
-| Interfaz CLI, Frontend Web & Despliegue | 5 | **88** | CLI `jarvis` (`serve\|mission\|chat\|health\|backup`), app Next.js 14 TypeScript standalone (`frontend/`), `Dockerfile` + `docker-compose.yml` + `RUNBOOK_24_7.md`. |
-| **Puntuación Global Ponderada** | **24.23 / 100 (`PROTOTIPO`)** | **91.25 / 100 (`PRODUCCIÓN 24/7`)** | **Suite completa `410 passed in 85.87s`, cobertura `87.55%` (`>= 85%`), `0` archivos `.db*` en raíz.** |
+| # | Dimensión | Base (0–100) | Actual (0–100) | Peso | Ponderada Base | Ponderada Actual | Evidencia Verificada y Brechas Pendientes |
+| :-: | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| 1 | **Arquitectura** | 42 | **94** | 10% | 4.20 | **9.40** | `ConstitutionValidator` `5/5`, `0` ciclos DAG (`test_phase_c_architecture.py`), `CoreEngine` no bloqueante y `SessionManager` / `WorkspaceRegistry` persistentes. |
+| 2 | **Backend** | 34 | **90** | 8% | 2.72 | **7.20** | FastAPI `lifespan` arranca `RuntimeEngine`; endpoints `/healthz`, `/readyz`, `/metrics`, `/missions`, `/confirm`, `/system/status`, `/auth/login` y `/workspaces`. `jarvis serve` probado con `uvicorn.run` mockeado. |
+| 3 | **Inteligencia artificial** | 15 | **82** | 10% | 1.50 | **8.20** | `GeminiAdapter` (`v1beta`), `OllamaAdapter` (`/api/chat`) y `ModelRouter` (failover, `CircuitBreaker`, uso/coste cableado en Gateway); eliminados OpenAI/Anthropic. Validado con `httpx.MockTransport` sin soak test contra API externa en vivo. |
+| 4 | **Agentes** | 20 | **86** | 8% | 1.60 | **6.88** | Bucle ReAct acotado, `SwarmOrchestrator` reactivo, `ToolCache` multi-tenant y `CapabilitySandbox` no bloqueante. Cobertura parcial (~63%) en `specialized_agents.py`. |
+| 5 | **Memoria** | 28 | **90** | 7% | 1.96 | **6.30** | ARB-19 cursor incremental `get_events_after_rowid()`, SQLite **FTS5 BM25 + Vector RRF**, `GeminiEmbeddingProvider`/`OllamaEmbeddingProvider` y `ConversationStore` multi-turno. |
+| 6 | **Skills** | 5 | **85** | 2% | 0.10 | **1.70** | `SkillLoader` declarativo de `SKILL.md` + `SkillExecutionCapability` y exposición en `/api/v1/system/status`. Catálogo de ejemplo acotado. |
+| 7 | **MCP** | 0 | **85** | 2% | 0.00 | **1.70** | Cliente MCP (`StdioMCPTransport` + `StreamableHTTPMCPTransport`), `MCPToolCapabilityBridge` y `MCPRegistry` (`list_servers`, `list_tools`) cableados en `/system/status`. Probado con transporte simulado. |
+| 8 | **Seguridad** | 18 | **88** | 12% | 2.16 | **10.56** | Auth HTTP/WS fail-closed (`JARVIS_AUTH_ENABLED=true`), tokens persistidos por hash SHA-256 en SQLite (`SessionManager`), bootstrap vía `JARVIS_API_TOKEN`/`JARVIS_ADMIN_*`/`jarvis token create`/`/auth/login`, redacción de secretos; `22 passed in 8.42s`. |
+| 9 | **Calidad del código** | 44 | **86** | 5% | 2.20 | **4.30** | `compileall` exit `0`, AST `ConstitutionValidator` `5/5`, cobertura `87.82%`. `ruff.exe` bloqueado localmente por política Windows (`WinError 4551`). |
+| 10 | **Pruebas** | 46 | **90** | 6% | 2.76 | **5.40** | `415 passed in 87.67s`, `87.82%` cobertura (`8,351` stmts), benchmark `1,000` misiones (`8.91s`), tests de bootstrap end-to-end y telemetría. Sin tests E2E de navegador. |
+| 11 | **Rendimiento** | 25 | **88** | 5% | 1.25 | **4.40** | Suite estándar `414 passed in 35.72s`, WebSocket con `anyio.to_thread.run_sync`, `ToolCache`, pool acotado y `1,000` misiones concurrentes en `8.91s`. Sin prueba multi-nodo. |
+| 12 | **Operación 24/7** | 15 | **76** | 7% | 1.05 | **5.32** | `/healthz`, `/readyz` (`503` si degradado), `/metrics` Prometheus, `BackupManager` SQLite (`backup` + `integrity_check` + `restore` + retención) y watchdog activo. `GenericComponentHealthChecker` inspecciona estado/flags en proceso (sin sondas I/O profundas ni soak 24/7 real). |
+| 13 | **Interfaz** | 5 | **84** | 3% | 0.15 | **2.52** | Consola Next.js 14 TypeScript (`frontend/`, `jarvisApi.ts` incluido en git, `tsc --noEmit` + `next build` standalone `exit 0`) y CLI `jarvis` (`serve\|mission\|chat\|health\|backup\|token\|workspace`). Sin pruebas en navegador real ni servidor `uvicorn` persistente en vivo. |
+| 14 | **Documentación** | 38 | **88** | 3% | 1.14 | **2.64** | `README.md`, `RUNBOOK_24_7.md`, `.env.example` y Anexo 19 alineados a las variables, rutas y límites reales del código. |
+| 15 | **Preparación para producción** | 12 | **76** | 12% | 1.44 | **9.12** | Stack Python + Next.js compilado y probado localmente con bootstrap real de Auth/Workspaces. Manifiestos Docker (`Dockerfile`, `frontend/Dockerfile`, `docker-compose.yml`) **no construidos ni ejecutados** (Docker no instalado en este host Windows). |
+| — | **GLOBAL PONDERADA** | — | — | **100%** | **24.23** | **85.64** | **Clasificación: `PREPRODUCCIÓN`** (pendiente de build/run Docker y soak externo para `PRODUCCIÓN`). |
 
-### 2. Cadena Trazable de Commits Atómicos (`jarvis_forensic_audit`)
+### 2. Cadena Trazable de Commits (`jarvis_forensic_audit`)
 
-1. **`6b18c35`** — Consolidación integral de Fases A–C certificadas (`385 passed`).
-2. **`e08a5ac`** — Portabilidad validada de avances Swarm D–I (serialización recursiva `_normalize_payload` en `PersistentEventStore`, métricas/logger base y limpieza `.db*`).
-3. **`fe8a36f` (Fase D)** — Eliminación de `openai_adapter.py` / `anthropic_adapter.py`; incorporación de `GeminiAdapter`, `OllamaAdapter` (`/api/chat` + tool calls + streaming NDJSON) y `ModelRouter`.
-4. **`ef0d426` (Fase E)** — Flujo **ADR-002** (`AWAITING_CONFIRMATION` + `POST /api/v1/missions/{id}/confirm`), ReAct acotado en agentes especializados, corrección de `SwarmOrchestrator`, módulo `skills/` (`SKILL.md`) y cliente `mcp/`.
-5. **`5526057` (Fase F)** — `get_events_after_rowid()`, `GeminiEmbeddingProvider` y `OllamaEmbeddingProvider`, búsqueda híbrida SQLite FTS5 BM25 + RRF aislada por workspace y `ConversationStore` multi-turno.
-6. **`edf1514` (Fases G–H)** — `anyio.to_thread.run_sync` en WebSocket Gateway, `CapabilitySandbox` acotado no bloqueante, `ToolCache` multi-tenant, caché AST/huella en `ConstitutionValidator`, optimización de suite estándar (`28.72s` pre-I/J) y benchmark concurrente de `1,000` misiones.
-7. **Commit de Cierre (Fases I–J)** — Redacción de secretos + JSON en `logger.py`, `export_prometheus()` en `metrics.py`, `backup_sqlite`/`restore_sqlite`/`verify_sqlite_integrity` en `persistence/backup.py`, watchdog activo en `SystemSupervisor`, endpoints `/healthz`, `/readyz`, `/metrics`, `GET /api/v1/missions`, `GET /api/v1/system/status`, CLI `codigo/jarvis/__main__.py`, consola Next.js `frontend/`, `Dockerfile` + `frontend/Dockerfile` + `docker-compose.yml`, `.env.example`, `documentacion/RUNBOOK_24_7.md`, `README.md` y `tests/test_phase_i_j_sre_cli.py`.
+1. **`6b18c35`** — Importación de Fases A–C certificadas desde `audit_forensic_jarvis`.
+2. **`e08a5ac`** — Portabilidad de avances Swarm D–I y serialización `mappingproxy` en `PersistentEventStore`.
+3. **`fe8a36f` (Fase D)** — `GeminiAdapter`, `OllamaAdapter` (`/api/chat` + tools + NDJSON) y `ModelRouter` (failover + uso por workspace); retiro de OpenAI/Anthropic.
+4. **`ef0d426` (Fase E)** — **ADR-002** (`/confirm`), bucle ReAct en agentes, `SwarmOrchestrator`, loader `SKILL.md` (`skills/`) y cliente MCP (`mcp/`).
+5. **`5526057` (Fase F)** — Cursor `get_events_after_rowid()`, embeddings Gemini/Ollama, búsqueda híbrida FTS5 BM25 + Vector RRF y `ConversationStore`.
+6. **`edf1514` (Fases G–H)** — Async WS I/O, `CapabilitySandbox` acotado, `ToolCache`, caché AST en `ConstitutionValidator` y benchmark de `1,000` misiones.
+7. **`c8d85e9` (Fases I–J)** — Redacción de secretos y JSON en `logger.py`, `/metrics`, `/healthz`, `/readyz`, `/api/v1/missions`, `/api/v1/system/status`, `BackupManager` SQLite, watchdog, CLI `jarvis`, consola web Next.js y manifiestos Docker.
+8. **Commit de Cierre de Veracidad y Bootstrap** — Trackeo de `frontend/src/lib/jarvisApi.ts` en `.gitignore` (`/lib/`), remoción de `frontend/tsconfig.tsbuildinfo`, cableado de `ModelRouter.get_all_usage`/`adapters` y `MCPRegistry.list_servers` en Gateway, persistencia SQLite de sesiones (`SessionManager`), endpoints `POST /api/v1/auth/login` y `POST/GET /api/v1/workspaces`, subcomandos CLI `token`/`workspace`, variables de entorno unificadas y alineación documental.
 
-### 3. Evidencia Exacta Post-Edición y Divulgación de Entorno
+### 3. Evidencia Exacta Post-Edición y Divulgación de Host
 
-- **Compilación Python (`python -m compileall -q codigo tests`):** `exit 0`.
-- **Validador Constitucional (`ConstitutionValidator('codigo/jarvis').validate()`):** `True 5/5 ()`, `0` violaciones.
-- **Benchmark `1,000` misiones + DAG (`tests/benchmarks/test_load_1000_missions.py tests/test_phase_c_architecture.py`):** `10 passed in 9.24s` (`0` ciclos DAG).
-- **Suite de Seguridad (`JARVIS_AUTH_ENABLED=true`: `test_security.py`, `test_security_integration.py`, `test_phase_i_j_sre_cli.py`):** `17 passed in 6.93s`.
-- **Suite Estándar (`JARVIS_AUTH_ENABLED=false`, excluyendo `test_security_integration.py` y `benchmarks`):** `409 passed in 31.06s` (incluye los 5 tests nuevos de Fase I–J; tiempo base previo sin Fase I–J verificado en `28.72s`).
-- **Suite Completa con Cobertura (`JARVIS_AUTH_ENABLED=false`, `--cov=jarvis --cov-fail-under=85`):** `410 passed in 85.87s`, cobertura total **`87.55%`** sobre `8,104` sentencias.
-- **Frontend Next.js (`frontend/`):** `tsc --noEmit` (`0` errores) y `next build` (`output: "standalone"`) completados con `exit 0` (`Route / 4.38 kB`, `.next/standalone/server.js` generado).
-- **Higiene del Repositorio:** `ROOT_DB_COUNT=0` (cero residuales `*.db*` en la raíz).
-- **Transparencia del Host Windows:** Políticas de seguridad de Windows (*Application Control*) en este equipo bloquearon la ejecución directa de binarios nativos no firmados descargados (`ruff.exe` con `WinError 4551` y el binario Win32 `@next/swc-win32-x64-msvc`). Para Python, la validez sintáctica, ausencia de imports dinámicos prohibidos, inmutabilidad y reglas de lint/arquitectura se validaron mediante `compileall`, `ConstitutionValidator` (`5/5`), el DAG AST y la configuración `ruff check` de `.github/workflows/ci.yml`. Para el frontend Next.js se utilizó el compilador oficial `@next/swc-wasm-nodejs` logrando el build standalone completo en local.
+- **`python -m compileall -q codigo tests`:** `exit 0`.
+- **`ConstitutionValidator('codigo/jarvis').validate()`:** `True 5/5 ()`, `0` violaciones.
+- **Suite estándar (`JARVIS_AUTH_ENABLED=false`, sin `test_security_integration.py` ni `benchmarks`):** `414 passed in 35.72s`.
+- **Benchmark `1,000` misiones + DAG (`tests/benchmarks/test_load_1000_missions.py tests/test_phase_c_architecture.py`):** `10 passed in 8.91s` (`0` ciclos DAG).
+- **Seguridad + Auth/SRE (`JARVIS_AUTH_ENABLED=true`: `test_security.py`, `test_security_integration.py`, `test_phase_i_j_sre_cli.py`):** `22 passed in 8.42s`.
+- **Regresión completa + cobertura (`--cov=jarvis --cov-fail-under=85`):** `415 passed in 87.67s`, cobertura **`87.82%`** sobre `8,351` sentencias.
+- **Frontend Next.js (`frontend/`):** `tsc --noEmit` (`0` errores) y `next build` (`Route / 4.38 kB`, `.next/standalone/server.js` presente).
+- **Higiene:** `ROOT_DB_COUNT=0`.
+- **Elementos no ejecutados o bloqueados en este host Windows:**
+  - `Docker` no está instalado localmente; los archivos `Dockerfile`, `frontend/Dockerfile` y `docker-compose.yml` no se han construido ni levantado en tiempo de ejecución.
+  - `ruff.exe` fue bloqueado por política Windows (`WinError 4551`); sintaxis/invariantes validados vía `compileall`, `ConstitutionValidator` (`5/5`) y `.github/workflows/ci.yml`.
+  - `@next/swc-win32-x64-msvc.node` falló al cargarse en Win32 (`no es una aplicación Win32 válida`); la causa exacta (política de host vs binario) no quedó confirmada y el build se realizó con `@next/swc-wasm-nodejs`.
+  - `jarvis serve` se validó con mock de `uvicorn.run` y `GeminiAdapter`/`OllamaAdapter` mediante `httpx.MockTransport`.
 
-**Fin de la Certificación Producción 24/7.**
+**Fin de la Evaluación Post-Remediación.**

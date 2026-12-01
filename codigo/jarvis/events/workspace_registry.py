@@ -136,6 +136,16 @@ class WorkspaceRegistry:
             return workspace_id in cls._authorized_workspaces
 
     @classmethod
+    def list_authorized(cls, include_reserved: bool = False) -> list:
+        """Devuelve la lista ordenada de workspaces autorizados."""
+        reserved = {"system", "system_security"}
+        with cls._lock:
+            items = sorted(cls._authorized_workspaces)
+        if include_reserved:
+            return items
+        return [ws for ws in items if ws not in reserved]
+
+    @classmethod
     def clear(cls) -> None:
         with cls._lock:
             cls._authorized_workspaces = {"system"}

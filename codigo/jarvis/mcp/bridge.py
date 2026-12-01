@@ -78,6 +78,10 @@ class MCPRegistry:
         with self._lock:
             return list(self._tools.values())
 
+    def list_servers(self) -> List[str]:
+        with self._lock:
+            return sorted(self._clients.keys())
+
     def close(self) -> None:
         with self._lock:
             clients = list(self._clients.values())

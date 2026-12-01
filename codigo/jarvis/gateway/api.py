@@ -226,6 +226,23 @@ class MissionConfirmationPayload(BaseModel):
     reason: Optional[str] = Field(default=None, max_length=1000)
 
 
+class LoginPayload(BaseModel):
+    username: str = Field(..., min_length=1, max_length=128)
+    password: str = Field(..., min_length=1, max_length=256)
+
+
+class WorkspaceCreatePayload(BaseModel):
+    workspace_id: str = Field(..., min_length=1, max_length=128)
+
+    @field_validator("workspace_id")
+    @classmethod
+    def workspace_must_not_be_blank(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("workspace_id must not be empty or whitespace")
+        return cleaned
+
+
 class WebSocketMissionSubscriber(EventSubscriber):
     """Suscriptor FAST que filtra eventos por workspace y mission_id (ARB-13 Fase D)."""
 
@@ -560,7 +577,11 @@ def _derive_mission_status(event_types: list) -> str:
     return "PENDING"
 
 
-def _authenticate_read_token(authorization: Optional[str], container: ContainerResolver) -> Optional[UserIdentity]:
+def _authenticate_permission_token(
+    authorization: Optional[str],
+    required_permission: str,
+    container: ContainerResolver,
+) -> Optional[UserIdentity]:
     if not _is_auth_enabled():
         return None
     token = _extract_bearer_token(authorization)
@@ -583,9 +604,13 @@ def _authenticate_read_token(authorization: Optional[str], container: ContainerR
             detail="Invalid or expired token",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    if not rbac.has_permission(identity, "read"):
+    if not rbac.has_permission(identity, required_permission):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
     return identity
+
+
+def _authenticate_read_token(authorization: Optional[str], container: ContainerResolver) -> Optional[UserIdentity]:
+    return _authenticate_permission_token(authorization, "read", container)
 
 
 @app.get("/health")
@@ -665,7 +690,7 @@ def prometheus_metrics(
 
     try:
         router = container.resolve("ModelRouter")
-        get_usage = getattr(router, "get_usage_snapshot", None)
+        get_usage = getattr(router, "get_all_usage", None) or getattr(router, "get_usage_snapshot", None)
         usage = get_usage() if callable(get_usage) else {}
         if isinstance(usage, Mapping) and usage:
             sections.append("# TYPE jarvis_llm_tokens_total counter")
@@ -777,15 +802,33 @@ def get_system_status(
     try:
         router = container.resolve("ModelRouter")
         providers = []
-        primary = getattr(router, "primary", None) or getattr(router, "_primary", None)
-        fallback = getattr(router, "fallback", None) or getattr(router, "_fallback", None)
-        if primary is not None:
-            providers.append({"role": "primary", "name": getattr(primary, "provider_name", type(primary).__name__), "model": getattr(primary, "model", "")})
-        if fallback is not None:
-            providers.append({"role": "fallback", "name": getattr(fallback, "provider_name", type(fallback).__name__), "model": getattr(fallback, "model", "")})
-        get_usage = getattr(router, "get_usage_snapshot", None)
-        usage_map = get_usage() if callable(get_usage) else {}
-        ws_usage = _to_json_safe(usage_map.get(ws_id, {})) if isinstance(usage_map, Mapping) else {}
+        raw_adapters = getattr(router, "adapters", None)
+        adapter_seq = list(raw_adapters) if isinstance(raw_adapters, (list, tuple)) else []
+        if adapter_seq:
+            for idx, adp in enumerate(adapter_seq):
+                providers.append(
+                    {
+                        "role": "primary" if idx == 0 else "fallback",
+                        "name": str(getattr(adp, "provider_name", type(adp).__name__)),
+                        "model": str(getattr(adp, "default_model", None) or getattr(adp, "model", "")),
+                    }
+                )
+        elif hasattr(router, "provider_name"):
+            providers.append(
+                {
+                    "role": "primary",
+                    "name": str(getattr(router, "provider_name", type(router).__name__)),
+                    "model": str(getattr(router, "default_model", None) or getattr(router, "model", "")),
+                }
+            )
+
+        get_ws_usage = getattr(router, "get_workspace_usage", None)
+        if callable(get_ws_usage):
+            ws_usage = _to_json_safe(get_ws_usage(ws_id) or {})
+        else:
+            get_all = getattr(router, "get_all_usage", None) or getattr(router, "get_usage_snapshot", None)
+            usage_map = get_all() if callable(get_all) else {}
+            ws_usage = _to_json_safe(usage_map.get(ws_id, {})) if isinstance(usage_map, Mapping) else {}
         llm_info = {
             "router_active": True,
             "providers": providers,
@@ -817,7 +860,11 @@ def get_system_status(
             mcp_servers = [str(s) for s in list_srv()]
         list_tools = getattr(mcp_reg, "list_tools", None)
         if callable(list_tools):
-            mcp_tools = [str(t) for t in list_tools()]
+            for tool in list_tools():
+                if hasattr(tool, "server_name") and hasattr(tool, "name"):
+                    mcp_tools.append(f"{tool.server_name}:{tool.name}")
+                else:
+                    mcp_tools.append(str(tool))
     except Exception:  # noqa: BLE001
         pass
 
@@ -831,3 +878,59 @@ def get_system_status(
         "mcp_servers": mcp_servers,
         "mcp_tools": mcp_tools,
     }
+
+
+@app.post("/api/v1/auth/login")
+def login_access_token(
+    payload: LoginPayload,
+    container: Any = Depends(get_container),
+):
+    """Emite un token Bearer temporal validando credenciales vía AuthenticationManager (scrypt + IdentityProvider)."""
+    username = payload.username.strip()
+    rate_limiter = get_rate_limiter()
+    try:
+        rate_limiter.acquire(f"gateway:login:{username}")
+    except Exception as exc:
+        if isinstance(exc, RateLimiterExceededException) or type(exc).__name__ == "RateLimiterExceededException":
+            raise HTTPException(status_code=429, detail="Rate limit exceeded for login attempts")
+        raise
+
+    try:
+        auth_mgr = container.resolve("AuthenticationManager")
+    except Exception as exc:  # noqa: BLE001
+        _logger.error("AuthenticationManager unavailable: %s", exc)
+        raise HTTPException(status_code=503, detail="Authentication service unavailable")
+
+    token = auth_mgr.authenticate(username, payload.password)
+    if not token:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid username or password",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return {"access_token": token, "token_type": "bearer"}
+
+
+@app.post("/api/v1/workspaces", status_code=201)
+def register_authorized_workspace(
+    payload: WorkspaceCreatePayload,
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Registra un nuevo workspace autorizado (requiere rol ADMIN o permiso 'admin')."""
+    _authenticate_permission_token(authorization, "admin", container)
+    ws_id = payload.workspace_id
+    if ws_id in _RESERVED_WORKSPACES:
+        raise HTTPException(status_code=403, detail="Cannot register reserved system workspace")
+    WorkspaceRegistry.register(ws_id)
+    return {"workspace_id": ws_id, "status": "authorized"}
+
+
+@app.get("/api/v1/workspaces")
+def list_authorized_workspaces(
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Lista los workspaces autorizados para administración."""
+    _authenticate_permission_token(authorization, "admin", container)
+    return {"workspaces": WorkspaceRegistry.list_authorized(include_reserved=False)}

@@ -1,0 +1,175 @@
+export interface JarvisConnectionConfig {
+  apiUrl: string;
+  workspaceId: string;
+  bearerToken: string;
+}
+
+export interface ReadinessResponse {
+  status: string;
+  core_state?: string;
+  bus_running?: boolean;
+}
+
+export interface MissionSummary {
+  mission_id: string;
+  workspace_id: string;
+  status: string;
+  intent: string;
+  updated_at: number;
+  last_event_type: string;
+  pending_action?: {
+    tool?: string;
+    reason?: string;
+  } | null;
+  last_output?: string | null;
+}
+
+export interface SystemStatusResponse {
+  status: string;
+  workspace_id: string;
+  core_state: string;
+  bus_running: boolean;
+  llm: {
+    router_active: boolean;
+    providers: Array<{ role: string; name: string; model: string }>;
+    workspace_usage: {
+      calls?: number;
+      prompt_tokens?: number;
+      completion_tokens?: number;
+      total_tokens?: number;
+      failovers?: number;
+      estimated_cost_usd?: number;
+    };
+  };
+  skills: string[];
+  mcp_servers: string[];
+  mcp_tools: string[];
+}
+
+export interface MissionEventFrame {
+  event_id: string;
+  event_type: string;
+  correlation_id: string;
+  timestamp: number;
+  workspace_id: string;
+  payload: Record<string, unknown>;
+}
+
+function buildHeaders(cfg: JarvisConnectionConfig, extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    "X-Workspace-ID": cfg.workspaceId.trim(),
+    ...extra,
+  };
+  const token = cfg.bearerToken.trim();
+  if (token) {
+    headers["Authorization"] = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+export function normalizeBaseUrl(url: string): string {
+  return url.trim().replace(/\/+$/, "");
+}
+
+export async function fetchReadiness(apiUrl: string): Promise<ReadinessResponse> {
+  const resp = await fetch(`${normalizeBaseUrl(apiUrl)}/readyz`, { cache: "no-store" });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(typeof data.detail === "string" ? data.detail : `HTTP ${resp.status}`);
+  }
+  return data as ReadinessResponse;
+}
+
+export async function fetchSystemStatus(cfg: JarvisConnectionConfig): Promise<SystemStatusResponse> {
+  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/system/status`, {
+    headers: buildHeaders(cfg),
+    cache: "no-store",
+  });
+  if (!resp.ok) {
+    const err = await resp.json().catch(() => ({}));
+    throw new Error(typeof err.detail === "string" ? err.detail : `HTTP ${resp.status}`);
+  }
+  return (await resp.json()) as SystemStatusResponse;
+}
+
+export async function fetchMissions(cfg: JarvisConnectionConfig): Promise<MissionSummary[]> {
+  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/missions?limit=30`, {
+    headers: buildHeaders(cfg),
+    cache: "no-store",
+  });
+  if (!resp.ok) {
+    const err = await resp.json().catch(() => ({}));
+    throw new Error(typeof err.detail === "string" ? err.detail : `HTTP ${resp.status}`);
+  }
+  const body = (await resp.json()) as { missions?: MissionSummary[] };
+  return body.missions ?? [];
+}
+
+export async function submitMission(
+  cfg: JarvisConnectionConfig,
+  intent: string,
+  sessionId?: string
+): Promise<{ status: string; correlation_id: string }> {
+  const metadata: Record<string, string> = { source: "web_console" };
+  if (sessionId && sessionId.trim()) {
+    metadata.session_id = sessionId.trim();
+  }
+  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/missions`, {
+    method: "POST",
+    headers: buildHeaders(cfg),
+    body: JSON.stringify({ intent, metadata }),
+  });
+  if (!resp.ok) {
+    const err = await resp.json().catch(() => ({}));
+    throw new Error(typeof err.detail === "string" ? err.detail : `HTTP ${resp.status}`);
+  }
+  return (await resp.json()) as { status: string; correlation_id: string };
+}
+
+export async function confirmMission(
+  cfg: JarvisConnectionConfig,
+  missionId: string,
+  approved: boolean,
+  reason?: string
+): Promise<{ status: string; mission_id: string; text_output?: string }> {
+  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/missions/${encodeURIComponent(missionId)}/confirm`, {
+    method: "POST",
+    headers: buildHeaders(cfg),
+    body: JSON.stringify({ approved, reason }),
+  });
+  if (!resp.ok) {
+    const err = await resp.json().catch(() => ({}));
+    throw new Error(typeof err.detail === "string" ? err.detail : `HTTP ${resp.status}`);
+  }
+  return (await resp.json()) as { status: string; mission_id: string; text_output?: string };
+}
+
+export function openMissionWebSocket(
+  cfg: JarvisConnectionConfig,
+  missionId: string,
+  onEvent: (frame: MissionEventFrame) => void,
+  onError: (msg: string) => void
+): WebSocket {
+  const base = normalizeBaseUrl(cfg.apiUrl);
+  const wsBase = base.startsWith("https://")
+    ? base.replace(/^https:\/\//, "wss://")
+    : base.replace(/^http:\/\//, "ws://");
+  const params = new URLSearchParams({ workspace_id: cfg.workspaceId.trim() });
+  if (cfg.bearerToken.trim()) {
+    params.set("token", cfg.bearerToken.trim());
+  }
+  const socket = new WebSocket(`${wsBase}/api/v1/ws/missions/${encodeURIComponent(missionId)}?${params.toString()}`);
+  socket.onmessage = (evt) => {
+    try {
+      const parsed = JSON.parse(evt.data) as MissionEventFrame;
+      onEvent(parsed);
+    } catch {
+      onError("Evento WebSocket malformado recibido");
+    }
+  };
+  socket.onerror = () => {
+    onError("Error de conexión WebSocket con el stream de misión");
+  };
+  return socket;
+}

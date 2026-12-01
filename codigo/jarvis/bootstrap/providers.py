@@ -62,7 +62,11 @@ class SystemProviders:
             return GeminiAdapter(api_key=os.environ.get("GEMINI_API_KEY", ""), default_model=model)
         if pname == "ollama":
             from jarvis.adapters.ollama_adapter import OllamaAdapter
-            host_url = os.environ.get("OLLAMA_BASE_URL") or getattr(config, "ollama_host", "http://localhost:11434")
+            host_url = (
+                os.environ.get("OLLAMA_BASE_URL")
+                or os.environ.get("OLLAMA_HOST")
+                or getattr(config, "ollama_host", "http://localhost:11434")
+            )
             model = config.llm_model or getattr(config, "ollama_model", "llama3")
             return OllamaAdapter(host_url=host_url, default_model=model)
         if pname == "mock":
@@ -138,7 +142,11 @@ class SystemProviders:
             if prov_name == "gemini" and os.environ.get("GEMINI_API_KEY"):
                 embedder = GeminiEmbeddingProvider(api_key=os.environ.get("GEMINI_API_KEY", ""))
             elif prov_name == "ollama":
-                host_url = os.environ.get("OLLAMA_BASE_URL") or getattr(config, "ollama_host", "http://localhost:11434")
+                host_url = (
+                    os.environ.get("OLLAMA_BASE_URL")
+                    or os.environ.get("OLLAMA_HOST")
+                    or getattr(config, "ollama_host", "http://localhost:11434")
+                )
                 embedder = OllamaEmbeddingProvider(host_url=host_url)
             else:
                 embedder = DeterministicEmbeddingProvider()

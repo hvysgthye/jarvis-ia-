@@ -64,13 +64,14 @@ class GeminiEmbeddingProvider(EmbeddingProvider):
     def __init__(
         self,
         api_key: Optional[str] = None,
-        model: str = "gemini-embedding-001",
+        model: Optional[str] = None,
         timeout_seconds: float = 15.0,
         transport: Optional[httpx.BaseTransport] = None,
         base_url: Optional[str] = None,
     ):
         self.api_key = (api_key if api_key is not None else os.environ.get("GEMINI_API_KEY", "")).strip()
-        self.model = model
+        resolved_model = model if model is not None else (os.environ.get("JARVIS_GEMINI_EMBEDDING_MODEL", "").strip() or "gemini-embedding-001")
+        self.model = resolved_model
         self.timeout_seconds = float(timeout_seconds)
         self._transport = transport
         self._base_url = (base_url or self._BASE_URL).rstrip("/")
@@ -116,20 +117,26 @@ class OllamaEmbeddingProvider(EmbeddingProvider):
     def __init__(
         self,
         host_url: Optional[str] = None,
-        model: str = "nomic-embed-text",
+        model: Optional[str] = None,
         timeout_seconds: float = 15.0,
         transport: Optional[httpx.BaseTransport] = None,
     ):
         resolved_url = (
             host_url
             if host_url is not None
-            else (os.environ.get("OLLAMA_BASE_URL") or os.environ.get("JARVIS_OLLAMA_HOST") or "http://localhost:11434")
+            else (
+                os.environ.get("OLLAMA_BASE_URL")
+                or os.environ.get("OLLAMA_HOST")
+                or os.environ.get("JARVIS_OLLAMA_HOST")
+                or "http://localhost:11434"
+            )
         )
         parsed = urllib.parse.urlparse(resolved_url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise ValueError(f"URL de Ollama inválida para embeddings: {resolved_url}")
         self.host_url = resolved_url.rstrip("/")
-        self.model = model
+        resolved_model = model if model is not None else (os.environ.get("JARVIS_OLLAMA_EMBEDDING_MODEL", "").strip() or "nomic-embed-text")
+        self.model = resolved_model
         self.timeout_seconds = float(timeout_seconds)
         self._transport = transport
 
