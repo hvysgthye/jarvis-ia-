@@ -5,11 +5,13 @@ Responsabilidades:
 - Definir el contrato inmutable que todo adaptador de proveedor de IA debe cumplir.
 
 Dependencias Permitidas:
-- abc, typing.
+- abc, asyncio, typing.
 - .contracts (LLMRequest, LLMResponse).
 """
 
+import asyncio
 from abc import ABC, abstractmethod
+from typing import Iterator
 from .contracts import LLMRequest, LLMResponse
 
 
@@ -30,5 +32,17 @@ class BaseLLMAdapter(ABC):
 
     @abstractmethod
     def generate(self, request: LLMRequest) -> LLMResponse:
-        """Ejecuta una inferencia hacia el modelo y devuelve la LLMResponse."""
+        """Ejecuta una inferencia síncrona hacia el modelo y devuelve LLMResponse."""
         pass
+
+    def generate_stream(self, request: LLMRequest) -> Iterator[str]:
+        """Emite fragmentos de texto en streaming (fallback por defecto sobre generate)."""
+        resp = self.generate(request)
+        if not resp.success:
+            raise RuntimeError(resp.error_message or f"Streaming fallido en {self.provider_name}")
+        if resp.text_output:
+            yield resp.text_output
+
+    async def agenerate(self, request: LLMRequest) -> LLMResponse:
+        """Ejecuta inferencia asíncrona sin bloquear el event loop."""
+        return await asyncio.to_thread(self.generate, request)

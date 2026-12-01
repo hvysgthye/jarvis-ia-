@@ -1,27 +1,22 @@
 """
-Adaptador de Modelos Locales Ollama (OllamaAdapter) mediante ADR-004.
+Adaptador de Modelos Locales Ollama (OllamaAdapter) sobre httpx (ADR-004).
 
-Responsabilidades:
-- Implementar la comunicación HTTP con modelos locales servidos por Ollama.
-
-Dependencias Permitidas:
-- json, urllib.request y typing nativos de Python.
-- .base, .contracts.
+Soporta /api/generate (prompt simple) y /api/chat (multi-turno, tool calling, streaming NDJSON).
 """
 
 import json
 import os
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
-from typing import Optional
+from typing import Any, Dict, Iterator, List, Optional
+import httpx
+
 from .base import BaseLLMAdapter
-from .contracts import LLMRequest, LLMResponse
+from .contracts import LLMRequest, LLMResponse, ToolCallRequest, unfreeze_value
 
 
 class OllamaAdapter(BaseLLMAdapter):
-    """Adaptador para interactuar con Ollama local (ADR-004)."""
+    """Adaptador para interactuar con Ollama local o remoto vía httpx (ADR-004)."""
 
     _TRANSIENT_HTTP_CODES = {408, 429, 500, 502, 503, 504}
 
@@ -29,15 +24,18 @@ class OllamaAdapter(BaseLLMAdapter):
         self,
         host_url: Optional[str] = None,
         default_model: str = "llama3",
+        timeout_seconds: float = 30.0,
         max_retries: int = 2,
         retry_delay: float = 0.1,
         raise_on_error: bool = False,
+        transport: Optional[httpx.BaseTransport] = None,
     ):
-        super().__init__(provider_name="ollama_local", default_model=default_model)
+        resolved_model = default_model or os.environ.get("JARVIS_OLLAMA_MODEL", "llama3")
+        super().__init__(provider_name="ollama_local", default_model=resolved_model)
         resolved_url = (
             host_url
             if host_url is not None
-            else os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
+            else (os.environ.get("OLLAMA_BASE_URL") or os.environ.get("JARVIS_OLLAMA_HOST") or "http://localhost:11434")
         )
         parsed = urllib.parse.urlparse(resolved_url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -45,64 +43,201 @@ class OllamaAdapter(BaseLLMAdapter):
                 f"URL de Ollama inválida (se requiere esquema http o https): {resolved_url}"
             )
         self._host_url = resolved_url.rstrip("/")
+        self._timeout = float(timeout_seconds)
         self._max_retries = max(0, int(max_retries))
         self._retry_delay = max(0.0, float(retry_delay))
         self._raise_on_error = bool(raise_on_error)
+        self._transport = transport
 
-    def generate(self, request: LLMRequest) -> LLMResponse:
-        endpoint = f"{self._host_url}/api/generate"
-        model_name = request.parameters.get("model", self.default_model)
-        payload = {
+    def _make_client(self) -> httpx.Client:
+        kwargs: Dict[str, Any] = {"timeout": self._timeout}
+        if self._transport is not None:
+            kwargs["transport"] = self._transport
+        return httpx.Client(**kwargs)
+
+    def _use_chat_endpoint(self, request: LLMRequest) -> bool:
+        return bool(request.messages or request.tools)
+
+    def _build_chat_payload(self, request: LLMRequest, model_name: str, stream: bool) -> Dict[str, Any]:
+        messages: List[Dict[str, Any]] = []
+        if request.system_instruction:
+            messages.append({"role": "system", "content": request.system_instruction})
+
+        if request.messages:
+            for msg in request.messages:
+                entry: Dict[str, Any] = {"role": msg.role, "content": msg.content}
+                if msg.tool_calls:
+                    entry["tool_calls"] = [
+                        {
+                            "function": {
+                                "name": tc.name,
+                                "arguments": unfreeze_value(tc.arguments),
+                            }
+                        }
+                        for tc in msg.tool_calls
+                    ]
+                messages.append(entry)
+        else:
+            messages.append({"role": "user", "content": request.prompt})
+
+        payload: Dict[str, Any] = {
+            "model": model_name,
+            "messages": messages,
+            "stream": stream,
+            "options": {
+                "temperature": request.temperature,
+                "num_predict": request.max_tokens,
+            },
+        }
+        if request.tools:
+            payload["tools"] = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": unfreeze_value(tool.parameters_schema)
+                        if tool.parameters_schema
+                        else {"type": "object", "properties": {}},
+                    },
+                }
+                for tool in request.tools
+            ]
+        return payload
+
+    def _build_generate_payload(self, request: LLMRequest, model_name: str, stream: bool) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
             "model": model_name,
             "prompt": request.prompt,
-            "stream": False,
+            "stream": stream,
             "options": {
-                "temperature": request.temperature
-            }
+                "temperature": request.temperature,
+                "num_predict": request.max_tokens,
+            },
         }
         if request.system_instruction:
             payload["system"] = request.system_instruction
+        return payload
 
-        data = json.dumps(payload).encode("utf-8")
+    def _parse_response(self, res_data: Dict[str, Any], model_name: str, is_chat: bool, latency_ms: float) -> LLMResponse:
+        tool_calls: List[ToolCallRequest] = []
+        if is_chat:
+            msg = res_data.get("message") or {}
+            output_text = str(msg.get("content") or res_data.get("response") or "")
+            raw_tcs = msg.get("tool_calls") or []
+            for idx, tc in enumerate(raw_tcs):
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                name = str(fn.get("name", ""))
+                args = fn.get("arguments") or {}
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except json.JSONDecodeError:
+                        args = {"raw": args}
+                if name:
+                    tool_calls.append(
+                        ToolCallRequest(
+                            call_id=str(tc.get("id") or f"ollama_call_{idx}_{name}"),
+                            name=name,
+                            arguments=args if isinstance(args, dict) else {"value": args},
+                        )
+                    )
+        else:
+            output_text = str(res_data.get("response", ""))
+
+        prompt_tok = int(res_data.get("prompt_eval_count", 0) or 0)
+        eval_tok = int(res_data.get("eval_count", 0) or 0)
+        return LLMResponse(
+            text_output=output_text,
+            model_name=model_name,
+            provider_name=self.provider_name,
+            success=True,
+            usage_tokens={
+                "prompt_tokens": prompt_tok,
+                "completion_tokens": eval_tok,
+                "eval_count": eval_tok,
+                "total_tokens": prompt_tok + eval_tok,
+            },
+            tool_calls=tuple(tool_calls),
+            latency_ms=latency_ms,
+            estimated_cost_usd=0.0,
+            finish_reason="tool_calls" if tool_calls else "stop",
+        )
+
+    def generate(self, request: LLMRequest) -> LLMResponse:
+        model_name = str(request.parameters.get("model", self.default_model))
+        is_chat = self._use_chat_endpoint(request)
+        endpoint = f"{self._host_url}/api/chat" if is_chat else f"{self._host_url}/api/generate"
+        payload = (
+            self._build_chat_payload(request, model_name, stream=False)
+            if is_chat
+            else self._build_generate_payload(request, model_name, stream=False)
+        )
+
         last_error: Optional[Exception] = None
+        t0 = time.perf_counter()
 
         for attempt in range(self._max_retries + 1):
             try:
-                req = urllib.request.Request(
-                    endpoint,
-                    data=data,
-                    headers={"Content-Type": "application/json"},
-                )
-                with urllib.request.urlopen(req, timeout=15) as resp:
-                    res_data = json.loads(resp.read().decode("utf-8"))
-                    output_text = res_data.get("response", "")
-                    return LLMResponse(
-                        text_output=output_text,
-                        model_name=model_name,
-                        provider_name=self.provider_name,
-                        success=True,
-                        usage_tokens={"eval_count": res_data.get("eval_count", 0)}
-                    )
-            except urllib.error.HTTPError as e:
-                last_error = e
-                if e.code not in self._TRANSIENT_HTTP_CODES:
+                with self._make_client() as client:
+                    resp = client.post(endpoint, headers={"Content-Type": "application/json"}, json=payload)
+                if resp.status_code in self._TRANSIENT_HTTP_CODES:
+                    last_error = RuntimeError(f"HTTP {resp.status_code} desde Ollama")
+                    if attempt < self._max_retries:
+                        if self._retry_delay > 0:
+                            time.sleep(self._retry_delay * (2**attempt))
+                        continue
                     break
-            except (urllib.error.URLError, TimeoutError, OSError) as e:
-                last_error = e
-            except Exception as e:
-                last_error = e
+                if resp.status_code >= 400:
+                    last_error = RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+                    break
+                res_data = resp.json()
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                return self._parse_response(res_data, model_name, is_chat, latency_ms)
+            except (httpx.TimeoutException, httpx.TransportError, OSError) as exc:
+                last_error = exc
+                if attempt < self._max_retries:
+                    if self._retry_delay > 0:
+                        time.sleep(self._retry_delay * (2**attempt))
+                    continue
+                break
+            except Exception as exc:
+                last_error = exc
                 break
 
-            if attempt < self._max_retries and self._retry_delay > 0:
-                time.sleep(self._retry_delay * (attempt + 1))
-
+        error_msg = f"Fallo de comunicación con Ollama ({self._host_url}): {last_error}"
         if self._raise_on_error:
-            raise RuntimeError(f"Fallo definitivo tras reintentos con Ollama: {last_error}") from last_error
+            raise RuntimeError(error_msg) from last_error
 
         return LLMResponse(
             text_output="",
             model_name=model_name,
             provider_name=self.provider_name,
             success=False,
-            error_message=f"Fallo de comunicación con Ollama tras reintentos: {last_error}"
+            error_message=error_msg,
+            latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
         )
+
+    def generate_stream(self, request: LLMRequest) -> Iterator[str]:
+        model_name = str(request.parameters.get("model", self.default_model))
+        is_chat = self._use_chat_endpoint(request)
+        endpoint = f"{self._host_url}/api/chat" if is_chat else f"{self._host_url}/api/generate"
+        payload = (
+            self._build_chat_payload(request, model_name, stream=True)
+            if is_chat
+            else self._build_generate_payload(request, model_name, stream=True)
+        )
+
+        with self._make_client() as client:
+            with client.stream("POST", endpoint, headers={"Content-Type": "application/json"}, json=payload) as resp:
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"Ollama stream HTTP {resp.status_code}")
+                for line in resp.iter_lines():
+                    if not line:
+                        continue
+                    chunk = json.loads(line)
+                    text = ((chunk.get("message") or {}).get("content") if is_chat else chunk.get("response")) or ""
+                    if text:
+                        yield str(text)

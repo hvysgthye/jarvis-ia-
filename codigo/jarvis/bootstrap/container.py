@@ -178,8 +178,16 @@ class DependencyContainer:
             Scope.SINGLETON,
         )
         container.register_factory(
+            "ModelRouter",
+            lambda c: SystemProviders.provide_model_router(c.resolve("SystemConfiguration")),
+            Scope.SINGLETON,
+        )
+        container.register_factory(
             "CognitiveEngine",
-            lambda c: SystemProviders.provide_cognitive_engine(c.resolve("SystemConfiguration")),
+            lambda c: SystemProviders.provide_cognitive_engine(
+                c.resolve("SystemConfiguration"),
+                adapter=c.resolve("ModelRouter"),
+            ),
             Scope.SINGLETON,
         )
         container.register_factory(
