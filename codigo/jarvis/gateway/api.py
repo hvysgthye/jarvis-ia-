@@ -7,8 +7,9 @@ import time
 from typing import Any, Callable, Optional, Protocol, Set
 import uuid
 import anyio
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field, field_validator
 from starlette import status
 
@@ -153,7 +154,10 @@ async def lifespan(fastapi_app: FastAPI):
 app = FastAPI(title="JARVIS API Gateway", version="1.0.0", lifespan=lifespan)
 
 # CORS restrictivo por defecto (nunca wildcard '*')
-_raw_cors_origins = os.environ.get("JARVIS_CORS_ORIGINS", "")
+_raw_cors_origins = os.environ.get(
+    "JARVIS_CORS_ORIGINS",
+    "http://localhost:3000,http://127.0.0.1:3000",
+)
 _cors_origins = [origin.strip() for origin in _raw_cors_origins.split(",") if origin.strip() and origin.strip() != "*"]
 app.add_middleware(
     CORSMiddleware,
@@ -539,3 +543,291 @@ async def websocket_mission_stream(
     finally:
         # 6. Desuscripción limpia garantizada en todo camino de terminación
         bus.unsubscribe("*", subscriber)
+
+
+def _derive_mission_status(event_types: list) -> str:
+    for evt_type in reversed(event_types):
+        if evt_type == "MissionCompleted":
+            return "COMPLETED"
+        if evt_type == "MissionFailed":
+            return "FAILED"
+        if evt_type == "MissionRejected":
+            return "REJECTED"
+        if evt_type == "ConfirmationRequested":
+            return "AWAITING_CONFIRMATION"
+        if evt_type in ("ConfirmationApproved", "MissionAccepted"):
+            return "IN_PROGRESS"
+    return "PENDING"
+
+
+def _authenticate_read_token(authorization: Optional[str], container: ContainerResolver) -> Optional[UserIdentity]:
+    if not _is_auth_enabled():
+        return None
+    token = _extract_bearer_token(authorization)
+    if not token:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    try:
+        session_mgr = container.resolve("SessionManager")
+        rbac = container.resolve("RBACManager")
+    except Exception as exc:  # noqa: BLE001
+        _logger.error("Security subsystems unavailable in container: %s", exc)
+        raise HTTPException(status_code=503, detail="Security service unavailable")
+    identity = session_mgr.validate_session(token)
+    if identity is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if not rbac.has_permission(identity, "read"):
+        raise HTTPException(status_code=403, detail="Insufficient permissions")
+    return identity
+
+
+@app.get("/health")
+@app.get("/healthz")
+def health_liveness():
+    """Sonda de liveness 24/7 sin dependencias externas."""
+    return {"status": "ok", "service": "jarvis-gateway"}
+
+
+@app.get("/health/ready")
+@app.get("/readyz")
+async def health_readiness(container: Any = Depends(get_container)):
+    """Sonda de readiness: valida CoreEngine, EventBus y conectividad SQLite."""
+    try:
+        core = container.resolve("CoreEngine")
+        bus = container.resolve("SystemEventBus")
+        store = container.resolve("EventStore")
+        await anyio.to_thread.run_sync(store.check_correlation_exists, "__healthcheck__")
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=503, detail=f"Dependency unavailable: {exc}")
+
+    bus_running = bool(getattr(bus, "is_running", False))
+    core_ready = getattr(core, "state", None) == CoreState.READY
+    if not core_ready or not bus_running:
+        state_name = getattr(getattr(core, "state", None), "name", "UNKNOWN")
+        raise HTTPException(
+            status_code=503,
+            detail=f"Not ready (core_state={state_name}, bus_running={bus_running})",
+        )
+    return {
+        "status": "ready",
+        "core_state": core.state.name,
+        "bus_running": bus_running,
+    }
+
+
+@app.get("/metrics", response_class=PlainTextResponse)
+def prometheus_metrics(
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Exporta métricas operacionales en formato Prometheus."""
+    metrics_public = os.environ.get("JARVIS_METRICS_PUBLIC", "false").strip().lower() in ("1", "true", "yes")
+    if not metrics_public:
+        _authenticate_read_token(authorization, container)
+
+    sections = []
+    try:
+        metrics_engine = container.resolve("MetricsEngine")
+        exporter = getattr(metrics_engine, "export_prometheus", None)
+        if callable(exporter):
+            exported = exporter().strip()
+            if exported:
+                sections.append(exported)
+    except Exception:  # noqa: BLE001
+        pass
+
+    core_ready = 0.0
+    bus_running = 0.0
+    try:
+        core = container.resolve("CoreEngine")
+        if getattr(core, "state", None) == CoreState.READY:
+            core_ready = 1.0
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        bus = container.resolve("SystemEventBus")
+        if getattr(bus, "is_running", False):
+            bus_running = 1.0
+    except Exception:  # noqa: BLE001
+        pass
+
+    sections.append("# TYPE jarvis_core_ready gauge")
+    sections.append(f"jarvis_core_ready {core_ready}")
+    sections.append("# TYPE jarvis_eventbus_running gauge")
+    sections.append(f"jarvis_eventbus_running {bus_running}")
+
+    try:
+        router = container.resolve("ModelRouter")
+        get_usage = getattr(router, "get_usage_snapshot", None)
+        usage = get_usage() if callable(get_usage) else {}
+        if isinstance(usage, Mapping) and usage:
+            sections.append("# TYPE jarvis_llm_tokens_total counter")
+            sections.append("# TYPE jarvis_llm_cost_usd_total counter")
+            for ws, stats in sorted(usage.items()):
+                ws_safe = str(ws).replace('"', '\\"')
+                tokens = float(stats.get("total_tokens", 0)) if isinstance(stats, Mapping) else 0.0
+                cost = float(stats.get("estimated_cost_usd", 0.0)) if isinstance(stats, Mapping) else 0.0
+                sections.append(f'jarvis_llm_tokens_total{{workspace="{ws_safe}"}} {tokens}')
+                sections.append(f'jarvis_llm_cost_usd_total{{workspace="{ws_safe}"}} {cost}')
+    except Exception:  # noqa: BLE001
+        pass
+
+    return PlainTextResponse(content="\n".join(sections) + "\n", media_type="text/plain; version=0.0.4")
+
+
+@app.get("/api/v1/missions")
+async def list_workspace_missions(
+    limit: int = Query(default=25, ge=1, le=100),
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Lista misiones recientes del workspace autenticado sin fuga multi-tenant."""
+    ws_id = x_workspace_id.strip()
+    _authenticate_http_request(authorization, ws_id, "read", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    store = container.resolve("EventStore")
+    events = await anyio.to_thread.run_sync(store.list, ws_id)
+
+    grouped: dict = {}
+    for evt in events:
+        corr_id = getattr(evt, "correlation_id", None)
+        if not corr_id:
+            continue
+        bucket = grouped.setdefault(
+            corr_id,
+            {
+                "mission_id": corr_id,
+                "workspace_id": ws_id,
+                "intent": "",
+                "event_types": [],
+                "updated_at": evt.timestamp,
+                "pending_action": None,
+                "last_output": None,
+            },
+        )
+        bucket["event_types"].append(evt.event_type)
+        bucket["updated_at"] = max(bucket["updated_at"], evt.timestamp)
+        payload = _to_json_safe(evt.payload) if evt.payload else {}
+        if evt.event_type == "MissionReceived" and isinstance(payload, dict):
+            bucket["intent"] = str(payload.get("intent", ""))[:240]
+        elif evt.event_type == "ConfirmationRequested" and isinstance(payload, dict):
+            bucket["pending_action"] = {
+                "tool": payload.get("tool") or payload.get("action") or "sensitive_action",
+                "reason": payload.get("reason") or payload.get("description") or "Confirmation required",
+            }
+        elif evt.event_type in ("MissionCompleted", "MissionFailed", "MissionRejected") and isinstance(payload, dict):
+            bucket["last_output"] = payload.get("output") or payload.get("text_output") or payload.get("reason") or payload.get("error")
+
+    missions = []
+    for data in grouped.values():
+        evt_types = data["event_types"]
+        status_label = _derive_mission_status(evt_types)
+        missions.append(
+            {
+                "mission_id": data["mission_id"],
+                "workspace_id": data["workspace_id"],
+                "status": status_label,
+                "intent": data["intent"],
+                "updated_at": data["updated_at"],
+                "last_event_type": evt_types[-1] if evt_types else "",
+                "pending_action": data["pending_action"] if status_label == "AWAITING_CONFIRMATION" else None,
+                "last_output": data["last_output"],
+            }
+        )
+    missions.sort(key=lambda item: item["updated_at"], reverse=True)
+    return {"workspace_id": ws_id, "missions": missions[:limit]}
+
+
+@app.get("/api/v1/system/status")
+def get_system_status(
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Telemetría de estado de runtime, proveedores IA, skills y servidores MCP para el panel."""
+    ws_id = x_workspace_id.strip()
+    _authenticate_http_request(authorization, ws_id, "read", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    core_state = "UNKNOWN"
+    bus_running = False
+    try:
+        core = container.resolve("CoreEngine")
+        core_state = getattr(getattr(core, "state", None), "name", "UNKNOWN")
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        bus = container.resolve("SystemEventBus")
+        bus_running = bool(getattr(bus, "is_running", False))
+    except Exception:  # noqa: BLE001
+        pass
+
+    llm_info: dict = {"router_active": False, "providers": [], "workspace_usage": {}}
+    try:
+        router = container.resolve("ModelRouter")
+        providers = []
+        primary = getattr(router, "primary", None) or getattr(router, "_primary", None)
+        fallback = getattr(router, "fallback", None) or getattr(router, "_fallback", None)
+        if primary is not None:
+            providers.append({"role": "primary", "name": getattr(primary, "provider_name", type(primary).__name__), "model": getattr(primary, "model", "")})
+        if fallback is not None:
+            providers.append({"role": "fallback", "name": getattr(fallback, "provider_name", type(fallback).__name__), "model": getattr(fallback, "model", "")})
+        get_usage = getattr(router, "get_usage_snapshot", None)
+        usage_map = get_usage() if callable(get_usage) else {}
+        ws_usage = _to_json_safe(usage_map.get(ws_id, {})) if isinstance(usage_map, Mapping) else {}
+        llm_info = {
+            "router_active": True,
+            "providers": providers,
+            "workspace_usage": ws_usage,
+        }
+    except Exception:  # noqa: BLE001
+        pass
+
+    skills_list: list = []
+    try:
+        loader = container.resolve("SkillLoader")
+        get_all = getattr(loader, "list_skills", None) or getattr(loader, "get_loaded_skills", None)
+        if callable(get_all):
+            for sk in get_all():
+                skills_list.append(str(getattr(sk, "name", sk)))
+        else:
+            loaded_map = getattr(loader, "_skills", None) or getattr(loader, "skills", None)
+            if isinstance(loaded_map, Mapping):
+                skills_list = [str(k) for k in loaded_map.keys()]
+    except Exception:  # noqa: BLE001
+        pass
+
+    mcp_servers: list = []
+    mcp_tools: list = []
+    try:
+        mcp_reg = container.resolve("MCPRegistry")
+        list_srv = getattr(mcp_reg, "list_servers", None)
+        if callable(list_srv):
+            mcp_servers = [str(s) for s in list_srv()]
+        list_tools = getattr(mcp_reg, "list_tools", None)
+        if callable(list_tools):
+            mcp_tools = [str(t) for t in list_tools()]
+    except Exception:  # noqa: BLE001
+        pass
+
+    return {
+        "status": "ready" if (core_state == "READY" and bus_running) else "degraded",
+        "workspace_id": ws_id,
+        "core_state": core_state,
+        "bus_running": bus_running,
+        "llm": llm_info,
+        "skills": skills_list,
+        "mcp_servers": mcp_servers,
+        "mcp_tools": mcp_tools,
+    }

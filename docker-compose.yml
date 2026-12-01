@@ -1,0 +1,51 @@
+services:
+  jarvis-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: jarvis-api
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      JARVIS_INFRA_MODE: real
+      JARVIS_CORS_ORIGINS: http://localhost:3000,http://127.0.0.1:3000
+      JARVIS_WATCHDOG_ENABLED: "true"
+      JARVIS_LOG_JSON: "true"
+    volumes:
+      - jarvis_data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=3)"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+
+  jarvis-web:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_JARVIS_API_URL: http://localhost:8000
+    container_name: jarvis-web
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    depends_on:
+      jarvis-api:
+        condition: service_healthy
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: jarvis-ollama
+    profiles: ["local-llm"]
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_models:/root/.ollama
+
+volumes:
+  jarvis_data:
+  ollama_models:

@@ -5,7 +5,9 @@ Fase III — Programa B.
 
 import atexit
 import json
+import os
 import queue
+import re
 import sqlite3
 import sys
 import threading
@@ -13,6 +15,47 @@ import time
 from collections import deque
 from typing import Any, Dict, List, Optional
 from .contracts import LogEntry, LogLevel, TraceContext
+
+_SECRET_PATTERNS = (
+    (re.compile(r"(Bearer\s+)[A-Za-z0-9\-_\.=]+", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"AIza[0-9A-Za-z\-_]{10,}"), "[REDACTED_GOOGLE_KEY]"),
+    (
+        re.compile(
+            r"((?:GEMINI_API_KEY|JARVIS_API_TOKEN|API_KEY|SECRET_KEY|SECRET|PASSWORD|TOKEN)\s*[:=]\s*)['\"]?[^\s,;'\"]+['\"]?",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
+)
+_SENSITIVE_EXTRA_KEYS = frozenset(
+    {"api_key", "apikey", "token", "access_token", "refresh_token", "password", "secret", "authorization", "gemini_api_key"}
+)
+
+
+def redact_secrets(text: Any) -> Any:
+    """Enmascara credenciales y tokens antes de registrar en memoria, stdout o SQLite."""
+    if not isinstance(text, str):
+        return text
+    redacted = text
+    for pattern, replacement in _SECRET_PATTERNS:
+        redacted = pattern.sub(replacement, redacted)
+    return redacted
+
+
+def redact_extra(extra: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if not extra:
+        return {}
+    clean: Dict[str, Any] = {}
+    for key, val in extra.items():
+        if str(key).lower() in _SENSITIVE_EXTRA_KEYS:
+            clean[key] = "[REDACTED]"
+        elif isinstance(val, dict):
+            clean[key] = redact_extra(val)
+        elif isinstance(val, str):
+            clean[key] = redact_secrets(val)
+        else:
+            clean[key] = val
+    return clean
 
 
 class EnterpriseLogger:
@@ -32,15 +75,28 @@ class EnterpriseLogger:
         if level.value < self._min_level.value:
             return
 
+        safe_message = redact_secrets(message)
+        safe_extra = redact_extra(extra)
         entry = LogEntry(
             level=level,
-            message=message,
+            message=safe_message,
             trace_context=trace_ctx,
-            extra=extra or {},
+            extra=safe_extra,
             timestamp=time.time()
         )
         with self._lock:
             self._logs.append(entry)
+        if os.environ.get("JARVIS_LOG_JSON", "").strip().lower() in ("1", "true", "yes"):
+            payload = {
+                "timestamp": entry.timestamp,
+                "level": level.name,
+                "message": safe_message,
+                "trace_id": trace_ctx.trace_id if trace_ctx else None,
+                "span_id": trace_ctx.span_id if trace_ctx else None,
+                "correlation_id": trace_ctx.correlation_id if trace_ctx else None,
+                "extra": safe_extra,
+            }
+            sys.stdout.write(json.dumps(payload, default=str) + "\n")
 
     def info(self, message: str, trace_ctx: Optional[TraceContext] = None) -> None:
         self.log(LogLevel.INFO, message, trace_ctx)
@@ -152,14 +208,16 @@ class SQLiteLogger(EnterpriseLogger):
         if level.value < self._min_level.value:
             return
 
-        super().log(level, message, trace_ctx, extra)
+        safe_message = redact_secrets(message)
+        safe_extra = redact_extra(extra)
+        super().log(level, safe_message, trace_ctx, safe_extra)
 
         trace_id = trace_ctx.trace_id if trace_ctx else None
         span_id = trace_ctx.span_id if trace_ctx else None
         corr_id = trace_ctx.correlation_id if trace_ctx else None
 
         # Enqueue de forma asincrona y no bloqueante; si esta llena descarta el mas antiguo
-        item = (level.name, message, trace_id, span_id, corr_id, json.dumps(extra or {}), time.time())
+        item = (level.name, safe_message, trace_id, span_id, corr_id, json.dumps(safe_extra, default=str), time.time())
         try:
             self._queue.put_nowait(item)
         except queue.Full:

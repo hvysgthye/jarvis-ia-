@@ -125,9 +125,15 @@ class RuntimeEngine:
             self._state = RuntimeState.FAILED
             raise ConstitutionViolationException(f"Fallo catastrófico de infraestructura al iniciar Running: {e}") from e
 
+        if os.environ.get("JARVIS_WATCHDOG_ENABLED", "false").strip().lower() in ("1", "true", "yes"):
+            interval = float(os.environ.get("JARVIS_WATCHDOG_INTERVAL", "5.0"))
+            self._supervisor.start_watchdog(interval_seconds=interval)
+
     def shutdown(self) -> None:
-        """Secuencia de apagado ordenado inverso: Core -> Container -> EventBus -> STOPPED."""
+        """Secuencia de apagado ordenado inverso: Watchdog -> Core -> Container -> EventBus -> STOPPED."""
         from jarvis.core.lifecycle import CoreState
+
+        self._supervisor.stop_watchdog()
 
         if self._state == RuntimeState.STOPPED:
             return

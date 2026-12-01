@@ -46,6 +46,35 @@ class MetricsEngine:
         with self._lock:
             return list(self._metrics)
 
+    def export_prometheus(self) -> str:
+        """Renderiza las métricas registradas en formato estándar Prometheus text exposition."""
+        snapshot = self.get_all_metrics()
+        latest_by_series: Dict[tuple, MetricEntry] = {}
+        seen_names = set()
+        for entry in snapshot:
+            sanitized = "".join(
+                ch if (ch.isalnum() or ch in ("_", ":")) else "_" for ch in str(entry.metric_name)
+            )
+            if not sanitized or sanitized[0].isdigit():
+                sanitized = f"jarvis_{sanitized}"
+            tag_items = tuple(sorted((str(k), str(v)) for k, v in (entry.tags or {}).items()))
+            latest_by_series[(sanitized, tag_items)] = entry
+
+        lines: List[str] = []
+        for (prom_name, tag_items), entry in sorted(latest_by_series.items(), key=lambda item: item[0][0]):
+            if prom_name not in seen_names:
+                seen_names.add(prom_name)
+                lines.append(f"# TYPE {prom_name} gauge")
+            if tag_items:
+                labels = ",".join(
+                    f'{"".join(c if (c.isalnum() or c == "_") else "_" for c in k)}="{v.replace(chr(34), chr(92) + chr(34))}"'
+                    for k, v in tag_items
+                )
+                lines.append(f"{prom_name}{{{labels}}} {float(entry.value)}")
+            else:
+                lines.append(f"{prom_name} {float(entry.value)}")
+        return "\n".join(lines) + ("\n" if lines else "")
+
 
 class SQLiteMetricsEngine(MetricsEngine):
     """Motor de metricas respaldado por SQLite asincrono."""

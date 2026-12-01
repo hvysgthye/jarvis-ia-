@@ -16,6 +16,9 @@ dependencies = [
     "uvicorn>=0.30.5"
 ]
 
+[project.scripts]
+jarvis = "jarvis.__main__:main"
+
 [project.optional-dependencies]
 dev = [
     "pytest==8.3.2",

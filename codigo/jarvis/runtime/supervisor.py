@@ -10,19 +10,23 @@ Dependencias Permitidas:
 - .contracts, .health.
 """
 
+import threading
 import time
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 from .contracts import ComponentHealth, HealthStatus
 from .health import HealthCheckable
 
 
 class SystemSupervisor:
-    """Supervisor de monitoreo operacional en tiempo real."""
+    """Supervisor de monitoreo operacional en tiempo real y watchdog periódico."""
 
     def __init__(self):
         self._checkers: Dict[str, HealthCheckable] = {}
         self._restarts_count: int = 0
         self._critical_errors_count: int = 0
+        self._lock = threading.Lock()
+        self._watchdog_stop = threading.Event()
+        self._watchdog_thread: Optional[threading.Thread] = None
 
     @property
     def restarts_count(self) -> int:
@@ -32,14 +36,21 @@ class SystemSupervisor:
     def critical_errors_count(self) -> int:
         return self._critical_errors_count
 
+    @property
+    def watchdog_running(self) -> bool:
+        return self._watchdog_thread is not None and self._watchdog_thread.is_alive()
+
     def register_checker(self, checker: HealthCheckable) -> None:
         """Registra un auditor de salud en el supervisor."""
-        self._checkers[checker.component_id] = checker
+        with self._lock:
+            self._checkers[checker.component_id] = checker
 
     def inspect_all(self) -> Dict[str, ComponentHealth]:
         """Realiza una inspección completa de salud sobre todos los subsistemas."""
+        with self._lock:
+            checkers_snapshot = list(self._checkers.items())
         health_map = {}
-        for cid, checker in self._checkers.items():
+        for cid, checker in checkers_snapshot:
             try:
                 ch = checker.check_health()
                 health_map[cid] = ch
@@ -54,3 +65,40 @@ class SystemSupervisor:
                     timestamp=time.time()
                 )
         return health_map
+
+    def start_watchdog(
+        self,
+        interval_seconds: float = 5.0,
+        on_unhealthy: Optional[Callable[[str, ComponentHealth], None]] = None,
+    ) -> None:
+        """Inicia un hilo watchdog daemon no bloqueante que supervisa salud periódicamente."""
+        if self.watchdog_running:
+            return
+        interval = max(0.05, float(interval_seconds))
+        self._watchdog_stop.clear()
+
+        def _loop() -> None:
+            while not self._watchdog_stop.is_set():
+                if self._watchdog_stop.wait(interval):
+                    break
+                report = self.inspect_all()
+                for cid, health in report.items():
+                    if health.status == HealthStatus.UNHEALTHY and on_unhealthy is not None:
+                        try:
+                            on_unhealthy(cid, health)
+                        except Exception:  # noqa: BLE001
+                            pass
+
+        self._watchdog_thread = threading.Thread(
+            target=_loop,
+            name="jarvis-supervisor-watchdog",
+            daemon=True,
+        )
+        self._watchdog_thread.start()
+
+    def stop_watchdog(self) -> None:
+        """Detiene limpiamente el hilo watchdog activo."""
+        self._watchdog_stop.set()
+        if self._watchdog_thread is not None and self._watchdog_thread.is_alive():
+            self._watchdog_thread.join(timeout=1.5)
+        self._watchdog_thread = None
