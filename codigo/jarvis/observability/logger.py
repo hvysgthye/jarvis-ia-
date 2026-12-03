@@ -19,6 +19,7 @@ from .contracts import LogEntry, LogLevel, TraceContext
 _SECRET_PATTERNS = (
     (re.compile(r"(Bearer\s+)[A-Za-z0-9\-_\.=]+", re.IGNORECASE), r"\1[REDACTED]"),
     (re.compile(r"AIza[0-9A-Za-z\-_]{10,}"), "[REDACTED_GOOGLE_KEY]"),
+    (re.compile(r"AQ\.[0-9A-Za-z._\-]{10,}"), "[REDACTED_GOOGLE_KEY]"),
     (
         re.compile(
             r"((?:GEMINI_API_KEY|JARVIS_API_TOKEN|API_KEY|SECRET_KEY|SECRET|PASSWORD|TOKEN)\s*[:=]\s*)['\"]?[^\s,;'\"]+['\"]?",

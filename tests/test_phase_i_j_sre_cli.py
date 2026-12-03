@@ -955,3 +955,56 @@ def test_dotenv_loader_and_ollama_json_mode_and_host_env(tmp_path, monkeypatch):
     assert res.text_output == '{"ok": true}'
     assert seen_requests[0][0] == "http://127.0.0.1:11435/api/generate"
     assert seen_requests[0][1].get("format") == "json"
+
+
+def test_vertex_express_aq_key_routing_and_redaction(monkeypatch):
+    import httpx
+    from jarvis.adapters.contracts import LLMRequest
+    from jarvis.adapters.gemini_adapter import GeminiAdapter
+    from jarvis.memory.embedding import GeminiEmbeddingProvider
+
+    fake_aq_key = "AQ.Ab8RN6FakeExpressKeySample1234567890"
+    logger = EnterpriseLogger(min_level=LogLevel.INFO)
+    logger.info(f"Fallo usando clave {fake_aq_key}")
+    msg = logger.get_logs()[-1].message
+    assert "AQ." not in msg
+    assert "[REDACTED_GOOGLE_KEY]" in msg
+
+    captured_urls = []
+
+    def _express_handler(request: httpx.Request) -> httpx.Response:
+        captured_urls.append(str(request.url))
+        if str(request.url).endswith(":embedContent"):
+            body = json.loads(request.content.decode("utf-8"))
+            if "aiplatform.googleapis.com" in str(request.url):
+                assert "model" not in body
+            else:
+                assert body.get("model") == "models/gemini-embedding-001"
+            return httpx.Response(200, json={"embedding": {"values": [0.25, 0.75]}})
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": "Express OK"}]}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 4, "candidatesTokenCount": 2, "totalTokenCount": 6},
+            },
+        )
+
+    transport = httpx.MockTransport(_express_handler)
+    adapter = GeminiAdapter(api_key=fake_aq_key, transport=transport)
+    res = adapter.generate(LLMRequest(prompt="Hola"))
+    assert res.success is True
+    assert res.text_output == "Express OK"
+    assert captured_urls[0] == "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
+
+    emb = GeminiEmbeddingProvider(api_key=fake_aq_key, transport=transport)
+    assert emb.get_embedding("hola") == [0.25, 0.75]
+    assert captured_urls[1] == "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:embedContent"
+
+    monkeypatch.setenv("JARVIS_GEMINI_BASE_URL", "https://aiplatform.googleapis.com/v1/publishers/google")
+    v_adapter = GeminiAdapter(api_key=fake_aq_key, transport=transport)
+    assert v_adapter.generate(LLMRequest(prompt="Hola")).success is True
+    assert captured_urls[2] == "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash-lite:generateContent"
+
+    v_emb = GeminiEmbeddingProvider(api_key=fake_aq_key, transport=transport)
+    assert v_emb.get_embedding("hola") == [0.25, 0.75]
+    assert captured_urls[3] == "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-embedding-001:embedContent"

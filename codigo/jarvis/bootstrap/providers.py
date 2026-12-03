@@ -58,7 +58,7 @@ class SystemProviders:
         pname = (provider_name or "mock").strip().lower()
         if pname == "gemini":
             from jarvis.adapters.gemini_adapter import GeminiAdapter
-            model = config.llm_model or getattr(config, "gemini_model", "gemini-2.5-flash")
+            model = config.llm_model or getattr(config, "gemini_model", "gemini-3.5-flash-lite")
             return GeminiAdapter(api_key=os.environ.get("GEMINI_API_KEY", ""), default_model=model)
         if pname == "ollama":
             from jarvis.adapters.ollama_adapter import OllamaAdapter

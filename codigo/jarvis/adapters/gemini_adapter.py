@@ -16,10 +16,11 @@ from .base import BaseLLMAdapter
 from .contracts import LLMRequest, LLMResponse, ToolCallRequest, unfreeze_value
 
 
-_API_KEY_PATTERN = re.compile(r"AIza[0-9A-Za-z_-]+")
+_API_KEY_PATTERN = re.compile(r"(?:AIza[0-9A-Za-z_-]+|AQ\.[0-9A-Za-z._-]+)")
 
 # Tarifas de referencia por millón de tokens (USD) para estimación local
 _GEMINI_RATES_PER_M: Dict[str, Tuple[float, float]] = {
+    "gemini-3.5-flash-lite": (0.10, 0.40),
     "gemini-2.5-flash": (0.15, 0.60),
     "gemini-2.5-pro": (1.25, 10.00),
     "gemini-2.0-flash": (0.10, 0.40),
@@ -37,19 +38,20 @@ class GeminiAdapter(BaseLLMAdapter):
     """Adaptador para Google Gemini Developer API v1beta sobre httpx."""
 
     _BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+    _VERTEX_EXPRESS_BASE_URL = "https://aiplatform.googleapis.com/v1/publishers/google"
     _TRANSIENT_HTTP_CODES = {408, 429, 500, 502, 503, 504}
 
     def __init__(
         self,
         api_key: Optional[str] = None,
-        default_model: str = "gemini-2.5-flash",
+        default_model: str = "gemini-3.5-flash-lite",
         timeout_seconds: float = 60.0,
         max_retries: int = 2,
         retry_delay: float = 0.2,
         transport: Optional[httpx.BaseTransport] = None,
         base_url: Optional[str] = None,
     ):
-        resolved_model = default_model or os.environ.get("JARVIS_GEMINI_MODEL", "gemini-2.5-flash")
+        resolved_model = default_model or os.environ.get("JARVIS_GEMINI_MODEL", "gemini-3.5-flash-lite")
         super().__init__(provider_name="gemini_api", default_model=resolved_model)
         self._api_key = (api_key if api_key is not None else os.environ.get("GEMINI_API_KEY", "")).strip()
         raw_timeout = os.environ.get("JARVIS_LLM_TIMEOUT", "").strip()
@@ -57,7 +59,9 @@ class GeminiAdapter(BaseLLMAdapter):
         self._max_retries = max(0, int(max_retries))
         self._retry_delay = max(0.0, float(retry_delay))
         self._transport = transport
-        self._base_url = (base_url or self._BASE_URL).rstrip("/")
+        env_base = os.environ.get("JARVIS_GEMINI_BASE_URL", "").strip()
+        resolved_base = base_url or env_base or self._BASE_URL
+        self._base_url = resolved_base.rstrip("/")
 
     def _build_payload(self, request: LLMRequest) -> Dict[str, Any]:
         contents: List[Dict[str, Any]] = []

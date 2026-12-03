@@ -64,7 +64,7 @@ class SystemConfiguration:
     llm_provider: str = "mock"  # "mock", "gemini", "ollama", "router"
     llm_model: Optional[str] = None
     llm_fallback_provider: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
     ollama_model: str = "llama3"
     ollama_host: str = "http://localhost:11434"
     max_context_tokens: int = 16000
@@ -102,7 +102,7 @@ class SystemConfiguration:
             or os.environ.get("JARVIS_FALLBACK_PROVIDER")
             or ""
         ).strip().lower()
-        gemini_model = os.environ.get("JARVIS_GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+        gemini_model = os.environ.get("JARVIS_GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
         ollama_model = os.environ.get("JARVIS_OLLAMA_MODEL", "llama3").strip() or "llama3"
         ollama_host = (
             os.environ.get("OLLAMA_BASE_URL")

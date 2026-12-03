@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional
 import httpx
 
 
-_GEMINI_KEY_RE = re.compile(r"AIza[0-9A-Za-z_-]+")
+_GEMINI_KEY_RE = re.compile(r"(?:AIza[0-9A-Za-z_-]+|AQ\.[0-9A-Za-z._-]+)")
 
 
 def _redact(text: str, api_key: str) -> str:
@@ -60,6 +60,7 @@ class GeminiEmbeddingProvider(EmbeddingProvider):
     """Proveedor de embeddings densos usando Google Gemini API (gemini-embedding-001) sobre httpx."""
 
     _BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+    _VERTEX_EXPRESS_BASE_URL = "https://aiplatform.googleapis.com/v1/publishers/google"
 
     def __init__(
         self,
@@ -74,7 +75,9 @@ class GeminiEmbeddingProvider(EmbeddingProvider):
         self.model = resolved_model
         self.timeout_seconds = float(timeout_seconds)
         self._transport = transport
-        self._base_url = (base_url or self._BASE_URL).rstrip("/")
+        env_base = os.environ.get("JARVIS_GEMINI_BASE_URL", "").strip()
+        resolved_base = base_url or env_base or self._BASE_URL
+        self._base_url = resolved_base.rstrip("/")
 
     def _make_client(self) -> httpx.Client:
         kwargs: Dict[str, Any] = {"timeout": self.timeout_seconds}
@@ -93,10 +96,11 @@ class GeminiEmbeddingProvider(EmbeddingProvider):
             "Content-Type": "application/json",
             "x-goog-api-key": self.api_key,
         }
-        payload = {
-            "model": f"models/{self.model}",
+        payload: Dict[str, Any] = {
             "content": {"parts": [{"text": text}]},
         }
+        if "aiplatform.googleapis.com" not in self._base_url:
+            payload["model"] = f"models/{self.model}"
         try:
             with self._make_client() as client:
                 resp = client.post(endpoint, headers=headers, json=payload)
