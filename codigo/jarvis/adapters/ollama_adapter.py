@@ -24,7 +24,7 @@ class OllamaAdapter(BaseLLMAdapter):
         self,
         host_url: Optional[str] = None,
         default_model: str = "llama3",
-        timeout_seconds: float = 30.0,
+        timeout_seconds: float = 60.0,
         max_retries: int = 2,
         retry_delay: float = 0.1,
         raise_on_error: bool = False,
@@ -48,7 +48,8 @@ class OllamaAdapter(BaseLLMAdapter):
                 f"URL de Ollama inválida (se requiere esquema http o https): {resolved_url}"
             )
         self._host_url = resolved_url.rstrip("/")
-        self._timeout = float(timeout_seconds)
+        raw_timeout = os.environ.get("JARVIS_LLM_TIMEOUT", "").strip()
+        self._timeout = float(raw_timeout) if (raw_timeout and timeout_seconds == 60.0) else float(timeout_seconds)
         self._max_retries = max(0, int(max_retries))
         self._retry_delay = max(0.0, float(retry_delay))
         self._raise_on_error = bool(raise_on_error)

@@ -43,7 +43,7 @@ class GeminiAdapter(BaseLLMAdapter):
         self,
         api_key: Optional[str] = None,
         default_model: str = "gemini-2.5-flash",
-        timeout_seconds: float = 30.0,
+        timeout_seconds: float = 60.0,
         max_retries: int = 2,
         retry_delay: float = 0.2,
         transport: Optional[httpx.BaseTransport] = None,
@@ -52,7 +52,8 @@ class GeminiAdapter(BaseLLMAdapter):
         resolved_model = default_model or os.environ.get("JARVIS_GEMINI_MODEL", "gemini-2.5-flash")
         super().__init__(provider_name="gemini_api", default_model=resolved_model)
         self._api_key = (api_key if api_key is not None else os.environ.get("GEMINI_API_KEY", "")).strip()
-        self._timeout = float(timeout_seconds)
+        raw_timeout = os.environ.get("JARVIS_LLM_TIMEOUT", "").strip()
+        self._timeout = float(raw_timeout) if (raw_timeout and timeout_seconds == 60.0) else float(timeout_seconds)
         self._max_retries = max(0, int(max_retries))
         self._retry_delay = max(0.0, float(retry_delay))
         self._transport = transport

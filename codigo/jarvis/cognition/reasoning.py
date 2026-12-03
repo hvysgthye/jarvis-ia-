@@ -86,10 +86,13 @@ class ReasoningEngine:
             "OBSIDIAN_CAPABILITY",
             "OS_TOOL_CAPABILITY",
             "WORKSPACE_FILE_READ",
-            "FAKE_CAPABILITY",
-            "FAIL_CAPABILITY",
-            "UNKNOWN",
         ])
+        if getattr(self._adapter, "provider_name", "") not in ("gemini", "gemini_api", "ollama_local", "model_router"):
+            raw_caps.extend([
+                "FAKE_CAPABILITY",
+                "FAIL_CAPABILITY",
+                "UNKNOWN",
+            ])
 
         allowed_caps: List[str] = []
         seen = set()

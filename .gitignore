@@ -138,3 +138,4 @@ skills-lock.json
 frontend/node_modules/
 frontend/.next/
 *.tsbuildinfo
+/data/

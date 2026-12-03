@@ -28,6 +28,7 @@ class PromptBuilder:
             )
 
         extra_block = ("\n" + "\n".join(extra_sections)) if extra_sections else ""
+        preferred_cap = sanitized_context.get("target") or (allowed_capabilities[0] if allowed_capabilities else "LLM_CAPABILITY")
 
         prompt = f"""[WORKSPACE_ID:{prompt_workspace_id}]
 Objetivo: {target_goal}
@@ -35,13 +36,13 @@ Contexto: {json.dumps(sanitized_context, default=str)}
 Capabilities Disponibles: {', '.join(allowed_capabilities)}{extra_block}
 
 No incluyas el campo 'workspace_id' en la respuesta JSON.
-Devuelve estrictamente un JSON con este formato:
+Devuelve estrictamente un objeto JSON válido con este formato (confidence debe ser número decimal entre 0.0 y 1.0, y target_capability debe ser exactamente uno de Capabilities Disponibles):
 {{
-  "hypothesis_description": "string",
-  "confidence": float,
-  "target_capability": "string",
+  "hypothesis_description": "Descripción breve del plan",
+  "confidence": 0.95,
+  "target_capability": "{preferred_cap}",
   "parameters": {{}},
-  "rationale": "string"
+  "rationale": "Justificación breve"
 }}
 """
         return LLMRequest(
@@ -74,14 +75,15 @@ Devuelve estrictamente JSON:
 
     def build_reflection_request(self, mission_id: str, success: bool, execution_steps_count: int, result_data: Optional[Dict[str, Any]] = None, workspace_id: str = "default") -> LLMRequest:
         sanitized_result = {k: v for k, v in (result_data or {}).items() if k != "workspace_id"}
+        outcome_tag = "SUCCESS" if success else "FAILURE"
         prompt = f"""Analiza la mision {mission_id}. Success: {success}. Steps: {execution_steps_count}.
 Result: {json.dumps(sanitized_result, default=str)}
-Devuelve estrictamente JSON:
+Devuelve estrictamente JSON con arreglos de strings:
 {{
-  "what_worked": ["string"],
-  "what_failed": ["string"],
-  "improvements_suggested": ["string"],
-  "patterns_identified": ["string"]
+  "what_worked": ["ok"],
+  "what_failed": [],
+  "improvements_suggested": [],
+  "patterns_identified": ["{outcome_tag}"]
 }}
 """
         return LLMRequest(

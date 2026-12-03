@@ -13,6 +13,7 @@ Dependencias Prohibidas:
 - Dependencias con Core, Gateway, Memory, LLMs o razonamientos descontrolados.
 """
 
+import os
 import time
 import uuid
 from typing import Any, Dict, Optional
@@ -134,7 +135,10 @@ class AgentExecutor:
                             f"La capacidad '{capability.capability_name}' requiere autorización previa del usuario (ADR-002).",
                             details={"capability_name": capability.capability_name},
                         )
-                    sandbox = CapabilitySandbox(timeout_seconds=5.0)
+                    default_sbx_timeout = 90.0 if getattr(capability, "adapter", None) is not None else 5.0
+                    raw_sbx_timeout = os.environ.get("JARVIS_CAPABILITY_TIMEOUT", "").strip()
+                    sbx_timeout = float(raw_sbx_timeout) if raw_sbx_timeout else default_sbx_timeout
+                    sandbox = CapabilitySandbox(timeout_seconds=sbx_timeout)
                     cap_payload: Dict[str, Any] = {"capability_name": capability.capability_name}
                     if isinstance(request.parameters, dict) and "tool" in request.parameters:
                         cap_payload["tool"] = str(request.parameters["tool"])
