@@ -38,7 +38,7 @@ class DummyLLMClient:
 class LLMCapability(BaseCapability):
     """
     Capacidad para invocar a un Modelo de Lenguaje con protección de CircuitBreaker (ARB-13 Fase E).
-    Acepta un BaseLLMAdapter real (OpenAI, Anthropic, Ollama, ModelRouter) o un cliente legacy.
+    Acepta un BaseLLMAdapter real (GeminiAdapter, OllamaAdapter, ModelRouter) o un cliente legacy.
     """
 
     def __init__(

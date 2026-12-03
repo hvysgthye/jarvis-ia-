@@ -2,7 +2,7 @@
 Subpaquete Bootstrap e Inyección de Dependencias Oficial de JARVIS AI.
 """
 
-from .configuration import SystemConfiguration
+from .configuration import SystemConfiguration, load_dotenv_file
 from .registry import Scope, ServiceRegistration
 from .providers import SystemProviders
 from .container import DependencyContainer, DependencyContainerException
@@ -14,6 +14,7 @@ register_container_factory(DependencyContainer.build_default)
 
 __all__ = [
     "SystemConfiguration",
+    "load_dotenv_file",
     "Scope",
     "ServiceRegistration",
     "SystemProviders",

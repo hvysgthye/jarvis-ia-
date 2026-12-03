@@ -6,6 +6,7 @@ aislado estrictamente por workspace_id y filtrado por lifecycle_state != 'DELETE
 """
 
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -48,6 +49,10 @@ class PersistentVectorProvider(VectorStorageProvider):
             return self._local.conn
 
     def _init_db(self) -> None:
+        if self.db_path and self.db_path != ":memory:" and not str(self.db_path).startswith("file:"):
+            parent = os.path.dirname(os.path.abspath(self.db_path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
         conn = sqlite3.connect(self.db_path)
         try:
             conn.execute("""

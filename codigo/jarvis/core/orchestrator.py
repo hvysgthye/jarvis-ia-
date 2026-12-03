@@ -110,11 +110,12 @@ class Orchestrator:
 
                 # 1. Reasoning
                 target_val = context.session_metadata.get("target") or plan.assigned_target
-                reasoning_context = {"target": target_val, "step": current_step, "workspace_id": context.workspace_id}
+                reasoning_context = {"target": target_val, "step": current_step}
                     
                 reasoning_plan = cognitive_engine.reasoning.execute_reasoning_pipeline(
                     target_goal=plan.intent.intent_type.name,
-                    context_data=reasoning_context
+                    context_data=reasoning_context,
+                    workspace_id=context.workspace_id,
                 )
 
                 # 2. Agent Execution
@@ -186,21 +187,28 @@ class Orchestrator:
                         confirmation_reason=agent_result.confirmation_reason
                     )
 
-                # 3. Reflection
+                # 3. Reflection & 4. Cognitive Decision
                 reflection_context = {
                     "allow_retry": context.session_metadata.get("allow_retry", False),
-                    "workspace_id": context.workspace_id,
                 }
-                
-                reflection_report = cognitive_engine.reflection.generate_reflection(
-                    mission_id=corr_id, 
-                    success=agent_result.success, 
-                    execution_steps_count=current_step,
-                    result_data=reflection_context
-                )
-
-                # 4. Cognitive Decision
-                decision = cognitive_engine.evaluate_reflection(reflection_report, current_step, max_steps)
+                try:
+                    reflection_report = cognitive_engine.reflection.generate_reflection(
+                        mission_id=corr_id,
+                        success=agent_result.success,
+                        execution_steps_count=current_step,
+                        result_data=reflection_context,
+                        workspace_id=context.workspace_id,
+                    )
+                    decision = cognitive_engine.evaluate_reflection(reflection_report, current_step, max_steps)
+                except (ValueError, TypeError) as refl_err:
+                    if not agent_result.success:
+                        raise
+                    if getattr(self, "_logger_ext", None):
+                        self._logger_ext.warning(
+                            f"Reflection degraded gracefully after successful step {current_step}: {refl_err}",
+                            trace_ctx=span_ctx,
+                        )
+                    decision = "SUCCESS"
                 
                 last_result = agent_result
                 
@@ -227,17 +235,36 @@ class Orchestrator:
                 )
 
             if last_result.success:
-                output_msg = (
-                    f"Procesado exitosamente por la capacidad '{plan.assigned_target}' "
-                    f"en el Workspace '{context.workspace_id}' tras {current_step} pasos cognitivos."
+                selected_cap = reasoning_plan.selected_hypothesis.target_capability
+                res_meta = dict(last_result.data or {})
+                provider_name = str(res_meta.get("provider_name") or "").strip()
+                raw_summary = (last_result.summary or "").strip()
+                is_real_capability_output = bool(
+                    raw_summary
+                    and (
+                        (provider_name and provider_name != "mock_provider")
+                        or selected_cap in ("SKILL_EXECUTION", "WORKSPACE_FILE_READ")
+                        or selected_cap.startswith("MCP_")
+                    )
                 )
+                if is_real_capability_output:
+                    output_msg = raw_summary
+                else:
+                    output_msg = (
+                        f"Procesado exitosamente por la capacidad '{plan.assigned_target}' "
+                        f"en el Workspace '{context.workspace_id}' tras {current_step} pasos cognitivos."
+                    )
                 result_data = {
                     "plan_id": plan.plan_id,
-                    "target": reasoning_plan.selected_hypothesis.target_capability,
+                    "target": selected_cap,
                     "steps_completed": current_step,
                     "success": True,
                     "agent_report_id": last_result.execution_report.report_id if last_result and last_result.execution_report else None,
+                    "capability_output": raw_summary,
                 }
+                for extra_key in ("provider_name", "model_name", "tokens_used", "cost_usd"):
+                    if extra_key in res_meta:
+                        result_data[extra_key] = res_meta[extra_key]
             else:
                 error_detail = last_result.error_message or last_result.summary or "Fallo en la ejecución de la capacidad."
                 output_msg = (

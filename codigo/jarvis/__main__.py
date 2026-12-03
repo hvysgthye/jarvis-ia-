@@ -328,6 +328,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    if "PYTEST_CURRENT_TEST" not in os.environ and os.environ.get("JARVIS_SKIP_DOTENV", "").strip().lower() not in ("1", "true", "yes"):
+        from jarvis.bootstrap.configuration import load_dotenv_file
+        load_dotenv_file()
     parser = build_parser()
     args = parser.parse_args(argv)
     return int(args.func(args))

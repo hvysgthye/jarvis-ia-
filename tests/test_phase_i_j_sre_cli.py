@@ -760,3 +760,198 @@ def test_mission_user_id_workspace_telemetry_and_websockets_dep(tmp_path, monkey
         if bus.is_running:
             bus.stop()
         container.resolve("EventStore").close()
+
+
+def test_live_gemini_adapter_e2e_preserves_output_and_json_mode(tmp_path, monkeypatch):
+    import httpx
+    from jarvis.adapters.gemini_adapter import GeminiAdapter
+    from jarvis.bootstrap.providers import SystemProviders
+    from jarvis.runtime import create_runtime_api_app
+
+    nested_events_db = str(tmp_path / "nested_a" / "sub" / "events.db")
+    nested_vec_db = str(tmp_path / "nested_b" / "sub" / "vectors.db")
+    nested_tel_db = str(tmp_path / "nested_c" / "sub" / "telemetry.db")
+
+    expected_answer = "JARVIS IA opera con arquitectura hexagonal gobernada y aislamiento multi-tenant."
+    recorded_payloads = []
+    reflection_calls = {"count": 0}
+
+    def _gemini_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        recorded_payloads.append(body)
+        contents = body.get("contents") or []
+        last_parts = (contents[-1].get("parts") or [{}]) if contents else [{}]
+        prompt_text = str(last_parts[0].get("text") or "")
+
+        for line in prompt_text.splitlines():
+            if line.startswith("Contexto:"):
+                ctx_json = line[len("Contexto:"):].strip()
+                ctx_obj = json.loads(ctx_json)
+                assert "workspace_id" not in ctx_obj
+
+        gen_cfg = body.get("generationConfig") or {}
+        if "hypothesis_description" in prompt_text:
+            assert gen_cfg.get("responseMimeType") == "application/json"
+            text_reply = (
+                "```json\n"
+                + json.dumps(
+                    {
+                        "hypothesis_description": "Responder consulta directa con Gemini",
+                        "confidence": 0.96,
+                        "target_capability": "LLM_CAPABILITY",
+                        "parameters": {},
+                        "rationale": "Consulta general dirigida al modelo real",
+                    }
+                )
+                + "\n```"
+            )
+            usage = {"promptTokenCount": 30, "candidatesTokenCount": 25, "totalTokenCount": 55}
+        elif "what_worked" in prompt_text:
+            assert gen_cfg.get("responseMimeType") == "application/json"
+            reflection_calls["count"] += 1
+            if reflection_calls["count"] == 1:
+                text_reply = json.dumps(
+                    {
+                        "what_worked": ["Respuesta precisa de Gemini"],
+                        "what_failed": [],
+                        "improvements_suggested": [],
+                        "patterns_identified": ["SUCCESS"],
+                    }
+                )
+            else:
+                text_reply = "Reflexión libre sin esquema estricto"
+            usage = {"promptTokenCount": 20, "candidatesTokenCount": 12, "totalTokenCount": 32}
+        else:
+            text_reply = expected_answer
+            usage = {"promptTokenCount": 42, "candidatesTokenCount": 18, "totalTokenCount": 60}
+
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": text_reply}]}, "finishReason": "STOP"}],
+                "usageMetadata": usage,
+            },
+        )
+
+    transport = httpx.MockTransport(_gemini_handler)
+    monkeypatch.setattr(
+        SystemProviders,
+        "_build_single_adapter",
+        staticmethod(
+            lambda provider_name, cfg: GeminiAdapter(
+                api_key="AIzaSyFakeTestKeyForMockTransport12345",
+                default_model=cfg.gemini_model,
+                transport=transport,
+            )
+        ),
+    )
+
+    monkeypatch.setenv("JARVIS_AUTH_ENABLED", "true")
+    monkeypatch.setenv("JARVIS_INFRA_MODE", "real")
+    monkeypatch.setenv("JARVIS_LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyFakeTestKeyForMockTransport12345")
+    monkeypatch.setenv("JARVIS_DB_PATH", nested_events_db)
+    monkeypatch.setenv("JARVIS_VECTOR_DB_PATH", nested_vec_db)
+    monkeypatch.setenv("JARVIS_TELEMETRY_DB_PATH", nested_tel_db)
+    monkeypatch.setenv("JARVIS_AUTHORIZED_WORKSPACES", "ws_gemini_live")
+    monkeypatch.setenv("JARVIS_API_TOKEN", "gemini_e2e_token_secret_12345")
+
+    app.dependency_overrides.clear()
+    api_app = create_runtime_api_app()
+    try:
+        with TestClient(api_app) as client:
+            headers = {
+                "Authorization": "Bearer gemini_e2e_token_secret_12345",
+                "X-Workspace-ID": "ws_gemini_live",
+            }
+            for idx in (1, 2):
+                post_resp = client.post(
+                    "/api/v1/missions",
+                    json={
+                        "intent": f"Explica la arquitectura de JARVIS #{idx}",
+                        "metadata": {"session_id": "sess_live_1"},
+                    },
+                    headers=headers,
+                )
+                assert post_resp.status_code == 202
+                mission_id = post_resp.json()["correlation_id"]
+
+                deadline = time.time() + 4.0
+                found = None
+                while time.time() < deadline:
+                    list_resp = client.get("/api/v1/missions", headers=headers)
+                    assert list_resp.status_code == 200
+                    matches = [m for m in list_resp.json()["missions"] if m["mission_id"] == mission_id]
+                    if matches and matches[0]["status"] == "COMPLETED" and matches[0]["last_output"]:
+                        found = matches[0]
+                        break
+                    time.sleep(0.03)
+                assert found is not None, f"Misión #{idx} no completó a tiempo"
+                assert found["last_output"] == expected_answer
+                assert "Procesado exitosamente" not in found["last_output"]
+
+                if idx == 1:
+                    ws_events = []
+                    with client.websocket_connect(
+                        f"/api/v1/ws/missions/{mission_id}?workspace_id=ws_gemini_live&token=gemini_e2e_token_secret_12345"
+                    ) as ws:
+                        while True:
+                            frame = ws.receive_json()
+                            ws_events.append(frame)
+                            if frame.get("event_type") == "MissionCompleted":
+                                break
+                    completed_frames = [f for f in ws_events if f.get("event_type") == "MissionCompleted"]
+                    assert completed_frames
+                    assert completed_frames[-1]["payload"]["text_output"] == expected_answer
+
+            conv_store = api_app.state.container.resolve("ConversationStore")
+            history = conv_store.get_history("ws_gemini_live", "sess_live_1")
+            assert any(t["role"] == "assistant" and t["content"] == expected_answer for t in history)
+
+        assert reflection_calls["count"] == 2
+        assert len(recorded_payloads) >= 6
+        assert os.path.isfile(nested_events_db)
+        assert os.path.isfile(nested_vec_db)
+        assert os.path.isfile(nested_tel_db)
+    finally:
+        WorkspaceRegistry.configure_persistence(None)
+        if hasattr(api_app.state, "container"):
+            delattr(api_app.state, "container")
+
+
+def test_dotenv_loader_and_ollama_json_mode_and_host_env(tmp_path, monkeypatch):
+    import httpx
+    from jarvis.adapters.contracts import LLMRequest
+    from jarvis.adapters.ollama_adapter import OllamaAdapter
+
+    dotenv_file = tmp_path / ".env"
+    dotenv_file.write_text(
+        "# Comentario de prueba\n"
+        'export JARVIS_GEMINI_MODEL="gemini-2.5-pro"\n'
+        "OLLAMA_HOST='http://127.0.0.1:11435' # inline comment\n"
+        "JARVIS_API_TOKEN=preset_should_win_token_12345\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("JARVIS_API_TOKEN", "os_env_priority_token_99999")
+    monkeypatch.delenv("JARVIS_GEMINI_MODEL", raising=False)
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+    monkeypatch.delenv("OLLAMA_HOST", raising=False)
+    monkeypatch.delenv("JARVIS_OLLAMA_HOST", raising=False)
+
+    cfg = SystemConfiguration.from_env(dotenv_path=str(dotenv_file))
+    assert cfg.gemini_model == "gemini-2.5-pro"
+    assert cfg.ollama_host == "http://127.0.0.1:11435"
+    assert os.environ["JARVIS_API_TOKEN"] == "os_env_priority_token_99999"
+
+    seen_requests = []
+
+    def _ollama_handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append((str(request.url), json.loads(request.content.decode("utf-8"))))
+        return httpx.Response(200, json={"response": '{"ok": true}', "prompt_eval_count": 5, "eval_count": 4})
+
+    adapter = OllamaAdapter(transport=httpx.MockTransport(_ollama_handler))
+    res = adapter.generate(LLMRequest(prompt="Dame JSON", response_format="json"))
+    assert res.success is True
+    assert res.text_output == '{"ok": true}'
+    assert seen_requests[0][0] == "http://127.0.0.1:11435/api/generate"
+    assert seen_requests[0][1].get("format") == "json"

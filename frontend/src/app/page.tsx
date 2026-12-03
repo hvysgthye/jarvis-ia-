@@ -238,6 +238,31 @@ export default function JarvisConsolePage() {
         ["ConfirmationApproved", "MissionCompleted", "MissionFailed", "MissionRejected"].includes(e.event_type)
       ));
 
+  const latestCompletedEvent = [...events]
+    .reverse()
+    .find(
+      (e) =>
+        e.event_type === "MissionCompleted" &&
+        typeof e.payload?.text_output === "string" &&
+        e.payload.text_output.trim().length > 0
+    );
+  const latestFailedEvent = [...events]
+    .reverse()
+    .find(
+      (e) =>
+        e.event_type === "MissionFailed" &&
+        typeof e.payload?.message === "string" &&
+        e.payload.message.trim().length > 0
+    );
+  const latestAssistantOutput =
+    (typeof latestCompletedEvent?.payload?.text_output === "string"
+      ? latestCompletedEvent.payload.text_output.trim()
+      : "") ||
+    (activeMission?.last_output?.trim() || "") ||
+    (typeof latestFailedEvent?.payload?.message === "string"
+      ? latestFailedEvent.payload.message.trim()
+      : "");
+
   return (
     <main className="shell">
       <header className="topbar">
@@ -502,6 +527,25 @@ export default function JarvisConsolePage() {
                 >
                   Rechazar Misión
                 </button>
+              </div>
+            </div>
+          )}
+
+          {selectedMissionId && latestAssistantOutput && (
+            <div
+              className="event-card"
+              role="region"
+              aria-label="Respuesta de JARVIS"
+              style={{ marginBottom: "1rem", borderColor: "var(--accent, #38bdf8)" }}
+            >
+              <div className="mission-meta">
+                <strong>Respuesta de JARVIS</strong>
+                {activeMission?.status && (
+                  <span className={badgeClass(activeMission.status)}>{activeMission.status}</span>
+                )}
+              </div>
+              <div style={{ whiteSpace: "pre-wrap", lineHeight: 1.55, marginTop: "0.5rem" }}>
+                {latestAssistantOutput}
               </div>
             </div>
           )}

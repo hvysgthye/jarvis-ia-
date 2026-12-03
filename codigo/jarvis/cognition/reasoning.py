@@ -69,7 +69,7 @@ class ReasoningEngine:
         self._strategy_selector = StrategySelector()
         self._decision_engine = DecisionEngine()
 
-    def execute_reasoning_pipeline(self, target_goal: str, context_data: Optional[Dict[str, Any]] = None) -> ReasoningPlan:
+    def execute_reasoning_pipeline(self, target_goal: str, context_data: Optional[Dict[str, Any]] = None, workspace_id: str = "default") -> ReasoningPlan:
         context_data = context_data or {}
 
         raw_caps: List[Any] = []
@@ -98,7 +98,7 @@ class ReasoningEngine:
                 seen.add(cap)
                 allowed_caps.append(cap)
 
-        ws_id = str(context_data.get("workspace_id") or "default")
+        ws_id = workspace_id if workspace_id != "default" else str(context_data.get("workspace_id") or "default")
         req = self._prompt_builder.build_reasoning_request(
             target_goal=target_goal,
             context_data=context_data,

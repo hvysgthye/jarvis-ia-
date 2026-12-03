@@ -3,6 +3,7 @@ Almacén persistente de historial conversacional multi-turno (ConversationStore)
 Aislado estrictamente por (workspace_id, session_id).
 """
 
+import os
 import sqlite3
 import threading
 import time
@@ -24,6 +25,10 @@ class ConversationStore:
             self._init_db()
 
     def _init_db(self) -> None:
+        if self.db_path and self.db_path != ":memory:" and not str(self.db_path).startswith("file:"):
+            parent = os.path.dirname(os.path.abspath(self.db_path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
         conn = sqlite3.connect(self.db_path)
         try:
             conn.execute("PRAGMA journal_mode=WAL")

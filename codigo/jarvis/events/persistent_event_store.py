@@ -4,8 +4,9 @@ Persistent Event Store for ARB-11-A.
 Implements durable storage for SystemEvents using SQLite.
 """
 
-import sqlite3
 import json
+import os
+import sqlite3
 import threading
 from collections.abc import Mapping
 from typing import Any, List, Optional, Sequence, Tuple
@@ -47,6 +48,10 @@ class PersistentEventStore(EventStore):
             return self._local.conn
 
     def _init_db(self):
+        if self.db_path and self.db_path != ":memory:" and not str(self.db_path).startswith("file:"):
+            parent = os.path.dirname(os.path.abspath(self.db_path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
         conn = sqlite3.connect(self.db_path)
         try:
             conn.execute("""

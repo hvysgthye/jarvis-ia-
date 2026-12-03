@@ -17,6 +17,44 @@ from typing import Any, Dict, Optional, Tuple
 _VALID_LLM_PROVIDERS = frozenset({"mock", "gemini", "ollama", "router"})
 
 
+def load_dotenv_file(dotenv_path: Optional[str] = None, override: bool = False) -> Dict[str, str]:
+    """Carga variables KEY=VALUE desde un archivo .env usando únicamente stdlib de Python."""
+    path = dotenv_path or os.environ.get("JARVIS_DOTENV_PATH") or ".env"
+    if not path or not os.path.isfile(path):
+        return {}
+    loaded: Dict[str, str] = {}
+    with open(path, "r", encoding="utf-8") as fh:
+        for raw_line in fh:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[len("export "):].lstrip()
+            if "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            if not key or any(c.isspace() for c in key):
+                continue
+            val = val.strip()
+            if len(val) >= 2 and val[0] in ('"', "'"):
+                quote = val[0]
+                if val.endswith(quote):
+                    val = val[1:-1]
+                else:
+                    end_q = val.find(quote, 1)
+                    if end_q != -1:
+                        val = val[1:end_q]
+            else:
+                hash_idx = val.find(" #")
+                if hash_idx != -1:
+                    val = val[:hash_idx].rstrip()
+            if override or key not in os.environ:
+                os.environ[key] = val
+                loaded[key] = val
+    return loaded
+
+
 @dataclass(frozen=True)
 class SystemConfiguration:
     """Configuración global inmutable de JARVIS AI."""
@@ -47,7 +85,14 @@ class SystemConfiguration:
         return cls()
 
     @classmethod
-    def from_env(cls) -> "SystemConfiguration":
+    def from_env(cls, dotenv_path: Optional[str] = None) -> "SystemConfiguration":
+        if dotenv_path is not None:
+            load_dotenv_file(dotenv_path=dotenv_path, override=False)
+        elif os.environ.get("JARVIS_DOTENV_PATH"):
+            load_dotenv_file(dotenv_path=os.environ["JARVIS_DOTENV_PATH"], override=False)
+        elif "PYTEST_CURRENT_TEST" not in os.environ and os.environ.get("JARVIS_SKIP_DOTENV", "").strip().lower() not in ("1", "true", "yes"):
+            load_dotenv_file(dotenv_path=".env", override=False)
+
         env = os.environ.get("JARVIS_ENV", "test")
         infra_mode = os.environ.get("JARVIS_INFRA_MODE", "mock")
         llm_prov = os.environ.get("JARVIS_LLM_PROVIDER", "mock").strip().lower()

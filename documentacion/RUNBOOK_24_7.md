@@ -1,8 +1,8 @@
 # Runbook Operacional — JARVIS IA
 
 ## 1. Arquitectura de Despliegue y Estado de Verificación
-- **API Backend (`jarvis-api`):** FastAPI + Uvicorn servido sobre `jarvis.runtime:create_runtime_api_app` (arranca `RuntimeEngine`, valida `ConstitutionValidator`, activa watchdog opcional y carga `SystemConfiguration.from_env()`), SQLite en modo WAL (`jarvis.db`, `vector.db`, `telemetry.db`), `ModelRouter` (`GeminiAdapter` + fallback `OllamaAdapter`), `SessionManager` con SQLite (`auth_sessions`, hash `SHA-256`) y autenticación fail-closed (`JARVIS_AUTH_ENABLED=true`).
-- **Consola Web (`jarvis-web`):** Next.js 14 App Router standalone (`frontend/`) en puerto `3000` conectada al Gateway vía REST + WebSockets (`/api/v1/ws/missions/{id}`), con panel de login/logout, administración de workspaces y soporte para **ADR-002** (`Approve`/`Reject`).
+- **API Backend (`jarvis-api`):** FastAPI + Uvicorn servido sobre `jarvis.runtime:create_runtime_api_app` (arranca `RuntimeEngine`, valida `ConstitutionValidator`, activa watchdog opcional y carga `SystemConfiguration.from_env()` con lectura automática de `.env` local vía stdlib cuando existe), SQLite en modo WAL con auto-creación de carpetas padre (`data/*.db`), `ModelRouter` (`GeminiAdapter` + fallback `OllamaAdapter` con modo JSON nativo), `SessionManager` con SQLite (`auth_sessions`, hash `SHA-256`) y autenticación fail-closed (`JARVIS_AUTH_ENABLED=true`).
+- **Consola Web (`jarvis-web`):** Next.js 14 App Router standalone (`frontend/`) en puerto `3000` conectada al Gateway vía REST + WebSockets (`/api/v1/ws/missions/{id}`), con tarjeta **"Respuesta de JARVIS"**, panel de login/logout, administración de workspaces y soporte para **ADR-002** (`Approve`/`Reject`).
 - **Contenedores (`Dockerfile`, `frontend/Dockerfile`, `docker-compose.yml`):** Manifiestos revisados estáticamente (`pip install --no-deps .` para CLI `jarvis`, rutas `/app/data/*` y `OLLAMA_BASE_URL=http://ollama:11434` en Compose), listos para construirse en un entorno con Docker Engine (no verificados en ejecución en este host Windows por ausencia de `docker`).
 - **Supervisor y Watchdog (`SystemSupervisor`):** Hilo daemon periódico activable vía `JARVIS_WATCHDOG_ENABLED=true` que inspecciona estados y flags en proceso (`GenericComponentHealthChecker`); no realiza sondas I/O activas por subsistema externo más allá de la sonda SQLite de `/readyz`.
 
@@ -41,8 +41,8 @@ Con autenticación habilitada (valor por defecto en producción), toda ruta prot
 ---
 
 ## 4. Variables de Entorno Activas en el Código
-- **Gemini y Ollama:** `GEMINI_API_KEY`, `JARVIS_GEMINI_MODEL`, `JARVIS_GEMINI_EMBEDDING_MODEL`, `OLLAMA_BASE_URL` (también acepta `OLLAMA_HOST` / `JARVIS_OLLAMA_HOST`), `JARVIS_OLLAMA_MODEL`, `JARVIS_OLLAMA_EMBEDDING_MODEL`, `JARVIS_LLM_PROVIDER`, `JARVIS_PRIMARY_PROVIDER`, `JARVIS_LLM_FALLBACK_PROVIDER`.
-- **Seguridad y Almacenamiento:** `JARVIS_AUTH_ENABLED`, `JARVIS_API_TOKEN`, `JARVIS_ADMIN_USERNAME`, `JARVIS_ADMIN_PASSWORD`, `JARVIS_AUTHORIZED_WORKSPACES`, `JARVIS_METRICS_PUBLIC`, `JARVIS_CORS_ORIGINS`, `JARVIS_DB_PATH`, `JARVIS_VECTOR_DB_PATH`, `JARVIS_TELEMETRY_DB_PATH`, `JARVIS_LOG_JSON`, `JARVIS_WATCHDOG_ENABLED`, `JARVIS_WATCHDOG_INTERVAL`.
+- **Gemini y Ollama:** `GEMINI_API_KEY`, `JARVIS_GEMINI_MODEL`, `JARVIS_GEMINI_EMBEDDING_MODEL`, `OLLAMA_BASE_URL` (también acepta `OLLAMA_HOST` / `JARVIS_OLLAMA_HOST`), `JARVIS_OLLAMA_MODEL`, `JARVIS_OLLAMA_EMBEDDING_MODEL`, `JARVIS_LLM_PROVIDER`, `JARVIS_PRIMARY_PROVIDER`, `JARVIS_LLM_FALLBACK_PROVIDER`, `JARVIS_DOTENV_PATH` (ruta alternativa a `.env`).
+- **Seguridad y Almacenamiento:** `JARVIS_AUTH_ENABLED`, `JARVIS_API_TOKEN`, `JARVIS_ADMIN_USERNAME`, `JARVIS_ADMIN_PASSWORD`, `JARVIS_AUTHORIZED_WORKSPACES`, `JARVIS_METRICS_PUBLIC`, `JARVIS_CORS_ORIGINS`, `JARVIS_DB_PATH`, `JARVIS_VECTOR_DB_PATH`, `JARVIS_TELEMETRY_DB_PATH` (auto-crean subdirectorios padre al arrancar), `JARVIS_LOG_JSON`, `JARVIS_WATCHDOG_ENABLED`, `JARVIS_WATCHDOG_INTERVAL`.
 
 ---
 

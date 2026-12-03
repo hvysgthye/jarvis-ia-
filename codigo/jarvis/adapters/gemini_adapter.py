@@ -122,6 +122,12 @@ class GeminiAdapter(BaseLLMAdapter):
                 "maxOutputTokens": request.max_tokens,
             },
         }
+        if (
+            request.response_format
+            and str(request.response_format).strip().lower() in ("json", "application/json", "json_object")
+            and not request.tools
+        ):
+            payload["generationConfig"]["responseMimeType"] = "application/json"
         if system_parts:
             payload["systemInstruction"] = {
                 "parts": [{"text": "\n".join(system_parts)}]

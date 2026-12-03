@@ -9,11 +9,12 @@ class PromptBuilder:
     
     def build_reasoning_request(self, target_goal: str, context_data: Dict[str, Any], allowed_capabilities: List[str], workspace_id: str = "default") -> LLMRequest:
         prompt_workspace_id = context_data.get("workspace_id", workspace_id if workspace_id != "default" else "UNKNOWN")
+        sanitized_context = {k: v for k, v in (context_data or {}).items() if k != "workspace_id"}
 
         extra_sections = []
-        if context_data.get("default_target"):
-            extra_sections.append(f"Default Target: {context_data['default_target']}")
-        memories = context_data.get("memories")
+        if sanitized_context.get("default_target"):
+            extra_sections.append(f"Default Target: {sanitized_context['default_target']}")
+        memories = sanitized_context.get("memories")
         if memories:
             if isinstance(memories, (list, tuple)):
                 memories_text = "\n".join(f"- {m}" for m in memories)
@@ -30,9 +31,10 @@ class PromptBuilder:
 
         prompt = f"""[WORKSPACE_ID:{prompt_workspace_id}]
 Objetivo: {target_goal}
-Contexto: {json.dumps(context_data, default=str)}
+Contexto: {json.dumps(sanitized_context, default=str)}
 Capabilities Disponibles: {', '.join(allowed_capabilities)}{extra_block}
 
+No incluyas el campo 'workspace_id' en la respuesta JSON.
 Devuelve estrictamente un JSON con este formato:
 {{
   "hypothesis_description": "string",
@@ -42,7 +44,13 @@ Devuelve estrictamente un JSON con este formato:
   "rationale": "string"
 }}
 """
-        return LLMRequest(prompt=prompt, system_instruction="JSON Mode", temperature=0.0, workspace_id=workspace_id)
+        return LLMRequest(
+            prompt=prompt,
+            system_instruction="JSON Mode",
+            temperature=0.0,
+            response_format="json",
+            workspace_id=workspace_id,
+        )
 
     def build_pattern_detection_request(self, experiences_data: List[Dict[str, Any]], workspace_id: str = "default") -> LLMRequest:
         prompt = f"""Analiza estas experiencias y detecta un patron recurrente.
@@ -55,12 +63,19 @@ Devuelve estrictamente JSON:
   "confidence": float
 }}
 """
-        return LLMRequest(prompt=prompt, system_instruction="JSON Mode", temperature=0.0, workspace_id=workspace_id)
+        return LLMRequest(
+            prompt=prompt,
+            system_instruction="JSON Mode",
+            temperature=0.0,
+            response_format="json",
+            workspace_id=workspace_id,
+        )
 
 
     def build_reflection_request(self, mission_id: str, success: bool, execution_steps_count: int, result_data: Optional[Dict[str, Any]] = None, workspace_id: str = "default") -> LLMRequest:
+        sanitized_result = {k: v for k, v in (result_data or {}).items() if k != "workspace_id"}
         prompt = f"""Analiza la mision {mission_id}. Success: {success}. Steps: {execution_steps_count}.
-Result: {json.dumps(result_data or {})}
+Result: {json.dumps(sanitized_result, default=str)}
 Devuelve estrictamente JSON:
 {{
   "what_worked": ["string"],
@@ -69,7 +84,13 @@ Devuelve estrictamente JSON:
   "patterns_identified": ["string"]
 }}
 """
-        return LLMRequest(prompt=prompt, system_instruction="JSON Mode", temperature=0.0, workspace_id=workspace_id)
+        return LLMRequest(
+            prompt=prompt,
+            system_instruction="JSON Mode",
+            temperature=0.0,
+            response_format="json",
+            workspace_id=workspace_id,
+        )
         
     def build_critique_request(self, output_text: str, target_goal: str, workspace_id: str = "default") -> LLMRequest:
         prompt = f"""Analiza la salida '{output_text}' para el objetivo '{target_goal}'.
@@ -82,7 +103,13 @@ Devuelve estrictamente JSON:
   "critique_notes": ["string"]
 }}
 """
-        return LLMRequest(prompt=prompt, system_instruction="JSON Mode", temperature=0.0, workspace_id=workspace_id)
+        return LLMRequest(
+            prompt=prompt,
+            system_instruction="JSON Mode",
+            temperature=0.0,
+            response_format="json",
+            workspace_id=workspace_id,
+        )
 
 class OutputParser:
     """Validador estricto (Fail-Closed) que procesa las respuestas estocasticas de los LLM."""
@@ -173,12 +200,20 @@ class OutputParser:
         }
 
     def _extract_json(self, text_output: str) -> Dict[str, Any]:
+        cleaned = (text_output or "").strip()
+        if cleaned.startswith("```"):
+            lines = cleaned.splitlines()
+            if lines and lines[0].lstrip().startswith("```"):
+                lines = lines[1:]
+            if lines and lines[-1].strip() == "```":
+                lines = lines[:-1]
+            cleaned = "\n".join(lines).strip()
         try:
-            start = text_output.find("{")
-            end = text_output.rfind("}")
+            start = cleaned.find("{")
+            end = cleaned.rfind("}")
             if start == -1 or end == -1:
                 raise ValueError("No JSON object found in output")
-            data = json.loads(text_output[start:end+1])
+            data = json.loads(cleaned[start:end+1])
             if not isinstance(data, dict):
                 raise TypeError("JSON root must be a dictionary")
             return data

@@ -5,6 +5,7 @@ Fase III — Programa B.
 
 import atexit
 import json
+import os
 import queue
 import sqlite3
 import sys
@@ -92,6 +93,10 @@ class SQLiteMetricsEngine(MetricsEngine):
         atexit.register(self._shutdown)
 
     def _init_db(self):
+        if self.db_path and self.db_path != ":memory:" and not str(self.db_path).startswith("file:"):
+            parent = os.path.dirname(os.path.abspath(self.db_path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
         conn = sqlite3.connect(self.db_path)
         try:
             conn.execute("PRAGMA journal_mode=WAL")

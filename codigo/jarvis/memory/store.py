@@ -1,5 +1,6 @@
-import sqlite3
 import json
+import os
+import sqlite3
 from abc import ABC, abstractmethod
 from typing import List, Optional, Tuple
 from contextlib import contextmanager
@@ -23,6 +24,10 @@ class CognitiveMemoryStore(IMemoryStore):
         self._init_db()
 
     def _get_connection(self):
+        if self.db_path and self.db_path != ":memory:" and not str(self.db_path).startswith("file:"):
+            parent = os.path.dirname(os.path.abspath(self.db_path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
         # We enforce WAL mode immediately
         conn = sqlite3.connect(self.db_path, timeout=10.0)
         conn.execute("PRAGMA journal_mode=WAL;")

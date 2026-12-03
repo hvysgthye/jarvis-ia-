@@ -35,7 +35,12 @@ class OllamaAdapter(BaseLLMAdapter):
         resolved_url = (
             host_url
             if host_url is not None
-            else (os.environ.get("OLLAMA_BASE_URL") or os.environ.get("JARVIS_OLLAMA_HOST") or "http://localhost:11434")
+            else (
+                os.environ.get("OLLAMA_BASE_URL")
+                or os.environ.get("OLLAMA_HOST")
+                or os.environ.get("JARVIS_OLLAMA_HOST")
+                or "http://localhost:11434"
+            )
         )
         parsed = urllib.parse.urlparse(resolved_url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -103,6 +108,11 @@ class OllamaAdapter(BaseLLMAdapter):
                 }
                 for tool in request.tools
             ]
+        elif (
+            request.response_format
+            and str(request.response_format).strip().lower() in ("json", "application/json", "json_object")
+        ):
+            payload["format"] = "json"
         return payload
 
     def _build_generate_payload(self, request: LLMRequest, model_name: str, stream: bool) -> Dict[str, Any]:
@@ -117,6 +127,12 @@ class OllamaAdapter(BaseLLMAdapter):
         }
         if request.system_instruction:
             payload["system"] = request.system_instruction
+        if (
+            request.response_format
+            and str(request.response_format).strip().lower() in ("json", "application/json", "json_object")
+            and not request.tools
+        ):
+            payload["format"] = "json"
         return payload
 
     def _parse_response(self, res_data: Dict[str, Any], model_name: str, is_chat: bool, latency_ms: float) -> LLMResponse:

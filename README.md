@@ -6,9 +6,9 @@ Plataforma cognitiva autónoma multi-tenant *event-driven* con arquitectura hexa
 
 ## Estado y Alcance Verificado
 
-- **Estado:** **PREPRODUCCIÓN (`87.57 / 100`)** — Ver detalle completo por dimensión en [AUDITORIA_FORENSE_JARVIS_IA.md](file:///C:/Users/susig/.gemini/antigravity/worktrees/JARVIS%20IA/jarvis_forensic_audit/AUDITORIA_FORENSE_JARVIS_IA.md#L1145-L1198).
-- **Verificado localmente con pruebas automáticas:** Suite completa (`418 passed`, `87.91%` cobertura), seguridad/auth fail-closed (`JARVIS_AUTH_ENABLED=true`, `25 passed`), benchmark concurrente de `1,000` misiones (`9.20s`), arranque real `create_runtime_api_app()` desde `.env` con watchdog activo, rotación/revocación/logout de tokens SQLite, login y gestión de workspaces en UI Next.js (`tsc --noEmit` + `next build` standalone `exit 0`), respaldos SQLite WAL y `0` residuales `.db*`.
-- **Pendiente fuera de este entorno:** Construcción/ejecución real de `Dockerfile` y `docker-compose.yml` (Docker Engine no instalado en este host Windows) y pruebas continuas en vivo contra APIs externas Gemini/Ollama (validadas mediante `httpx.MockTransport`).
+- **Estado:** **PREPRODUCCIÓN (`87.57 / 100`)** — Ver detalle completo por dimensión en [AUDITORIA_FORENSE_JARVIS_IA.md](file:///C:/Users/susig/.gemini/antigravity/worktrees/JARVIS%20IA/jarvis_forensic_audit/AUDITORIA_FORENSE_JARVIS_IA.md#L1145-L1199).
+- **Verificado localmente con pruebas automáticas:** Suite completa (`426 passed in 105.35s`, `88.50%` cobertura sobre `8,558` sentencias), seguridad/auth fail-closed + E2E Gemini/`.env` (`JARVIS_AUTH_ENABLED=true`, `30 passed in 13.33s`), rendimiento + DAG (`14 passed in 3.40s`, `0` ciclos), arranque real `create_runtime_api_app()` con carga automática de `.env` y directorios SQLite anidados, rotación/revocación/logout de tokens SQLite, tarjeta **"Respuesta de JARVIS"**, login y gestión de workspaces en UI Next.js (`tsc --noEmit` + `next build` standalone `exit 0`), respaldos SQLite WAL y `0` residuales `.db*`.
+- **Pendiente fuera de este entorno:** Construcción/ejecución real de `Dockerfile` y `docker-compose.yml` (Docker Engine no instalado en este host Windows) y pruebas continuas en vivo contra APIs externas Gemini/Ollama (validadas mediante `httpx.MockTransport` con `responseMimeType: application/json` y `format: json`).
 
 ---
 
@@ -78,7 +78,7 @@ Ver detalles operacionales y endpoints en [RUNBOOK_24_7.md](file:///C:/Users/sus
 
 ```bash
 python -m compileall -q codigo tests
-python -m pytest tests/test_phase_c_architecture.py tests/test_constitution_validator.py -q
-JARVIS_AUTH_ENABLED=true python -m pytest tests/test_security.py tests/test_security_integration.py tests/test_phase_i_j_sre_cli.py -q
-JARVIS_AUTH_ENABLED=false python -m pytest tests/ --ignore=tests/test_security_integration.py --cov=jarvis --cov-fail-under=85 -q
+python -m pytest tests/test_performance.py tests/test_phase_c_architecture.py tests/test_constitution_validator.py -q
+JARVIS_AUTH_ENABLED=true python -m pytest tests/test_phase_b_security.py tests/test_phase_i_j_sre_cli.py -q
+JARVIS_AUTH_ENABLED=false python -m pytest --cov=jarvis --cov-fail-under=85 -q
 ```

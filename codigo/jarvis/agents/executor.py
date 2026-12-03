@@ -80,6 +80,7 @@ class AgentExecutor:
         start_time = time.time()
         current_state = AgentState.IDLE
         exec_state = ExecutionState(task_id=request.task_id)
+        cap_meta: Dict[str, Any] = {}
 
         try:
             current_cause = request.task_id
@@ -153,6 +154,8 @@ class AgentExecutor:
                         
                     self._publish_event("CapabilityExecutionCompleted", correlation_id=request.mission_id, causation_id=evt.event_id if evt else current_cause, payload={"success": True}, workspace_id=request.execution_context.workspace_id)
                     cap_output = cap_result.output_text
+                    if isinstance(cap_result.data, dict):
+                        cap_meta = dict(cap_result.data)
 
             # Transición final exitosa
             current_state = AgentState.SUCCESS
@@ -178,6 +181,9 @@ class AgentExecutor:
                 timestamp=time.time()
             )
 
+            merged_data: Dict[str, Any] = {"steps_count": report.total_steps_executed}
+            merged_data.update(cap_meta)
+
             return AgentTaskResult(
                 task_id=request.task_id,
                 mission_id=request.mission_id,
@@ -185,7 +191,7 @@ class AgentExecutor:
                 status_name=current_state.name,
                 execution_report=report,
                 summary=report.final_output,
-                data={"steps_count": report.total_steps_executed}
+                data=merged_data
             )
 
         except AgentPolicyViolation as e:
