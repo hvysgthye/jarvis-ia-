@@ -501,3 +501,262 @@ def test_env_alignment_and_honest_health_checker(monkeypatch):
     assert GenericComponentHealthChecker("up_bus", _BusObj(True)).check_health().status == HealthStatus.HEALTHY
     bound_res = GenericComponentHealthChecker("plain", object()).check_health()
     assert bound_res.details["check_mode"] == "instance_bound"
+
+
+def test_create_runtime_api_app_reads_from_env_and_starts_watchdog(tmp_path, monkeypatch, capsys):
+    from jarvis.runtime import create_runtime_api_app
+
+    boot_db = str(tmp_path / "boot_env.db")
+    vec_db = str(tmp_path / "vec_env.db")
+    tel_db = str(tmp_path / "tel_env.db")
+
+    monkeypatch.setenv("JARVIS_INFRA_MODE", "real")
+    monkeypatch.setenv("JARVIS_LLM_PROVIDER", "mock")
+    monkeypatch.setenv("JARVIS_AUTH_ENABLED", "true")
+    monkeypatch.setenv("JARVIS_DB_PATH", boot_db)
+    monkeypatch.setenv("JARVIS_VECTOR_DB_PATH", vec_db)
+    monkeypatch.setenv("JARVIS_TELEMETRY_DB_PATH", tel_db)
+    monkeypatch.setenv("JARVIS_WATCHDOG_ENABLED", "true")
+    monkeypatch.setenv("JARVIS_WATCHDOG_INTERVAL", "0.05")
+    monkeypatch.setenv("JARVIS_AUTHORIZED_WORKSPACES", "ws_live")
+    monkeypatch.setenv("JARVIS_API_TOKEN", "boot_tok_secret_123456")
+
+    app.dependency_overrides.clear()
+    api_app = create_runtime_api_app()
+    captured_runtime = None
+    try:
+        with TestClient(api_app) as client:
+            captured_runtime = api_app.state.runtime
+            assert captured_runtime.state.name == "RUNNING"
+            assert captured_runtime.container.config.db_path == boot_db
+            assert captured_runtime.container.config.infrastructure_mode == "real"
+            assert captured_runtime._supervisor.watchdog_running is True
+
+            assert (
+                cli_main(
+                    [
+                        "token",
+                        "create",
+                        "--user",
+                        "live_op",
+                        "--role",
+                        "OPERATOR",
+                        "--workspaces",
+                        "ws_live",
+                        "--db-path",
+                        boot_db,
+                        "--json",
+                    ]
+                )
+                == 0
+            )
+            cli_token = json.loads(capsys.readouterr().out)["token"]
+            headers = {"Authorization": f"Bearer {cli_token}", "X-Workspace-ID": "ws_live"}
+
+            post_resp = client.post("/api/v1/missions", json={"intent": "Estado del sistema"}, headers=headers)
+            assert post_resp.status_code == 202
+            mission_id = post_resp.json()["correlation_id"]
+
+            deadline = time.time() + 3.0
+            found = None
+            while time.time() < deadline:
+                list_resp = client.get("/api/v1/missions", headers=headers)
+                assert list_resp.status_code == 200
+                matches = [m for m in list_resp.json()["missions"] if m["mission_id"] == mission_id]
+                if matches and matches[0]["status"] == "COMPLETED" and matches[0]["last_output"]:
+                    found = matches[0]
+                    break
+                time.sleep(0.03)
+            assert found is not None
+            assert isinstance(found["last_output"], str) and len(found["last_output"]) > 0
+
+        assert captured_runtime is not None
+        assert captured_runtime.state.name == "STOPPED"
+        assert captured_runtime._supervisor.watchdog_running is False
+    finally:
+        if hasattr(api_app.state, "container"):
+            delattr(api_app.state, "container")
+
+
+def test_bootstrap_token_rotation_logout_and_sqlite_cleanup(tmp_path, monkeypatch, capsys):
+    from jarvis.security.identity import SessionManager
+
+    db_path = str(tmp_path / "rot_auth.db")
+    monkeypatch.setenv("JARVIS_AUTH_ENABLED", "true")
+    monkeypatch.setenv("JARVIS_INFRA_MODE", "real")
+    monkeypatch.setenv("JARVIS_LLM_PROVIDER", "mock")
+    monkeypatch.setenv("JARVIS_AUTHORIZED_WORKSPACES", "ws_rot")
+    monkeypatch.setenv("JARVIS_API_TOKEN", "old_bootstrap_secret_token_1111")
+
+    cfg = SystemConfiguration(
+        infrastructure_mode="real",
+        llm_provider="mock",
+        db_path=db_path,
+        vector_db_path=str(tmp_path / "rot_vec.db"),
+        telemetry_db_path=str(tmp_path / "rot_tel.db"),
+    )
+    c1 = DependencyContainer.build_default(config=cfg)
+    assert c1.resolve("SessionManager").validate_session("old_bootstrap_secret_token_1111") is not None
+    c1.resolve("EventStore").close()
+    if c1.resolve("SystemEventBus").is_running:
+        c1.resolve("SystemEventBus").stop()
+
+    # Rotar token en entorno: el anterior debe invalidarse en SQLite en el siguiente build_default
+    monkeypatch.setenv("JARVIS_API_TOKEN", "new_bootstrap_secret_token_2222")
+    c2 = DependencyContainer.build_default(config=cfg)
+    sess2 = c2.resolve("SessionManager")
+    assert sess2.validate_session("old_bootstrap_secret_token_1111") is None
+    assert sess2.validate_session("new_bootstrap_secret_token_2222") is not None
+
+    # Probar logout via Gateway y revocación vía CLI
+    temp_tok = sess2.create_session(
+        UserIdentity(
+            user_id="usr_logout",
+            username="logout_user",
+            role=Role.OPERATOR,
+            permissions=["read", "execute"],
+            metadata={"workspaces": ["ws_rot"]},
+        ),
+        ttl_seconds=60.0,
+    )
+    cli_revoke_tok = sess2.create_session(
+        UserIdentity(
+            user_id="usr_cli_rev",
+            username="cli_rev_user",
+            role=Role.OPERATOR,
+            permissions=["read"],
+            metadata={"workspaces": ["ws_rot"]},
+        ),
+        ttl_seconds=60.0,
+    )
+
+    bus2 = c2.resolve("SystemEventBus")
+    app.dependency_overrides[get_container] = lambda: c2
+    try:
+        with TestClient(app) as client:
+            unauth_logout = client.post("/api/v1/auth/logout")
+            assert unauth_logout.status_code == 401
+
+            ok_logout = client.post("/api/v1/auth/logout", headers={"Authorization": f"Bearer {temp_tok}"})
+            assert ok_logout.status_code == 200
+            assert ok_logout.json()["status"] == "revoked"
+            assert sess2.validate_session(temp_tok) is None
+
+        assert cli_main(["token", "revoke", "--token", cli_revoke_tok, "--db-path", db_path, "--json"]) == 0
+        rev_out = json.loads(capsys.readouterr().out)
+        assert rev_out["status"] == "revoked"
+        assert sess2.validate_session(cli_revoke_tok) is None
+
+        # Expirar fila directamente en SQLite y verificar cleanup_expired() sobre RAM + SQLite
+        exp_tok = sess2.create_session(
+            UserIdentity(
+                user_id="usr_exp",
+                username="exp_user",
+                role=Role.GUEST,
+                permissions=["read"],
+                metadata={"workspaces": ["ws_rot"]},
+            ),
+            ttl_seconds=60.0,
+        )
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute(
+                "UPDATE auth_sessions SET expires_at = ? WHERE token_hash = ?",
+                (time.time() - 10.0, SessionManager._hash_token(exp_tok)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        fresh_sess_mgr = SessionManager(db_path=db_path)
+        cleaned_count = fresh_sess_mgr.cleanup_expired()
+        assert cleaned_count >= 1
+        conn = sqlite3.connect(db_path)
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM auth_sessions WHERE token_hash = ?",
+                (SessionManager._hash_token(exp_tok),),
+            ).fetchone()
+            assert row is None
+        finally:
+            conn.close()
+    finally:
+        app.dependency_overrides.clear()
+        if bus2.is_running:
+            bus2.stop()
+        c2.resolve("EventStore").close()
+
+
+def test_mission_user_id_workspace_telemetry_and_websockets_dep(tmp_path, monkeypatch):
+    from jarvis.adapters.mock_adapter import MockLLMAdapter
+    from jarvis.adapters.model_router import ModelRouter
+    from jarvis.cognition.engine import CognitiveEngine
+    from jarvis.core.contracts import ExecutionPlan, EnrichedContext, IntentType, ParsedIntent
+
+    pyproject_text = open("pyproject.toml", encoding="utf-8").read()
+    req_text = open("requirements.txt", encoding="utf-8").read()
+    assert "websockets" in pyproject_text
+    assert "websockets" in req_text
+
+    monkeypatch.setenv("JARVIS_AUTH_ENABLED", "true")
+    WorkspaceRegistry.register("ws_e2e_cog")
+    cfg = SystemConfiguration(
+        infrastructure_mode="real",
+        llm_provider="mock",
+        db_path=str(tmp_path / "cog_events.db"),
+        vector_db_path=str(tmp_path / "cog_vec.db"),
+        telemetry_db_path=str(tmp_path / "cog_tel.db"),
+    )
+    container = DependencyContainer.build_default(config=cfg)
+    router = ModelRouter([MockLLMAdapter()])
+    cog = CognitiveEngine(adapter=router)
+    core = container.resolve("CoreEngine")
+    core._orchestrator._cognitive_engine = cog
+
+    captured_user_ids = []
+    orig_process = core.process
+
+    def _spy_process(req):
+        captured_user_ids.append(req.user_id)
+        return orig_process(req)
+
+    core.process = _spy_process
+
+    session_mgr = container.resolve("SessionManager")
+    tok = session_mgr.create_session(
+        UserIdentity(
+            user_id="real_op_42",
+            username="op42",
+            role=Role.OPERATOR,
+            permissions=["read", "execute"],
+            metadata={"workspaces": ["ws_e2e_cog"]},
+        )
+    )
+    bus = container.resolve("SystemEventBus")
+    app.dependency_overrides[get_container] = lambda: container
+    try:
+        with TestClient(app) as client:
+            headers = {"Authorization": f"Bearer {tok}", "X-Workspace-ID": "ws_e2e_cog"}
+            post_resp = client.post("/api/v1/missions", json={"intent": "Hola JARVIS"}, headers=headers)
+            assert post_resp.status_code == 202
+
+            deadline = time.time() + 3.0
+            while not captured_user_ids and time.time() < deadline:
+                time.sleep(0.02)
+            assert captured_user_ids == ["real_op_42"]
+
+        plan = ExecutionPlan(
+            plan_id="p_cog",
+            intent=ParsedIntent(intent_type=IntentType.QUERY, confidence=0.9, target_capability="LLM_CAPABILITY"),
+            assigned_target="LLM_CAPABILITY",
+        )
+        ctx = EnrichedContext(workspace_id="ws_e2e_cog", user_id="real_op_42")
+        core._orchestrator.execute_plan(plan, ctx)
+        ws_usage = router.get_workspace_usage("ws_e2e_cog")
+        assert ws_usage["calls"] >= 2
+        assert ws_usage["total_tokens"] > 0
+    finally:
+        app.dependency_overrides.clear()
+        if bus.is_running:
+            bus.stop()
+        container.resolve("EventStore").close()

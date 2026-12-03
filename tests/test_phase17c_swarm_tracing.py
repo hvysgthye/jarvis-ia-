@@ -14,13 +14,14 @@ def test_swarm_tracing():
     print("Testing ARB-17 Swarm Tracing")
     temp_dir = tempfile.TemporaryDirectory()
     db_events = os.path.join(temp_dir.name, "events.db")
+    db_vec = os.path.join(temp_dir.name, "vector.db")
     db_telemetry = os.path.join(temp_dir.name, "telemetry.db")
     
     workspace = "trace_ws"
     WorkspaceRegistry._authorized_workspaces.add(workspace)
     WorkspaceRegistry._authorized_workspaces.add("system_security")
 
-    cfg = SystemConfiguration(infrastructure_mode="real", db_path=db_events, telemetry_db_path=db_telemetry)
+    cfg = SystemConfiguration(infrastructure_mode="real", db_path=db_events, vector_db_path=db_vec, telemetry_db_path=db_telemetry)
     container = DependencyContainer.build_default(config=cfg)
     
     core = container.resolve("CoreEngine")
@@ -74,14 +75,13 @@ def test_swarm_tracing():
     # execute_plan generates a child span for the orchestrator
     
     conn.close()
-    container.resolve("EventStore").close()
-    
     bus = container.resolve("SystemEventBus")
     if hasattr(bus, "_shutdown"):
         bus._shutdown()
         
     
     bus.stop()
+    container.shutdown_resources()
     import gc; gc.collect()
     temp_dir.cleanup()
 

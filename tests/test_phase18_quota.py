@@ -12,8 +12,10 @@ from jarvis.events.exceptions import SecurityPolicyException
 def test_governance_resource_quota():
     temp_dir = tempfile.TemporaryDirectory()
     db_events = os.path.join(temp_dir.name, "events.db")
+    db_vec = os.path.join(temp_dir.name, "vector.db")
+    db_tel = os.path.join(temp_dir.name, "telemetry.db")
     
-    cfg = SystemConfiguration(infrastructure_mode="real", db_path=db_events)
+    cfg = SystemConfiguration(infrastructure_mode="real", db_path=db_events, vector_db_path=db_vec, telemetry_db_path=db_tel)
     container = DependencyContainer.build_default(config=cfg)
     bus = container.resolve("SystemEventBus")
     
@@ -79,11 +81,8 @@ def test_governance_resource_quota():
         workspace_id=workspace
     ))
     
-    store.close()
-    container.resolve("Logger")._shutdown()
-    container.resolve("MetricsEngine")._shutdown()
-    
     bus.stop()
+    container.shutdown_resources()
     import gc; gc.collect()
     temp_dir.cleanup()
 

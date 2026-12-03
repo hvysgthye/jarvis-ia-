@@ -36,6 +36,15 @@ class MemoryEngine:
     def graph(self):
         return self._graph
 
+    def close(self) -> None:
+        """Cierra de forma ordenada las conexiones del provider subyacente (p.ej. PersistentVectorProvider)."""
+        close_fn = getattr(self._provider, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+    def shutdown(self) -> None:
+        self.close()
+
     def _publish_event(self, event_type: str, correlation_id: str, causation_id: Optional[str], payload: Dict[str, Any], workspace_id: str):
         if self._event_bus:
             event = SystemEvent(

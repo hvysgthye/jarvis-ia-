@@ -10,10 +10,11 @@ from typing import Any, Dict, List, Optional
 
 import uvicorn
 
-from jarvis.bootstrap import DependencyContainer, SystemConfiguration, create_api_app
+from jarvis.bootstrap import DependencyContainer, SystemConfiguration
 from jarvis.core.contracts import CoreRequest, CoreStatus
 from jarvis.events.workspace_registry import WorkspaceRegistry
 from jarvis.persistence.backup import BackupManager
+from jarvis.runtime import create_runtime_api_app
 from jarvis.runtime.engine import RuntimeEngine
 from jarvis.security.contracts import Role, UserIdentity
 from jarvis.security.identity import SessionManager
@@ -92,7 +93,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         os.environ.setdefault("JARVIS_HOST", args.host)
     if args.port:
         os.environ.setdefault("JARVIS_PORT", str(args.port))
-    api_app = create_api_app()
+    api_app = create_runtime_api_app()
     uvicorn.run(
         api_app,
         host=args.host,
@@ -192,13 +193,22 @@ def _cmd_backup(args: argparse.Namespace) -> int:
 
 
 def _cmd_token(args: argparse.Namespace) -> int:
+    db_path = args.db_path or os.environ.get("JARVIS_DB_PATH", "data/jarvis.db")
+    if args.token_action == "revoke":
+        sess_mgr = SessionManager(db_path=db_path)
+        sess_mgr.revoke_session(args.token)
+        payload = {"status": "revoked", "db_path": db_path}
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print("revoked")
+        return 0
     if args.token_action != "create":
         print("Acción de token no soportada", file=sys.stderr)
         return 1
     role_enum = Role[args.role.strip().upper()]
     workspaces = [w.strip() for w in (args.workspaces or "").split(",") if w.strip()]
     perms = list(RBACManager.DEFAULT_ROLE_PERMISSIONS.get(role_enum, ["read"]))
-    db_path = args.db_path or os.environ.get("JARVIS_DB_PATH", "jarvis_events.db")
     sess_mgr = SessionManager(db_path=db_path)
     identity = UserIdentity(
         user_id=args.user_id or f"usr_{args.user.strip()}",
@@ -224,7 +234,7 @@ def _cmd_token(args: argparse.Namespace) -> int:
 
 
 def _cmd_workspace(args: argparse.Namespace) -> int:
-    db_path = args.db_path or os.environ.get("JARVIS_DB_PATH", "jarvis_events.db")
+    db_path = args.db_path or os.environ.get("JARVIS_DB_PATH", "data/jarvis.db")
     WorkspaceRegistry.configure_persistence(db_path)
     if args.ws_action == "add":
         ws_id = args.workspace_id.strip()
@@ -294,6 +304,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_tok_create.add_argument("--db-path", default=None)
     p_tok_create.add_argument("--json", action="store_true")
     p_tok_create.set_defaults(func=_cmd_token)
+
+    p_tok_revoke = token_sub.add_parser("revoke", help="Revoca un token Bearer persistido")
+    p_tok_revoke.add_argument("--token", required=True)
+    p_tok_revoke.add_argument("--db-path", default=None)
+    p_tok_revoke.add_argument("--json", action="store_true")
+    p_tok_revoke.set_defaults(func=_cmd_token)
 
     p_ws = sub.add_parser("workspace", help="Administra workspaces autorizados")
     ws_sub = p_ws.add_subparsers(dest="ws_action", required=True)

@@ -911,6 +911,44 @@ def login_access_token(
     return {"access_token": token, "token_type": "bearer"}
 
 
+@app.post("/api/v1/auth/logout")
+def logout_access_token(
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Revoca el token Bearer activo en SessionManager."""
+    token = _extract_bearer_token(authorization)
+    if _is_auth_enabled():
+        if not token:
+            raise HTTPException(
+                status_code=401,
+                detail="Authentication required",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        try:
+            session_mgr = container.resolve("SessionManager")
+        except Exception as exc:  # noqa: BLE001
+            _logger.error("SessionManager unavailable: %s", exc)
+            raise HTTPException(status_code=503, detail="Security service unavailable")
+        identity = session_mgr.validate_session(token)
+        if identity is None:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid or expired token",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        session_mgr.revoke_session(token)
+        return {"status": "revoked"}
+
+    if token:
+        try:
+            session_mgr = container.resolve("SessionManager")
+            session_mgr.revoke_session(token)
+        except Exception as exc:  # noqa: BLE001
+            _logger.debug("SessionManager unavailable during disabled-auth logout: %s", exc)
+    return {"status": "revoked"}
+
+
 @app.post("/api/v1/workspaces", status_code=201)
 def register_authorized_workspace(
     payload: WorkspaceCreatePayload,

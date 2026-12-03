@@ -14,5 +14,9 @@ def create_api_app(config: Optional[SystemConfiguration] = None) -> FastAPI:
     from jarvis.gateway.api import create_gateway_app
 
     if config is None:
-        return create_gateway_app(container_factory=DependencyContainer.build_default)
+        return create_gateway_app(
+            container_factory=lambda: DependencyContainer.build_default(
+                config=SystemConfiguration.from_env()
+            )
+        )
     return create_gateway_app(container_factory=lambda: DependencyContainer.build_default(config=config))

@@ -32,11 +32,14 @@ class PersistentVectorProvider(VectorStorageProvider):
         self._local = threading.local()
         self._lock = threading.RLock()
         self._connections: List[sqlite3.Connection] = []
+        self._closed = False
         self._fts_enabled = True
         self._init_db()
 
     def _get_conn(self) -> sqlite3.Connection:
         with self._lock:
+            if self._closed:
+                raise RuntimeError("PersistentVectorProvider is closed.")
             if not hasattr(self._local, "conn"):
                 conn = sqlite3.connect(self.db_path, isolation_level=None, check_same_thread=False)
                 conn.execute("PRAGMA journal_mode=WAL")
@@ -296,6 +299,7 @@ class PersistentVectorProvider(VectorStorageProvider):
 
     def close(self) -> None:
         with self._lock:
+            self._closed = True
             for conn in self._connections:
                 try:
                     conn.close()

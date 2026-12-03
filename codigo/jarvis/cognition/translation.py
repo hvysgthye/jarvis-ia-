@@ -7,8 +7,8 @@ from jarvis.adapters.contracts import LLMRequest
 class PromptBuilder:
     """Construye LLMRequests deterministas a partir de los contratos del Core."""
     
-    def build_reasoning_request(self, target_goal: str, context_data: Dict[str, Any], allowed_capabilities: List[str]) -> LLMRequest:
-        workspace_id = context_data.get("workspace_id", "UNKNOWN")
+    def build_reasoning_request(self, target_goal: str, context_data: Dict[str, Any], allowed_capabilities: List[str], workspace_id: str = "default") -> LLMRequest:
+        prompt_workspace_id = context_data.get("workspace_id", workspace_id if workspace_id != "default" else "UNKNOWN")
 
         extra_sections = []
         if context_data.get("default_target"):
@@ -28,7 +28,7 @@ class PromptBuilder:
 
         extra_block = ("\n" + "\n".join(extra_sections)) if extra_sections else ""
 
-        prompt = f"""[WORKSPACE_ID:{workspace_id}]
+        prompt = f"""[WORKSPACE_ID:{prompt_workspace_id}]
 Objetivo: {target_goal}
 Contexto: {json.dumps(context_data, default=str)}
 Capabilities Disponibles: {', '.join(allowed_capabilities)}{extra_block}
@@ -42,9 +42,9 @@ Devuelve estrictamente un JSON con este formato:
   "rationale": "string"
 }}
 """
-        return LLMRequest(prompt=prompt, system_instruction="JSON Mode", temperature=0.0)
+        return LLMRequest(prompt=prompt, system_instruction="JSON Mode", temperature=0.0, workspace_id=workspace_id)
 
-    def build_pattern_detection_request(self, experiences_data: List[Dict[str, Any]]) -> LLMRequest:
+    def build_pattern_detection_request(self, experiences_data: List[Dict[str, Any]], workspace_id: str = "default") -> LLMRequest:
         prompt = f"""Analiza estas experiencias y detecta un patron recurrente.
 Experiencias: {json.dumps(experiences_data)}
 
@@ -55,10 +55,10 @@ Devuelve estrictamente JSON:
   "confidence": float
 }}
 """
-        return LLMRequest(prompt=prompt, system_instruction="JSON Mode", temperature=0.0)
+        return LLMRequest(prompt=prompt, system_instruction="JSON Mode", temperature=0.0, workspace_id=workspace_id)
 
 
-    def build_reflection_request(self, mission_id: str, success: bool, execution_steps_count: int, result_data: Optional[Dict[str, Any]] = None) -> LLMRequest:
+    def build_reflection_request(self, mission_id: str, success: bool, execution_steps_count: int, result_data: Optional[Dict[str, Any]] = None, workspace_id: str = "default") -> LLMRequest:
         prompt = f"""Analiza la mision {mission_id}. Success: {success}. Steps: {execution_steps_count}.
 Result: {json.dumps(result_data or {})}
 Devuelve estrictamente JSON:
@@ -69,9 +69,9 @@ Devuelve estrictamente JSON:
   "patterns_identified": ["string"]
 }}
 """
-        return LLMRequest(prompt=prompt, system_instruction="JSON Mode", temperature=0.0)
+        return LLMRequest(prompt=prompt, system_instruction="JSON Mode", temperature=0.0, workspace_id=workspace_id)
         
-    def build_critique_request(self, output_text: str, target_goal: str) -> LLMRequest:
+    def build_critique_request(self, output_text: str, target_goal: str, workspace_id: str = "default") -> LLMRequest:
         prompt = f"""Analiza la salida '{output_text}' para el objetivo '{target_goal}'.
 Devuelve estrictamente JSON:
 {{
@@ -82,7 +82,7 @@ Devuelve estrictamente JSON:
   "critique_notes": ["string"]
 }}
 """
-        return LLMRequest(prompt=prompt, system_instruction="JSON Mode", temperature=0.0)
+        return LLMRequest(prompt=prompt, system_instruction="JSON Mode", temperature=0.0, workspace_id=workspace_id)
 
 class OutputParser:
     """Validador estricto (Fail-Closed) que procesa las respuestas estocasticas de los LLM."""

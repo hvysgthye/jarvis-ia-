@@ -9,7 +9,8 @@ from jarvis.events.contracts import SystemEvent
 from jarvis.events.workspace_registry import WorkspaceRegistry
 
 def create_container(db_path: str, telemetry_path: str) -> DependencyContainer:
-    cfg = SystemConfiguration(infrastructure_mode="real", db_path=db_path, telemetry_db_path=telemetry_path)
+    vec_path = os.path.join(os.path.dirname(os.path.abspath(db_path)), "vector.db")
+    cfg = SystemConfiguration(infrastructure_mode="real", db_path=db_path, vector_db_path=vec_path, telemetry_db_path=telemetry_path)
     return DependencyContainer.build_default(config=cfg)
 
 def create_event(evt_type: str, corr_id: str, payload: Dict[str, Any], workspace: str) -> SystemEvent:
@@ -48,10 +49,8 @@ def test_swarm_recovery():
     store1.append(create_event("AgentVoted", corr_id, {"proposal_id": "p1", "agent_id": "agentB", "in_favor": True}, workspace))
     
     # CRASH (cerramos sin emitir MissionCompleted ni resolver consenso)
-    store1.close()
-    c1.resolve("Logger")._shutdown()
-    c1.resolve("MetricsEngine")._shutdown()
     c1.resolve("SystemEventBus").stop()
+    c1.shutdown_resources()
     del c1
 
     # 2. RECOVERY
@@ -75,11 +74,8 @@ def test_swarm_recovery():
     completed_events = [e for e in all_events if e.event_type == "MissionCompleted"]
     print(f"MissionCompleted emitted? {len(completed_events) > 0}")
 
-    store2.close()
-    c2.resolve("Logger")._shutdown()
-    c2.resolve("MetricsEngine")._shutdown()
-    
     c2.resolve("SystemEventBus").stop()
+    c2.shutdown_resources()
     import gc; gc.collect()
     temp_dir.cleanup()
 

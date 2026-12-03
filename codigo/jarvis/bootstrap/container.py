@@ -153,6 +153,7 @@ class DependencyContainer:
         id_provider = IdentityProvider()
         session_db = cfg.db_path if (cfg.infrastructure_mode == "real" and cfg.db_path) else None
         sess_manager = SessionManager(db_path=session_db)
+        sess_manager.purge_by_source("bootstrap_env")
 
         bootstrap_token = os.environ.get("JARVIS_API_TOKEN", "").strip()
         if bootstrap_token and bootstrap_token != "change-me-strong-bootstrap-token" and len(bootstrap_token) >= 16:

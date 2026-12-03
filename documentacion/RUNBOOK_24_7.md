@@ -1,9 +1,9 @@
 # Runbook Operacional — JARVIS IA
 
 ## 1. Arquitectura de Despliegue y Estado de Verificación
-- **API Backend (`jarvis-api`):** FastAPI + Uvicorn servido sobre `jarvis.bootstrap:create_api_app` (`create_gateway_app` + `DependencyContainer.build_default`), SQLite en modo WAL (`jarvis.db`, `vector.db`, `telemetry.db`), `ModelRouter` (`GeminiAdapter` + fallback `OllamaAdapter`), `SessionManager` con persistencia SQLite por hash SHA-256 y autenticación fail-closed (`JARVIS_AUTH_ENABLED=true`).
-- **Consola Web (`jarvis-web`):** Next.js 14 App Router standalone (`frontend/`) en puerto `3000` conectada al Gateway vía REST + WebSockets (`/api/v1/ws/missions/{id}`) con soporte para flujos **ADR-002** (`Approve`/`Reject`).
-- **Contenedores (`Dockerfile`, `frontend/Dockerfile`, `docker-compose.yml`):** Manifiestos revisados estáticamente y listos para construirse en un entorno con Docker Engine (no verificados en ejecución en este host Windows por ausencia de `docker`).
+- **API Backend (`jarvis-api`):** FastAPI + Uvicorn servido sobre `jarvis.runtime:create_runtime_api_app` (arranca `RuntimeEngine`, valida `ConstitutionValidator`, activa watchdog opcional y carga `SystemConfiguration.from_env()`), SQLite en modo WAL (`jarvis.db`, `vector.db`, `telemetry.db`), `ModelRouter` (`GeminiAdapter` + fallback `OllamaAdapter`), `SessionManager` con SQLite (`auth_sessions`, hash `SHA-256`) y autenticación fail-closed (`JARVIS_AUTH_ENABLED=true`).
+- **Consola Web (`jarvis-web`):** Next.js 14 App Router standalone (`frontend/`) en puerto `3000` conectada al Gateway vía REST + WebSockets (`/api/v1/ws/missions/{id}`), con panel de login/logout, administración de workspaces y soporte para **ADR-002** (`Approve`/`Reject`).
+- **Contenedores (`Dockerfile`, `frontend/Dockerfile`, `docker-compose.yml`):** Manifiestos revisados estáticamente (`pip install --no-deps .` para CLI `jarvis`, rutas `/app/data/*` y `OLLAMA_BASE_URL=http://ollama:11434` en Compose), listos para construirse en un entorno con Docker Engine (no verificados en ejecución en este host Windows por ausencia de `docker`).
 - **Supervisor y Watchdog (`SystemSupervisor`):** Hilo daemon periódico activable vía `JARVIS_WATCHDOG_ENABLED=true` que inspecciona estados y flags en proceso (`GenericComponentHealthChecker`); no realiza sondas I/O activas por subsistema externo más allá de la sonda SQLite de `/readyz`.
 
 ---
@@ -13,15 +13,17 @@ Con autenticación habilitada (valor por defecto en producción), toda ruta prot
 
 1. **Vía Variables de Entorno al Arranque:**
    - `JARVIS_AUTHORIZED_WORKSPACES=default_workspace,ops_ws` autoriza workspaces iniciales.
-   - `JARVIS_API_TOKEN=<secreto>=16+_chars` registra automáticamente una sesión `ADMIN` en `SessionManager`.
+   - `JARVIS_API_TOKEN` (>= 16 caracteres) purga tokens bootstrap previos (`purge_by_source("bootstrap_env")`) y registra una sesión `ADMIN` activa para rotación limpia.
    - `JARVIS_ADMIN_USERNAME` + `JARVIS_ADMIN_PASSWORD` (`>= 8` caracteres) registran un usuario administrador en `CredentialStore` para autenticarse con `POST /api/v1/auth/login` (`{"username": "...", "password": "..."}`).
 2. **Vía CLI Compartiendo la Base SQLite (`JARVIS_DB_PATH`):**
    ```bash
    python -m jarvis workspace add ops_ws --db-path data/jarvis.db --json
    python -m jarvis token create --user operador1 --role OPERATOR --workspaces ops_ws --db-path data/jarvis.db --json
+   python -m jarvis token revoke --token <token> --db-path data/jarvis.db --json
    ```
-3. **Vía API Administrativa (`ADMIN`):**
-   - `POST /api/v1/workspaces` (`{"workspace_id": "nuevo_ws"}`) y `GET /api/v1/workspaces`.
+3. **Vía API (`/api/v1/auth/*`, `/api/v1/workspaces`):**
+   - `POST /api/v1/auth/login` (emite Bearer token) y `POST /api/v1/auth/logout` (revoca token activo).
+   - `POST /api/v1/workspaces` (`{"workspace_id": "nuevo_ws"}`) y `GET /api/v1/workspaces` (rol `ADMIN`).
 
 ---
 

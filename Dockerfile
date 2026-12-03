@@ -19,6 +19,7 @@ COPY requirements.txt pyproject.toml ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY codigo ./codigo
+RUN pip install --no-cache-dir --no-deps .
 
 RUN groupadd --system jarvis && useradd --system --gid jarvis --home-dir /app jarvis \
     && mkdir -p /app/data/backups \
@@ -31,4 +32,4 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)" || exit 1
 
-CMD ["uvicorn", "jarvis.bootstrap:create_api_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "jarvis.runtime:create_runtime_api_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]

@@ -51,10 +51,8 @@ def test_swarm_workspace_isolation():
     store1.append(create_event("AgentProposed", corr_B, {"proposal_id": "pB", "agent_id": "agentB", "content": "Solucion B"}, ws_B))
     store1.append(create_event("AgentVoted", corr_B, {"proposal_id": "pB", "agent_id": "agentCriticB", "in_favor": True}, ws_B))
     
-    store1.close()
-    c1.resolve("Logger")._shutdown()
-    c1.resolve("MetricsEngine")._shutdown()
     c1.resolve("SystemEventBus").stop()
+    c1.shutdown_resources()
     del c1
 
     # 2. RECOVERY A
@@ -71,10 +69,8 @@ def test_swarm_workspace_isolation():
     
     print("A recovers only A events: True")
     
-    c2.resolve("EventStore").close()
-    c2.resolve("Logger")._shutdown()
-    c2.resolve("MetricsEngine")._shutdown()
     c2.resolve("SystemEventBus").stop()
+    c2.shutdown_resources()
     
     # 3. RECOVERY B
     c3 = create_container(db_events, db_telemetry)
@@ -90,17 +86,15 @@ def test_swarm_workspace_isolation():
     
     print("B recovers only B events: True")
 
-    c3.resolve("EventStore").close()
-    c3.resolve("Logger")._shutdown()
-    c3.resolve("MetricsEngine")._shutdown()
-    
     c3.resolve("SystemEventBus").stop()
+    c3.shutdown_resources()
     import gc; gc.collect()
     temp_dir.cleanup()
 
 
 def create_container(db_path: str, telemetry_path: str) -> DependencyContainer:
-    cfg = SystemConfiguration(infrastructure_mode="real", db_path=db_path, telemetry_db_path=telemetry_path)
+    vec_path = os.path.join(os.path.dirname(os.path.abspath(db_path)), "vector.db")
+    cfg = SystemConfiguration(infrastructure_mode="real", db_path=db_path, vector_db_path=vec_path, telemetry_db_path=telemetry_path)
     return DependencyContainer.build_default(config=cfg)
 
 if __name__ == "__main__":

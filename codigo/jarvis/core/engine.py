@@ -50,7 +50,7 @@ class CoreEngine(EventSubscriber):
             req = CoreRequest(
                 request_id=event.correlation_id,
                 channel_id="api",
-                user_id="api_user",
+                user_id=(event.metadata or {}).get("user_id") or "api_user",
                 workspace_id=event.workspace_id,
                 message=intent,
                 metadata=payload.get("metadata", {}),
@@ -245,7 +245,7 @@ class CoreEngine(EventSubscriber):
                     timestamp=timestamp_now,
                 )
 
-            self._publish_event("MissionCompleted", correlation_id=req_id, causation_id=current_causation, payload={"execution_id": result.execution_id}, workspace_id=request.workspace_id)
+            self._publish_event("MissionCompleted", correlation_id=req_id, causation_id=current_causation, payload={"execution_id": result.execution_id, "text_output": result.output_text}, workspace_id=request.workspace_id)
             return CoreResponse(
                 request_id=req_id,
                 status=CoreStatus.SUCCESS,
@@ -506,7 +506,7 @@ class CoreEngine(EventSubscriber):
                 "MissionCompleted",
                 correlation_id=mission_id,
                 causation_id=current_causation,
-                payload={"execution_id": result.execution_id, "confirmed": True},
+                payload={"execution_id": result.execution_id, "confirmed": True, "text_output": result.output_text},
                 workspace_id=ws_id,
             )
             return CoreResponse(

@@ -6,8 +6,8 @@ Plataforma cognitiva autónoma multi-tenant *event-driven* con arquitectura hexa
 
 ## Estado y Alcance Verificado
 
-- **Estado:** **PREPRODUCCIÓN (`85.64 / 100`)** — Ver detalle completo por dimensión en [AUDITORIA_FORENSE_JARVIS_IA.md](file:///C:/Users/susig/.gemini/antigravity/worktrees/JARVIS%20IA/jarvis_forensic_audit/AUDITORIA_FORENSE_JARVIS_IA.md).
-- **Verificado localmente con pruebas automáticas:** Suite completa (`415 passed`, `87.82%` cobertura), seguridad fail-closed (`JARVIS_AUTH_ENABLED=true`, `22 passed`), benchmark concurrente de `1,000` misiones (`8.91s`), bootstrap real de workspaces/tokens vía CLI y `/api/v1/auth/login`, respaldos SQLite WAL, watchdog y compilación `tsc --noEmit` + `next build` standalone de `frontend/`.
+- **Estado:** **PREPRODUCCIÓN (`87.57 / 100`)** — Ver detalle completo por dimensión en [AUDITORIA_FORENSE_JARVIS_IA.md](file:///C:/Users/susig/.gemini/antigravity/worktrees/JARVIS%20IA/jarvis_forensic_audit/AUDITORIA_FORENSE_JARVIS_IA.md#L1145-L1198).
+- **Verificado localmente con pruebas automáticas:** Suite completa (`418 passed`, `87.91%` cobertura), seguridad/auth fail-closed (`JARVIS_AUTH_ENABLED=true`, `25 passed`), benchmark concurrente de `1,000` misiones (`9.20s`), arranque real `create_runtime_api_app()` desde `.env` con watchdog activo, rotación/revocación/logout de tokens SQLite, login y gestión de workspaces en UI Next.js (`tsc --noEmit` + `next build` standalone `exit 0`), respaldos SQLite WAL y `0` residuales `.db*`.
 - **Pendiente fuera de este entorno:** Construcción/ejecución real de `Dockerfile` y `docker-compose.yml` (Docker Engine no instalado en este host Windows) y pruebas continuas en vivo contra APIs externas Gemini/Ollama (validadas mediante `httpx.MockTransport`).
 
 ---
@@ -33,13 +33,14 @@ Variables principales en `.env` (todas leídas directamente por el código):
 # Bootstrap de workspace y token Bearer persistido en SQLite compartida
 python -m jarvis workspace add ws_demo --db-path data/jarvis.db --json
 python -m jarvis token create --user ops --role OPERATOR --workspaces ws_demo --db-path data/jarvis.db --json
+python -m jarvis token revoke --token <token> --db-path data/jarvis.db --json
 
 # Estado de salud, misiones y chat
 python -m jarvis health --json
 python -m jarvis mission --workspace ws_demo --intent "Resume los eventos recientes" --db-path data/jarvis.db --json
 python -m jarvis chat --workspace ws_demo --once "Hola turno 1" --db-path data/jarvis.db
 
-# API FastAPI + WebSockets y respaldos SQLite
+# API FastAPI + WebSockets (RuntimeEngine + from_env) y respaldos SQLite
 python -m jarvis serve --host 127.0.0.1 --port 8000
 python -m jarvis backup --db-path data/jarvis.db --out-dir data/backups --max-backups 7
 ```

@@ -110,7 +110,7 @@ class Orchestrator:
 
                 # 1. Reasoning
                 target_val = context.session_metadata.get("target") or plan.assigned_target
-                reasoning_context = {"target": target_val, "step": current_step}
+                reasoning_context = {"target": target_val, "step": current_step, "workspace_id": context.workspace_id}
                     
                 reasoning_plan = cognitive_engine.reasoning.execute_reasoning_pipeline(
                     target_goal=plan.intent.intent_type.name,
@@ -188,7 +188,8 @@ class Orchestrator:
 
                 # 3. Reflection
                 reflection_context = {
-                    "allow_retry": context.session_metadata.get("allow_retry", False)
+                    "allow_retry": context.session_metadata.get("allow_retry", False),
+                    "workspace_id": context.workspace_id,
                 }
                 
                 reflection_report = cognitive_engine.reflection.generate_reflection(

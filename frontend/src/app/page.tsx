@@ -6,11 +6,15 @@ import {
   fetchMissions,
   fetchReadiness,
   fetchSystemStatus,
+  fetchWorkspaces,
   JarvisConnectionConfig,
+  loginWithCredentials,
+  logoutSession,
   MissionEventFrame,
   MissionSummary,
   openMissionWebSocket,
   ReadinessResponse,
+  registerWorkspace,
   submitMission,
   SystemStatusResponse,
 } from "@/lib/jarvisApi";
@@ -40,6 +44,13 @@ export default function JarvisConsolePage() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState<boolean>(false);
   const [confirmReason, setConfirmReason] = useState<string>("");
+  const [adminOpen, setAdminOpen] = useState<boolean>(true);
+  const [authUsername, setAuthUsername] = useState<string>("");
+  const [authPassword, setAuthPassword] = useState<string>("");
+  const [authBusy, setAuthBusy] = useState<boolean>(false);
+  const [workspaces, setWorkspaces] = useState<string[]>([]);
+  const [newWorkspaceId, setNewWorkspaceId] = useState<string>("");
+  const [adminNotice, setAdminNotice] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
 
@@ -138,6 +149,87 @@ export default function JarvisConsolePage() {
     }
   }
 
+  function switchWorkspace(nextWorkspaceId: string) {
+    const target = nextWorkspaceId.trim();
+    if (!target) return;
+    setConfig((c) => ({ ...c, workspaceId: target }));
+    setSelectedMissionId(null);
+    setEvents([]);
+    setAdminNotice(`Workspace activo: ${target}`);
+  }
+
+  async function handleLogin(e: React.FormEvent) {
+    e.preventDefault();
+    if (!authUsername.trim() || !authPassword) return;
+    setAuthBusy(true);
+    setErrorMsg(null);
+    setAdminNotice(null);
+    try {
+      const res = await loginWithCredentials(config.apiUrl, authUsername, authPassword);
+      setConfig((c) => ({ ...c, bearerToken: res.access_token }));
+      setAuthPassword("");
+      setAdminNotice(`Sesión iniciada (${res.token_type}).`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Error de autenticación");
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleLogout() {
+    setAuthBusy(true);
+    setErrorMsg(null);
+    setAdminNotice(null);
+    try {
+      const res = await logoutSession(config);
+      setAdminNotice(`Sesión cerrada (${res.status}).`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Error al cerrar sesión");
+    } finally {
+      setConfig((c) => ({ ...c, bearerToken: "" }));
+      setWorkspaces([]);
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleFetchWorkspaces() {
+    if (!config.bearerToken.trim()) return;
+    setAuthBusy(true);
+    setErrorMsg(null);
+    setAdminNotice(null);
+    try {
+      const list = await fetchWorkspaces(config);
+      setWorkspaces(list);
+      setAdminNotice(`Workspaces autorizados: ${list.length}`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "No autorizado para listar workspaces");
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleRegisterWorkspace(e: React.FormEvent) {
+    e.preventDefault();
+    const wsId = newWorkspaceId.trim();
+    if (!wsId || !config.bearerToken.trim()) return;
+    setAuthBusy(true);
+    setErrorMsg(null);
+    setAdminNotice(null);
+    try {
+      const res = await registerWorkspace(config, wsId);
+      setWorkspaces((prev) => (prev.includes(res.workspace_id) ? prev : [...prev, res.workspace_id]));
+      switchWorkspace(res.workspace_id);
+      setNewWorkspaceId("");
+      setAdminNotice(`Workspace "${res.workspace_id}" (${res.status}).`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "No se pudo registrar el workspace");
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  const hasToken = config.bearerToken.trim().length > 0;
+
   const activeMission = missions.find((m) => m.mission_id === selectedMissionId) || null;
   const awaitingConfirmation =
     activeMission?.status === "AWAITING_CONFIRMATION" ||
@@ -162,6 +254,9 @@ export default function JarvisConsolePage() {
               {p.role}: {p.name} ({p.model || "default"})
             </span>
           ))}
+          <button type="button" className="btn-secondary" onClick={() => setAdminOpen((v) => !v)}>
+            {adminOpen ? "Ocultar Auth / Workspaces" : "Auth & Workspaces"}
+          </button>
           <button type="button" className="btn-secondary" onClick={() => void refreshAll()}>
             Sincronizar
           </button>
@@ -205,6 +300,101 @@ export default function JarvisConsolePage() {
         </div>
       </section>
 
+      {adminOpen && (
+        <section className="card" aria-label="Administración de autenticación y workspaces">
+          <div className="mission-meta">
+            <h2>Operador Auth &amp; Workspaces</h2>
+            <div className="row">
+              <span className={hasToken ? "pill ok" : "pill warn"}>
+                {hasToken ? "Sesión Bearer Activa" : "Sin Token Activo"}
+              </span>
+              {adminNotice && <span className="mono">{adminNotice}</span>}
+            </div>
+          </div>
+
+          <div className="config-bar">
+            <form onSubmit={handleLogin} className="field">
+              <label htmlFor="auth-username">Autenticación Operador</label>
+              <div className="row">
+                <input
+                  id="auth-username"
+                  placeholder="Usuario"
+                  value={authUsername}
+                  onChange={(e) => setAuthUsername(e.target.value)}
+                />
+                <input
+                  id="auth-password"
+                  type="password"
+                  placeholder="Contraseña"
+                  value={authPassword}
+                  onChange={(e) => setAuthPassword(e.target.value)}
+                />
+                <button
+                  type="submit"
+                  className="btn-primary"
+                  disabled={authBusy || !authUsername.trim() || !authPassword}
+                >
+                  {authBusy ? "Procesando..." : "Iniciar sesión"}
+                </button>
+                {hasToken && (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={authBusy}
+                    onClick={() => void handleLogout()}
+                  >
+                    Cerrar sesión
+                  </button>
+                )}
+              </div>
+            </form>
+
+            <form onSubmit={handleRegisterWorkspace} className="field">
+              <label htmlFor="new-workspace-id">Administración Workspaces (Admin)</label>
+              <div className="row">
+                <input
+                  id="new-workspace-id"
+                  placeholder="nuevo_workspace_id"
+                  value={newWorkspaceId}
+                  onChange={(e) => setNewWorkspaceId(e.target.value)}
+                />
+                <button
+                  type="submit"
+                  className="btn-primary"
+                  disabled={authBusy || !hasToken || !newWorkspaceId.trim()}
+                >
+                  Registrar Workspace
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={authBusy || !hasToken}
+                  onClick={() => void handleFetchWorkspaces()}
+                >
+                  Listar Workspaces
+                </button>
+              </div>
+            </form>
+          </div>
+
+          {workspaces.length > 0 && (
+            <div className="row" aria-label="Workspaces autorizados">
+              <span className="mono">Workspaces:</span>
+              {workspaces.map((ws) => (
+                <button
+                  key={ws}
+                  type="button"
+                  className={ws === config.workspaceId ? "btn-primary" : "btn-secondary"}
+                  onClick={() => switchWorkspace(ws)}
+                >
+                  {ws}
+                </button>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
       {errorMsg && (
         <div className="adr002-banner" role="alert">
           <strong>Aviso operacional:</strong> {errorMsg}
@@ -238,20 +428,28 @@ export default function JarvisConsolePage() {
             {missions.length === 0 ? (
               <p className="mono">Sin misiones registradas en {config.workspaceId}.</p>
             ) : (
-              missions.map((m) => (
-                <button
-                  key={m.mission_id}
-                  type="button"
-                  onClick={() => setSelectedMissionId(m.mission_id)}
-                  className={`mission-item ${selectedMissionId === m.mission_id ? "active" : ""}`}
-                >
-                  <div className="mission-meta">
-                    <span className="mono">{m.mission_id.slice(0, 18)}</span>
-                    <span className={badgeClass(m.status)}>{m.status}</span>
-                  </div>
-                  <div>{m.intent || "(sin intención textual)"}</div>
-                </button>
-              ))
+              missions.map((m) => {
+                const outputPreview = m.last_output?.trim();
+                return (
+                  <button
+                    key={m.mission_id}
+                    type="button"
+                    onClick={() => setSelectedMissionId(m.mission_id)}
+                    className={`mission-item ${selectedMissionId === m.mission_id ? "active" : ""}`}
+                  >
+                    <div className="mission-meta">
+                      <span className="mono">{m.mission_id.slice(0, 18)}</span>
+                      <span className={badgeClass(m.status)}>{m.status}</span>
+                    </div>
+                    <div>{m.intent || "(sin intención textual)"}</div>
+                    {outputPreview && (
+                      <div className="mono" style={{ color: "var(--muted)", fontSize: "0.75rem" }}>
+                        {outputPreview.length > 100 ? `${outputPreview.slice(0, 100)}...` : outputPreview}
+                      </div>
+                    )}
+                  </button>
+                );
+              })
             )}
           </div>
         </aside>

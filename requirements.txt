@@ -4,3 +4,4 @@ starlette>=0.47.2,<0.49.0
 httpx>=0.27.2
 cryptography>=42.0.0
 uvicorn>=0.30.5
+websockets>=12.0

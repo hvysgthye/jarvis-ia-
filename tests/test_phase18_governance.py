@@ -12,8 +12,10 @@ from jarvis.events.exceptions import SecurityPolicyException
 def test_governance_workspace_boundary():
     temp_dir = tempfile.TemporaryDirectory()
     db_events = os.path.join(temp_dir.name, "events.db")
+    db_vec = os.path.join(temp_dir.name, "vector.db")
+    db_tel = os.path.join(temp_dir.name, "telemetry.db")
     
-    cfg = SystemConfiguration(infrastructure_mode="real", db_path=db_events)
+    cfg = SystemConfiguration(infrastructure_mode="real", db_path=db_events, vector_db_path=db_vec, telemetry_db_path=db_tel)
     container = DependencyContainer.build_default(config=cfg)
     
     bus = container.resolve("SystemEventBus")
@@ -71,10 +73,8 @@ def test_governance_workspace_boundary():
     assert alerts[0].correlation_id == "corr_1"
     assert alerts[0].causation_id == "evt_123"
     
-    store.close()
-    container.resolve("Logger")._shutdown()
-    container.resolve("MetricsEngine")._shutdown()
     bus.stop()
+    container.shutdown_resources()
     import gc; gc.collect()
     temp_dir.cleanup()
 
@@ -82,8 +82,10 @@ def test_governance_workspace_boundary():
 def test_governance_forbidden_tool():
     temp_dir = tempfile.TemporaryDirectory()
     db_events = os.path.join(temp_dir.name, "events.db")
+    db_vec = os.path.join(temp_dir.name, "vector.db")
+    db_tel = os.path.join(temp_dir.name, "telemetry.db")
     
-    cfg = SystemConfiguration(infrastructure_mode="real", db_path=db_events)
+    cfg = SystemConfiguration(infrastructure_mode="real", db_path=db_events, vector_db_path=db_vec, telemetry_db_path=db_tel)
     container = DependencyContainer.build_default(config=cfg)
     
     bus = container.resolve("SystemEventBus")
@@ -117,10 +119,8 @@ def test_governance_forbidden_tool():
     assert alerts[0].event_type == "SecurityAlert"
     assert alerts[0].payload["blocked_event"] == "AgentTaskDispatched"
     
-    store.close()
-    container.resolve("Logger")._shutdown()
-    container.resolve("MetricsEngine")._shutdown()
     bus.stop()
+    container.shutdown_resources()
     import gc; gc.collect()
     temp_dir.cleanup()
 

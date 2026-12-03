@@ -46,6 +46,20 @@ export interface SystemStatusResponse {
   mcp_tools: string[];
 }
 
+export interface LoginResponse {
+  access_token: string;
+  token_type: string;
+}
+
+export interface LogoutResponse {
+  status: string;
+}
+
+export interface WorkspaceRegisterResponse {
+  workspace_id: string;
+  status: string;
+}
+
 export interface MissionEventFrame {
   event_id: string;
   event_type: string;
@@ -53,6 +67,15 @@ export interface MissionEventFrame {
   timestamp: number;
   workspace_id: string;
   payload: Record<string, unknown>;
+}
+
+async function readJsonOrThrow<T>(resp: Response): Promise<T> {
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    const detail = (data as { detail?: unknown }).detail;
+    throw new Error(typeof detail === "string" ? detail : `HTTP ${resp.status}`);
+  }
+  return data as T;
 }
 
 function buildHeaders(cfg: JarvisConnectionConfig, extra?: Record<string, string>): Record<string, string> {
@@ -143,6 +166,48 @@ export async function confirmMission(
     throw new Error(typeof err.detail === "string" ? err.detail : `HTTP ${resp.status}`);
   }
   return (await resp.json()) as { status: string; mission_id: string; text_output?: string };
+}
+
+export async function loginWithCredentials(
+  apiUrl: string,
+  username: string,
+  password: string
+): Promise<LoginResponse> {
+  const resp = await fetch(`${normalizeBaseUrl(apiUrl)}/api/v1/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username: username.trim(), password }),
+  });
+  return readJsonOrThrow<LoginResponse>(resp);
+}
+
+export async function logoutSession(cfg: JarvisConnectionConfig): Promise<LogoutResponse> {
+  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/auth/logout`, {
+    method: "POST",
+    headers: buildHeaders(cfg),
+  });
+  return readJsonOrThrow<LogoutResponse>(resp);
+}
+
+export async function fetchWorkspaces(cfg: JarvisConnectionConfig): Promise<string[]> {
+  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/workspaces`, {
+    headers: buildHeaders(cfg),
+    cache: "no-store",
+  });
+  const body = await readJsonOrThrow<{ workspaces?: string[] }>(resp);
+  return body.workspaces ?? [];
+}
+
+export async function registerWorkspace(
+  cfg: JarvisConnectionConfig,
+  workspaceId: string
+): Promise<WorkspaceRegisterResponse> {
+  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/workspaces`, {
+    method: "POST",
+    headers: buildHeaders(cfg),
+    body: JSON.stringify({ workspace_id: workspaceId.trim() }),
+  });
+  return readJsonOrThrow<WorkspaceRegisterResponse>(resp);
 }
 
 export function openMissionWebSocket(

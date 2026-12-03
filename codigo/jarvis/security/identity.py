@@ -255,6 +255,17 @@ class SessionManager:
         if not token:
             return None
         now = time.time()
+        if self._db_path:
+            persisted = self._load_persisted_token(token, now)
+            if persisted is None:
+                with self._lock:
+                    self._sessions.pop(token, None)
+                return None
+            identity, expires_at = persisted
+            with self._lock:
+                self._sessions[token] = (identity, expires_at)
+            return identity
+
         with self._lock:
             entry = self._sessions.get(token)
             if entry is not None:
@@ -263,13 +274,7 @@ class SessionManager:
                     self._sessions.pop(token, None)
                 else:
                     return identity
-        persisted = self._load_persisted_token(token, now)
-        if persisted is None:
-            return None
-        identity, expires_at = persisted
-        with self._lock:
-            self._sessions[token] = (identity, expires_at)
-        return identity
+        return None
 
     def revoke_session(self, token: str) -> None:
         with self._lock:
@@ -280,9 +285,63 @@ class SessionManager:
         now = time.time()
         with self._lock:
             expired_tokens = [tok for tok, (_, exp) in self._sessions.items() if now > exp]
+            ram_expired_hashes = {self._hash_token(tok) for tok in expired_tokens}
             for tok in expired_tokens:
                 self._sessions.pop(tok, None)
-            return len(expired_tokens)
+        cleaned = len(expired_tokens)
+        if self._db_path:
+            conn = sqlite3.connect(self._db_path, timeout=5.0)
+            try:
+                rows = conn.execute(
+                    "SELECT token_hash FROM auth_sessions WHERE expires_at < ?",
+                    (now,),
+                ).fetchall()
+                conn.execute("DELETE FROM auth_sessions WHERE expires_at < ?", (now,))
+                conn.commit()
+                for (token_hash,) in rows:
+                    if token_hash not in ram_expired_hashes:
+                        cleaned += 1
+            finally:
+                conn.close()
+        return cleaned
+
+    def purge_by_source(self, source: str) -> int:
+        with self._lock:
+            matching_tokens = [
+                tok
+                for tok, (identity, _) in self._sessions.items()
+                if (identity.metadata or {}).get("source") == source
+            ]
+            ram_purged_hashes = {self._hash_token(tok) for tok in matching_tokens}
+            for tok in matching_tokens:
+                self._sessions.pop(tok, None)
+        purged = len(matching_tokens)
+        if self._db_path:
+            conn = sqlite3.connect(self._db_path, timeout=5.0)
+            try:
+                rows = conn.execute(
+                    "SELECT token_hash, metadata_json FROM auth_sessions"
+                ).fetchall()
+                to_delete = []
+                for token_hash, metadata_json in rows:
+                    try:
+                        meta = json.loads(metadata_json)
+                    except (TypeError, ValueError):
+                        meta = {}
+                    if isinstance(meta, dict) and meta.get("source") == source:
+                        to_delete.append(token_hash)
+                if to_delete:
+                    conn.executemany(
+                        "DELETE FROM auth_sessions WHERE token_hash = ?",
+                        [(h,) for h in to_delete],
+                    )
+                    conn.commit()
+                    for token_hash in to_delete:
+                        if token_hash not in ram_purged_hashes:
+                            purged += 1
+            finally:
+                conn.close()
+        return purged
 
 
 class AuthenticationManager:

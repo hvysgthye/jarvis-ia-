@@ -98,10 +98,12 @@ class ReasoningEngine:
                 seen.add(cap)
                 allowed_caps.append(cap)
 
+        ws_id = str(context_data.get("workspace_id") or "default")
         req = self._prompt_builder.build_reasoning_request(
             target_goal=target_goal,
             context_data=context_data,
-            allowed_capabilities=allowed_caps
+            allowed_capabilities=allowed_caps,
+            workspace_id=ws_id,
         )
 
         res = self._adapter.generate(req)
