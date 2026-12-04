@@ -5,6 +5,7 @@ Subpaquete oficial de Cliente MCP (Model Context Protocol JSON-RPC 2.0) de JARVI
 from .bridge import MCPRegistry, MCPToolCapabilityBridge
 from .client import MCPClient
 from .contracts import MCPCallResult, MCPResourceSpec, MCPServerConfig, MCPToolSpec
+from .server import JarvisMCPServer
 from .transports import BaseMCPTransport, StdioMCPTransport, StreamableHTTPMCPTransport
 
 __all__ = [
@@ -18,4 +19,5 @@ __all__ = [
     "MCPClient",
     "MCPToolCapabilityBridge",
     "MCPRegistry",
+    "JarvisMCPServer",
 ]

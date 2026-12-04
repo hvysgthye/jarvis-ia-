@@ -139,3 +139,5 @@ frontend/node_modules/
 frontend/.next/
 *.tsbuildinfo
 /data/
+scripts/whatsapp_bridge/node_modules/
+scripts/whatsapp_bridge/auth_info_baileys/

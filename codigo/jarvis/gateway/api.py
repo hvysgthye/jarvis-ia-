@@ -10,6 +10,7 @@ import anyio
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
+import httpx
 from pydantic import BaseModel, Field, field_validator
 from starlette import status
 
@@ -241,6 +242,26 @@ class WorkspaceCreatePayload(BaseModel):
         if not cleaned:
             raise ValueError("workspace_id must not be empty or whitespace")
         return cleaned
+
+
+class WhatsAppPolicyPayload(BaseModel):
+    owner_phone: Optional[str] = Field(default=None, max_length=32)
+    whitelist_phones: Optional[list[str]] = None
+    copilot_default: Optional[bool] = None
+    knowledge_workspace_id: Optional[str] = Field(default=None, max_length=128)
+
+
+class WhatsAppPendingDecisionPayload(BaseModel):
+    approved: bool
+    reason: Optional[str] = Field(default="", max_length=1000)
+    auto_send: bool = True
+
+
+class OmnichannelCheckPayload(BaseModel):
+    drive_folder_id: Optional[str] = Field(default=None, max_length=256)
+    gmail_query: str = Field(default="is:unread", max_length=512)
+    notify_owner: bool = True
+    max_emails: int = Field(default=10, ge=1, le=50)
 
 
 class WebSocketMissionSubscriber(EventSubscriber):
@@ -868,6 +889,35 @@ def get_system_status(
     except Exception:  # noqa: BLE001
         pass
 
+    capabilities_list: list = []
+    try:
+        agent_engine = container.resolve("AgentEngine")
+        cap_reg = getattr(agent_engine, "capability_registry", None)
+        list_caps = getattr(cap_reg, "list_capabilities", None)
+        if callable(list_caps):
+            capabilities_list = sorted(str(c) for c in list_caps())
+    except Exception:  # noqa: BLE001
+        pass
+
+    omnichannel_info: dict = {
+        "whatsapp_configured": False,
+        "pending_count": 0,
+        "copilot_default": True,
+    }
+    try:
+        wa_adapter = container.resolve("WhatsAppChannelAdapter")
+        pol = wa_adapter.get_policy_state()
+        pending_items = wa_adapter.list_pending()
+        omnichannel_info = {
+            "whatsapp_configured": bool(getattr(pol, "owner_phone", "")),
+            "owner_phone": str(getattr(pol, "owner_phone", "")),
+            "whitelist_count": len(getattr(pol, "whitelist_phones", ()) or ()),
+            "pending_count": len(pending_items),
+            "copilot_default": bool(getattr(pol, "copilot_default", True)),
+        }
+    except Exception:  # noqa: BLE001
+        pass
+
     return {
         "status": "ready" if (core_state == "READY" and bus_running) else "degraded",
         "workspace_id": ws_id,
@@ -877,6 +927,8 @@ def get_system_status(
         "skills": skills_list,
         "mcp_servers": mcp_servers,
         "mcp_tools": mcp_tools,
+        "capabilities": capabilities_list,
+        "omnichannel": omnichannel_info,
     }
 
 
@@ -972,3 +1024,199 @@ def list_authorized_workspaces(
     """Lista los workspaces autorizados para administración."""
     _authenticate_permission_token(authorization, "admin", container)
     return {"workspaces": WorkspaceRegistry.list_authorized(include_reserved=False)}
+
+
+def _serialize_wa_policy(policy: Any) -> dict:
+    return {
+        "owner_phone": str(getattr(policy, "owner_phone", "")),
+        "whitelist_phones": [str(p) for p in (getattr(policy, "whitelist_phones", ()) or ())],
+        "copilot_default": bool(getattr(policy, "copilot_default", True)),
+        "knowledge_workspace_id": str(getattr(policy, "knowledge_workspace_id", "default_workspace")),
+    }
+
+
+def _serialize_wa_pending(item: Any) -> dict:
+    return {
+        "item_id": str(getattr(item, "item_id", "")),
+        "kind": str(getattr(item, "kind", "")),
+        "recipient_phone": str(getattr(item, "recipient_phone", "")),
+        "proposed_reply": str(getattr(item, "proposed_reply", "")),
+        "reason": str(getattr(item, "reason", "")),
+        "workspace_id": str(getattr(item, "workspace_id", "")),
+        "user_id": str(getattr(item, "user_id", "")),
+        "mission_id": str(getattr(item, "mission_id", "")),
+        "original_message": str(getattr(item, "original_message", "")),
+        "sender_name": str(getattr(item, "sender_name", "")),
+        "created_at": float(getattr(item, "created_at", 0.0)),
+        "status": str(getattr(item, "status", "PENDING")),
+    }
+
+
+def _serialize_wa_routing(res: Any) -> dict:
+    gw_resp = getattr(res, "gateway_response", None)
+    return {
+        "tier": str(getattr(res, "tier", "")),
+        "sender_phone": str(getattr(res, "sender_phone", "")),
+        "handled_action": str(getattr(res, "handled_action", "")),
+        "reply_to_sender": getattr(res, "reply_to_sender", None),
+        "owner_notification": getattr(res, "owner_notification", None),
+        "pending_item_id": getattr(res, "pending_item_id", None),
+        "sent_via_bridge": bool(getattr(res, "sent_via_bridge", False)),
+        "knowledge_hits": list(getattr(res, "knowledge_hits", ()) or ()),
+        "mission_id": getattr(gw_resp, "mission_id", None) if gw_resp is not None else None,
+        "details": _to_json_safe(getattr(res, "details", {}) or {}),
+    }
+
+
+@app.post("/api/v1/channels/whatsapp/webhook")
+def whatsapp_webhook(
+    payload: dict,
+    auto_send: bool = Query(default=True),
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Recibe eventos entrantes de WhatsApp (Baileys bridge o Meta Cloud API) y los enruta por tier."""
+    ws_id = x_workspace_id.strip()
+    _authenticate_http_request(authorization, ws_id, "execute", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    adapter = container.resolve("WhatsAppChannelAdapter")
+    inbound_requests = adapter.parse_webhook_payload(payload, default_workspace_id=ws_id)
+    results = [
+        _serialize_wa_routing(adapter.process_inbound(req, auto_send=auto_send))
+        for req in inbound_requests
+    ]
+    return {"processed": len(results), "results": results}
+
+
+@app.get("/api/v1/channels/whatsapp/status")
+def get_whatsapp_status(
+    probe_bridge: bool = Query(default=False),
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Retorna política activa, bandeja Copiloto pendiente y estado del puente Baileys / monitor proactivo."""
+    ws_id = x_workspace_id.strip()
+    _authenticate_http_request(authorization, ws_id, "read", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    adapter = container.resolve("WhatsAppChannelAdapter")
+    policy = adapter.get_policy_state()
+    pending = adapter.list_pending()
+
+    proactive_status: dict = {}
+    try:
+        monitor = container.resolve("ProactiveOmnichannelMonitor")
+        proactive_status = _to_json_safe(monitor.get_status() or {})
+    except Exception:  # noqa: BLE001
+        pass
+
+    bridge_url = os.environ.get("JARVIS_WA_BRIDGE_URL", "http://127.0.0.1:8090").rstrip("/")
+    bridge_health: Optional[dict] = None
+    if probe_bridge:
+        try:
+            resp = httpx.get(f"{bridge_url}/health", timeout=0.6)
+            bridge_health = resp.json() if resp.status_code == 200 else {"status": "error", "code": resp.status_code}
+        except Exception as exc:  # noqa: BLE001
+            bridge_health = {"status": "offline", "error": str(exc)}
+
+    return {
+        "workspace_id": ws_id,
+        "policy": _serialize_wa_policy(policy),
+        "pending_count": len(pending),
+        "pending": [_serialize_wa_pending(item) for item in pending],
+        "proactive_monitor": proactive_status,
+        "bridge_url": bridge_url,
+        "bridge_health": bridge_health,
+    }
+
+
+@app.post("/api/v1/channels/whatsapp/policy")
+def update_whatsapp_policy(
+    payload: WhatsAppPolicyPayload,
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Actualiza el número propietario, whitelist y modo copiloto de WhatsApp."""
+    ws_id = x_workspace_id.strip()
+    _authenticate_http_request(authorization, ws_id, "write", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    adapter = container.resolve("WhatsAppChannelAdapter")
+    updated = adapter.update_policy(
+        owner_phone=payload.owner_phone,
+        whitelist_phones=payload.whitelist_phones,
+        copilot_default=payload.copilot_default,
+        knowledge_workspace_id=payload.knowledge_workspace_id,
+    )
+    return {"workspace_id": ws_id, "policy": _serialize_wa_policy(updated)}
+
+
+@app.post("/api/v1/channels/whatsapp/pending/{item_id}/decision")
+def decide_whatsapp_pending(
+    item_id: str,
+    payload: WhatsAppPendingDecisionPayload,
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Aprueba o rechaza un borrador Copiloto / confirmación Core pendiente desde consola."""
+    ws_id = x_workspace_id.strip()
+    _authenticate_http_request(authorization, ws_id, "execute", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    adapter = container.resolve("WhatsAppChannelAdapter")
+    result = adapter.decide_pending(
+        item_id=item_id,
+        approved=payload.approved,
+        reason=payload.reason or "",
+        auto_send=payload.auto_send,
+    )
+    if result is None:
+        raise HTTPException(status_code=404, detail=f"Pending item '{item_id}' not found")
+    return {
+        "workspace_id": ws_id,
+        "decision": _serialize_wa_routing(result),
+        "pending": [_serialize_wa_pending(item) for item in adapter.list_pending()],
+    }
+
+
+@app.post("/api/v1/integrations/omnicanal/check")
+def trigger_omnichannel_check(
+    payload: OmnichannelCheckPayload,
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Dispara bajo demanda un ciclo de supervisión proactiva Gmail + Google Drive + WhatsApp."""
+    ws_id = x_workspace_id.strip()
+    _authenticate_http_request(authorization, ws_id, "execute", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    monitor = container.resolve("ProactiveOmnichannelMonitor")
+    res = monitor.run_cycle(
+        workspace_id=ws_id,
+        drive_folder_id=payload.drive_folder_id,
+        gmail_query=payload.gmail_query,
+        notify_owner=payload.notify_owner,
+        max_emails=payload.max_emails,
+    )
+    return {
+        "workspace_id": ws_id,
+        "checked_at": float(getattr(res, "checked_at", 0.0)),
+        "unread_emails_count": int(getattr(res, "unread_emails_count", 0)),
+        "urgent_emails_count": int(getattr(res, "urgent_emails_count", 0)),
+        "urgent_subjects": list(getattr(res, "urgent_subjects", ()) or ()),
+        "drive_chunks_synced": int(getattr(res, "drive_chunks_synced", 0)),
+        "owner_notified": bool(getattr(res, "owner_notified", False)),
+        "alert_text": str(getattr(res, "alert_text", "")),
+        "errors": list(getattr(res, "errors", ()) or ()),
+    }

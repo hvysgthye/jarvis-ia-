@@ -130,12 +130,23 @@ class AgentExecutor:
                         (request.parameters or {}).get("user_confirmed")
                         or (request.execution_context.security_policies or {}).get("user_confirmed")
                     )
-                    if getattr(capability, "requires_confirmation", False) and not is_user_confirmed:
+                    conf_fn = getattr(capability, "confirmation_required", None)
+                    needs_confirmation = (
+                        bool(conf_fn(request))
+                        if callable(conf_fn)
+                        else bool(getattr(capability, "requires_confirmation", False))
+                    )
+                    if needs_confirmation and not is_user_confirmed:
                         raise AgentPolicyViolation(
                             f"La capacidad '{capability.capability_name}' requiere autorización previa del usuario (ADR-002).",
                             details={"capability_name": capability.capability_name},
                         )
-                    default_sbx_timeout = 90.0 if getattr(capability, "adapter", None) is not None else 5.0
+                    is_extended = bool(
+                        getattr(capability, "adapter", None) is not None
+                        or capability.capability_name.startswith(("skill:", "mcp:"))
+                        or capability.capability_name in ("GMAIL_CAPABILITY", "GDRIVE_CAPABILITY", "WHATSAPP_CAPABILITY")
+                    )
+                    default_sbx_timeout = 90.0 if is_extended else 5.0
                     raw_sbx_timeout = os.environ.get("JARVIS_CAPABILITY_TIMEOUT", "").strip()
                     sbx_timeout = float(raw_sbx_timeout) if raw_sbx_timeout else default_sbx_timeout
                     sandbox = CapabilitySandbox(timeout_seconds=sbx_timeout)

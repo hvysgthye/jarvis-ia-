@@ -3,20 +3,26 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   confirmMission,
+  decideWhatsAppPending,
   fetchMissions,
   fetchReadiness,
   fetchSystemStatus,
+  fetchWhatsAppStatus,
   fetchWorkspaces,
   JarvisConnectionConfig,
   loginWithCredentials,
   logoutSession,
   MissionEventFrame,
   MissionSummary,
+  OmnichannelCheckResponse,
   openMissionWebSocket,
   ReadinessResponse,
   registerWorkspace,
+  runOmnichannelCheck,
   submitMission,
   SystemStatusResponse,
+  updateWhatsAppPolicy,
+  WhatsAppStatusResponse,
 } from "@/lib/jarvisApi";
 
 const DEFAULT_API_URL = process.env.NEXT_PUBLIC_JARVIS_API_URL || "http://127.0.0.1:8000";
@@ -45,6 +51,16 @@ export default function JarvisConsolePage() {
   const [busy, setBusy] = useState<boolean>(false);
   const [confirmReason, setConfirmReason] = useState<string>("");
   const [adminOpen, setAdminOpen] = useState<boolean>(true);
+  const [targetCapability, setTargetCapability] = useState<string>("");
+  const [omnichannelOpen, setOmnichannelOpen] = useState<boolean>(false);
+  const [waStatus, setWaStatus] = useState<WhatsAppStatusResponse | null>(null);
+  const [waOwnerInput, setWaOwnerInput] = useState<string>("");
+  const [waWhitelistInput, setWaWhitelistInput] = useState<string>("");
+  const [waCopilotDefault, setWaCopilotDefault] = useState<boolean>(true);
+  const [waDriveFolderInput, setWaDriveFolderInput] = useState<string>("");
+  const [omnichannelCheckResult, setOmnichannelCheckResult] = useState<OmnichannelCheckResponse | null>(null);
+  const [omnichannelBusy, setOmnichannelBusy] = useState<boolean>(false);
+  const [omnichannelNotice, setOmnichannelNotice] = useState<string | null>(null);
   const [authUsername, setAuthUsername] = useState<string>("");
   const [authPassword, setAuthPassword] = useState<string>("");
   const [authBusy, setAuthBusy] = useState<boolean>(false);
@@ -124,7 +140,12 @@ export default function JarvisConsolePage() {
     setBusy(true);
     setErrorMsg(null);
     try {
-      const res = await submitMission(config, intent.trim(), sessionId);
+      const res = await submitMission(
+        config,
+        intent.trim(),
+        sessionId,
+        targetCapability || undefined
+      );
       setIntent("");
       setSelectedMissionId(res.correlation_id);
       await refreshAll();
@@ -132,6 +153,94 @@ export default function JarvisConsolePage() {
       setErrorMsg(err instanceof Error ? err.message : "Fallo al enviar misión");
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleLoadOmnichannel(probeBridge = false) {
+    setOmnichannelBusy(true);
+    setOmnichannelNotice(null);
+    try {
+      const status = await fetchWhatsAppStatus(config, probeBridge);
+      setWaStatus(status);
+      setWaOwnerInput(status.policy.owner_phone || "");
+      setWaWhitelistInput((status.policy.whitelist_phones || []).join(", "));
+      setWaCopilotDefault(Boolean(status.policy.copilot_default));
+    } catch (err) {
+      setOmnichannelNotice(err instanceof Error ? err.message : "Error cargando estado omnicanal");
+    } finally {
+      setOmnichannelBusy(false);
+    }
+  }
+
+  async function handleSaveWhatsAppPolicy(e: React.FormEvent) {
+    e.preventDefault();
+    setOmnichannelBusy(true);
+    setOmnichannelNotice(null);
+    try {
+      const whitelist = waWhitelistInput
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await updateWhatsAppPolicy(config, {
+        owner_phone: waOwnerInput.trim(),
+        whitelist_phones: whitelist,
+        copilot_default: waCopilotDefault,
+        knowledge_workspace_id: config.workspaceId.trim() || "default_workspace",
+      });
+      setWaStatus((prev) => (prev ? { ...prev, policy: res.policy } : prev));
+      setOmnichannelNotice("Política de WhatsApp actualizada.");
+      await refreshAll();
+    } catch (err) {
+      setOmnichannelNotice(err instanceof Error ? err.message : "Error actualizando política WhatsApp");
+    } finally {
+      setOmnichannelBusy(false);
+    }
+  }
+
+  async function handleDecideWaPending(itemId: string, approved: boolean) {
+    setOmnichannelBusy(true);
+    setOmnichannelNotice(null);
+    try {
+      const res = await decideWhatsAppPending(
+        config,
+        itemId,
+        approved,
+        approved ? "Aprobado desde consola" : "Rechazado desde consola",
+        true
+      );
+      setWaStatus((prev) =>
+        prev ? { ...prev, pending: res.pending, pending_count: res.pending.length } : prev
+      );
+      setOmnichannelNotice(
+        approved ? `Ticket ${itemId} aprobado.` : `Ticket ${itemId} rechazado.`
+      );
+      await refreshAll();
+    } catch (err) {
+      setOmnichannelNotice(err instanceof Error ? err.message : "Error procesando ticket Copiloto");
+    } finally {
+      setOmnichannelBusy(false);
+    }
+  }
+
+  async function handleRunOmnichannelCheck() {
+    setOmnichannelBusy(true);
+    setOmnichannelNotice(null);
+    try {
+      const result = await runOmnichannelCheck(config, {
+        drive_folder_id: waDriveFolderInput.trim() || undefined,
+        gmail_query: "is:unread",
+        notify_owner: true,
+        max_emails: 10,
+      });
+      setOmnichannelCheckResult(result);
+      setOmnichannelNotice(
+        `Ciclo ejecutado: ${result.unread_emails_count} correos, ${result.drive_chunks_synced} chunks Drive.`
+      );
+      await handleLoadOmnichannel(false);
+    } catch (err) {
+      setOmnichannelNotice(err instanceof Error ? err.message : "Error en monitor proactivo");
+    } finally {
+      setOmnichannelBusy(false);
     }
   }
 
@@ -263,6 +372,37 @@ export default function JarvisConsolePage() {
       ? latestFailedEvent.payload.message.trim()
       : "");
 
+  const skillOptions = Array.from(
+    new Set([
+      ...(systemStatus?.skills ?? []).map((s) => `skill:${s}`),
+      ...(systemStatus?.capabilities ?? []).filter((c) => c.startsWith("skill:")),
+    ])
+  ).sort();
+  const mcpOptions = Array.from(
+    new Set([
+      ...(systemStatus?.mcp_tools ?? []).map((t) => `mcp:${t}`),
+      ...(systemStatus?.capabilities ?? []).filter((c) => c.startsWith("mcp:")),
+    ])
+  ).sort();
+  const omnichannelOptions = (systemStatus?.capabilities ?? [])
+    .filter(
+      (c) =>
+        c.includes("GMAIL") ||
+        c.includes("GDRIVE") ||
+        c.includes("WHATSAPP")
+    )
+    .sort();
+  const coreOptions = (systemStatus?.capabilities ?? [])
+    .filter(
+      (c) =>
+        !c.startsWith("skill:") &&
+        !c.startsWith("mcp:") &&
+        !c.includes("GMAIL") &&
+        !c.includes("GDRIVE") &&
+        !c.includes("WHATSAPP")
+    )
+    .sort();
+
   return (
     <main className="shell">
       <header className="topbar">
@@ -281,6 +421,19 @@ export default function JarvisConsolePage() {
           ))}
           <button type="button" className="btn-secondary" onClick={() => setAdminOpen((v) => !v)}>
             {adminOpen ? "Ocultar Auth / Workspaces" : "Auth & Workspaces"}
+          </button>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => {
+              const next = !omnichannelOpen;
+              setOmnichannelOpen(next);
+              if (next) void handleLoadOmnichannel(true);
+            }}
+          >
+            {omnichannelOpen
+              ? "Ocultar Omnicanal"
+              : `Omnicanal & Copiloto (${systemStatus?.omnichannel?.pending_count ?? 0})`}
           </button>
           <button type="button" className="btn-secondary" onClick={() => void refreshAll()}>
             Sincronizar
@@ -420,6 +573,145 @@ export default function JarvisConsolePage() {
         </section>
       )}
 
+      {omnichannelOpen && (
+        <section className="card" aria-label="Omnicanal y Copiloto">
+          <div className="mission-meta">
+            <h2>Omnicanal &amp; Copiloto (WhatsApp · Gmail · Drive)</h2>
+            <div className="row">
+              <span className={waStatus?.policy?.owner_phone ? "pill ok" : "pill warn"}>
+                Owner WA: {waStatus?.policy?.owner_phone || "Sin configurar"}
+              </span>
+              <span className="pill ok">
+                Copiloto: {waStatus?.policy?.copilot_default ? "Activo" : "Directo"}
+              </span>
+              {waStatus?.bridge_health && (
+                <span className={waStatus.bridge_health.status === "ok" ? "pill ok" : "pill warn"}>
+                  Puente WA: {String(waStatus.bridge_health.status ?? "desconocido")}
+                </span>
+              )}
+              {omnichannelNotice && <span className="mono">{omnichannelNotice}</span>}
+            </div>
+          </div>
+
+          <div className="config-bar">
+            <form onSubmit={handleSaveWhatsAppPolicy} className="field">
+              <label htmlFor="wa-owner-phone">Política WhatsApp (Owner / Whitelist)</label>
+              <div className="row">
+                <input
+                  id="wa-owner-phone"
+                  placeholder="Owner (ej. 5215512345678)"
+                  value={waOwnerInput}
+                  onChange={(e) => setWaOwnerInput(e.target.value)}
+                />
+                <input
+                  id="wa-whitelist"
+                  placeholder="Whitelist (sep. por coma)"
+                  value={waWhitelistInput}
+                  onChange={(e) => setWaWhitelistInput(e.target.value)}
+                />
+                <label className="row" style={{ gap: "0.35rem", fontSize: "0.85rem" }}>
+                  <input
+                    type="checkbox"
+                    checked={waCopilotDefault}
+                    onChange={(e) => setWaCopilotDefault(e.target.checked)}
+                  />
+                  Copiloto
+                </label>
+                <button type="submit" className="btn-primary" disabled={omnichannelBusy}>
+                  Guardar Política
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={omnichannelBusy}
+                  onClick={() => void handleLoadOmnichannel(true)}
+                >
+                  Sondear Puente WA
+                </button>
+              </div>
+            </form>
+
+            <div className="field">
+              <label htmlFor="wa-drive-folder">Monitor Proactivo (Gmail + Drive → WhatsApp)</label>
+              <div className="row">
+                <input
+                  id="wa-drive-folder"
+                  placeholder="Drive Folder ID (opcional)"
+                  value={waDriveFolderInput}
+                  onChange={(e) => setWaDriveFolderInput(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={omnichannelBusy}
+                  onClick={() => void handleRunOmnichannelCheck()}
+                >
+                  {omnichannelBusy ? "Ejecutando..." : "Ejecutar Monitor Proactivo"}
+                </button>
+              </div>
+              {omnichannelCheckResult && (
+                <div className="mono" style={{ fontSize: "0.78rem", marginTop: "0.35rem" }}>
+                  No leídos: {omnichannelCheckResult.unread_emails_count} · Urgentes:{" "}
+                  {omnichannelCheckResult.urgent_emails_count} · Chunks Drive:{" "}
+                  {omnichannelCheckResult.drive_chunks_synced} · Notificado:{" "}
+                  {omnichannelCheckResult.owner_notified ? "Sí" : "No"}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div style={{ marginTop: "0.75rem" }}>
+            <h3 style={{ fontSize: "0.95rem", marginBottom: "0.4rem" }}>
+              Bandeja Copiloto / Confirmaciones Pendientes ({waStatus?.pending?.length ?? 0})
+            </h3>
+            {!waStatus || waStatus.pending.length === 0 ? (
+              <p className="mono">No hay borradores ni confirmaciones WhatsApp pendientes.</p>
+            ) : (
+              <div className="mission-list">
+                {waStatus.pending.map((item) => (
+                  <div key={item.item_id} className="event-card">
+                    <div className="mission-meta">
+                      <strong>
+                        [{item.kind}] {item.sender_name || item.recipient_phone}
+                      </strong>
+                      <span className="mono">{item.item_id}</span>
+                    </div>
+                    {item.original_message && (
+                      <div className="mono" style={{ fontSize: "0.8rem", marginTop: "0.25rem" }}>
+                        Mensaje: {item.original_message}
+                      </div>
+                    )}
+                    {item.proposed_reply && (
+                      <div style={{ marginTop: "0.35rem" }}>
+                        <strong>Propuesta:</strong> {item.proposed_reply}
+                      </div>
+                    )}
+                    <div className="row" style={{ marginTop: "0.5rem" }}>
+                      <button
+                        type="button"
+                        className="btn-approve"
+                        disabled={omnichannelBusy}
+                        onClick={() => void handleDecideWaPending(item.item_id, true)}
+                      >
+                        Aprobar y Enviar
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-reject"
+                        disabled={omnichannelBusy}
+                        onClick={() => void handleDecideWaPending(item.item_id, false)}
+                      >
+                        Rechazar
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
       {errorMsg && (
         <div className="adr002-banner" role="alert">
           <strong>Aviso operacional:</strong> {errorMsg}
@@ -482,6 +774,55 @@ export default function JarvisConsolePage() {
         <section className="card">
           <h2>Despachar Nueva Misión / Conversación</h2>
           <form onSubmit={handleSubmit} className="field">
+            <div className="row">
+              <label htmlFor="target-capability" className="mono" style={{ fontSize: "0.8rem" }}>
+                Capacidad / Skill / MCP:
+              </label>
+              <select
+                id="target-capability"
+                value={targetCapability}
+                onChange={(e) => setTargetCapability(e.target.value)}
+                style={{ minWidth: "260px" }}
+              >
+                <option value="">Automático (IA)</option>
+                {skillOptions.length > 0 && (
+                  <optgroup label="Skills Declarativas">
+                    {skillOptions.map((opt) => (
+                      <option key={opt} value={opt}>
+                        {opt}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {mcpOptions.length > 0 && (
+                  <optgroup label="Herramientas MCP">
+                    {mcpOptions.map((opt) => (
+                      <option key={opt} value={opt}>
+                        {opt}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {omnichannelOptions.length > 0 && (
+                  <optgroup label="Omnicanal (Gmail · Drive · WhatsApp)">
+                    {omnichannelOptions.map((opt) => (
+                      <option key={opt} value={opt}>
+                        {opt}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {coreOptions.length > 0 && (
+                  <optgroup label="Capacidades Core">
+                    {coreOptions.map((opt) => (
+                      <option key={opt} value={opt}>
+                        {opt}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+              </select>
+            </div>
             <textarea
               rows={3}
               placeholder="Describe el objetivo para JARVIS (ej. Analiza logs recientes, resume arquitectura o ejecuta herramienta autorizada)..."

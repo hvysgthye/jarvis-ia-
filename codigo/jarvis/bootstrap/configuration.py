@@ -9,6 +9,7 @@ Dependencias Permitidas:
 """
 
 import os
+import sys
 import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, Tuple
@@ -90,7 +91,11 @@ class SystemConfiguration:
             load_dotenv_file(dotenv_path=dotenv_path, override=False)
         elif os.environ.get("JARVIS_DOTENV_PATH"):
             load_dotenv_file(dotenv_path=os.environ["JARVIS_DOTENV_PATH"], override=False)
-        elif "PYTEST_CURRENT_TEST" not in os.environ and os.environ.get("JARVIS_SKIP_DOTENV", "").strip().lower() not in ("1", "true", "yes"):
+        elif (
+            "PYTEST_CURRENT_TEST" not in os.environ
+            and "pytest" not in sys.modules
+            and os.environ.get("JARVIS_SKIP_DOTENV", "").strip().lower() not in ("1", "true", "yes")
+        ):
             load_dotenv_file(dotenv_path=".env", override=False)
 
         env = os.environ.get("JARVIS_ENV", "test")

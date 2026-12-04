@@ -274,7 +274,10 @@ class DependencyContainer:
         )
         container.register_factory(
             "MCPRegistry",
-            lambda c: SystemProviders.provide_mcp_registry(),
+            lambda c: SystemProviders.provide_mcp_registry(
+                c.resolve("SystemConfiguration"),
+                c.resolve("AgentEngine"),
+            ),
             Scope.SINGLETON,
         )
 
@@ -283,6 +286,31 @@ class DependencyContainer:
         container.register_factory("LearningEngine", lambda c: LearningEngine(c.resolve("SystemEventBus"), c.resolve("MemoryEngine"), c.resolve("CognitiveEngine")), Scope.SINGLETON)
 
         container.register_factory("GatewayEngine", lambda c: SystemProviders.provide_gateway_engine(c.resolve("SystemConfiguration"), c.resolve("CoreEngine")), Scope.SINGLETON)
+
+        from jarvis.gateway.proactive_monitor import ProactiveOmnichannelMonitor
+        from jarvis.gateway.whatsapp_adapter import WhatsAppChannelAdapter
+
+        container.register_factory(
+            "WhatsAppChannelAdapter",
+            lambda c: WhatsAppChannelAdapter(
+                gateway_engine=c.resolve("GatewayEngine"),
+                core_engine=c.resolve("CoreEngine"),
+                whatsapp_capability=c.resolve("AgentEngine").capability_registry.resolve("WHATSAPP_CAPABILITY"),
+                memory_engine=c.resolve("MemoryEngine"),
+                llm_adapter=c.resolve("ModelRouter"),
+            ),
+            Scope.SINGLETON,
+        )
+        container.register_factory(
+            "ProactiveOmnichannelMonitor",
+            lambda c: ProactiveOmnichannelMonitor(
+                gmail_capability=c.resolve("AgentEngine").capability_registry.resolve("GMAIL_CAPABILITY"),
+                gdrive_capability=c.resolve("AgentEngine").capability_registry.resolve("GDRIVE_CAPABILITY"),
+                whatsapp_adapter=c.resolve("WhatsAppChannelAdapter"),
+                workspace_id=c.resolve("SystemConfiguration").default_workspace_id,
+            ),
+            Scope.SINGLETON,
+        )
 
         # 3. Inicializar MemorySubscriber y CoreEngine subscriptions
         from jarvis.memory.subscriber import MemorySubscriber
@@ -302,7 +330,9 @@ class DependencyContainer:
 
 
         
-        # Start Learning Engine
+        # Start Learning Engine & registrar Skills / MCP
         container.resolve("LearningEngine")
+        container.resolve("SkillLoader")
+        container.resolve("MCPRegistry")
 
         return container

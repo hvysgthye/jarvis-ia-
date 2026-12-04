@@ -116,7 +116,8 @@ body {
 }
 
 input,
-textarea {
+textarea,
+select {
   background: #09101d;
   color: var(--text);
   border: 1px solid var(--border);
@@ -127,7 +128,8 @@ textarea {
 }
 
 input:focus,
-textarea:focus {
+textarea:focus,
+select:focus {
   outline: 2px solid rgba(56, 189, 248, 0.35);
   border-color: var(--accent);
 }

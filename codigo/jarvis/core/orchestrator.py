@@ -110,7 +110,15 @@ class Orchestrator:
 
                 # 1. Reasoning
                 target_val = context.session_metadata.get("target") or plan.assigned_target
-                reasoning_context = {"target": target_val, "step": current_step}
+                cap_reg = getattr(self._agent_engine, "capability_registry", None)
+                registered_caps = (
+                    list(cap_reg.list_capabilities())
+                    if cap_reg is not None and hasattr(cap_reg, "list_capabilities")
+                    else []
+                )
+                reasoning_context: Dict[str, Any] = {"target": target_val, "step": current_step}
+                if registered_caps:
+                    reasoning_context["allowed_capabilities"] = registered_caps
                     
                 reasoning_plan = cognitive_engine.reasoning.execute_reasoning_pipeline(
                     target_goal=plan.intent.intent_type.name,
@@ -141,20 +149,31 @@ class Orchestrator:
                 if user_confirmed:
                     task_params["user_confirmed"] = True
 
-                if reasoning_plan.selected_hypothesis.target_capability == "LLM_CAPABILITY" and not task_params.get("prompt"):
-                    if isinstance(plan.intent, str):
-                        raw_msg = plan.intent
-                    elif hasattr(plan.intent, "entities") and isinstance(plan.intent.entities, dict):
-                        raw_msg = str(plan.intent.entities.get("raw_message") or "")
-                    else:
-                        raw_msg = ""
+                if isinstance(plan.intent, str):
+                    raw_msg = plan.intent
+                elif hasattr(plan.intent, "entities") and isinstance(plan.intent.entities, dict):
+                    raw_msg = str(plan.intent.entities.get("raw_message") or "")
+                else:
+                    raw_msg = ""
+
+                selected_target = reasoning_plan.selected_hypothesis.target_capability
+                if selected_target == "LLM_CAPABILITY" and not task_params.get("prompt"):
                     task_params["prompt"] = raw_msg or reasoning_plan.selected_hypothesis.description
+
+                task_objective = (
+                    (raw_msg or reasoning_plan.selected_hypothesis.description)
+                    if (
+                        selected_target.startswith(("skill:", "mcp:"))
+                        or selected_target in ("GMAIL_CAPABILITY", "GDRIVE_CAPABILITY", "WHATSAPP_CAPABILITY")
+                    )
+                    else reasoning_plan.selected_hypothesis.description
+                )
 
                 task_req = AgentTaskRequest(
                     task_id=cause_id,
                     mission_id=corr_id,
-                    agent_type=reasoning_plan.selected_hypothesis.target_capability,
-                    objective=reasoning_plan.selected_hypothesis.description,
+                    agent_type=selected_target,
+                    objective=task_objective,
                     execution_context=ExecutionContext(
                         workspace_id=context.workspace_id,
                         user_id=context.user_id,
@@ -243,7 +262,14 @@ class Orchestrator:
                     raw_summary
                     and (
                         (provider_name and provider_name != "mock_provider")
-                        or selected_cap in ("SKILL_EXECUTION", "WORKSPACE_FILE_READ")
+                        or selected_cap.lower().startswith(("skill:", "mcp:"))
+                        or selected_cap in (
+                            "SKILL_EXECUTION",
+                            "WORKSPACE_FILE_READ",
+                            "GMAIL_CAPABILITY",
+                            "GDRIVE_CAPABILITY",
+                            "WHATSAPP_CAPABILITY",
+                        )
                         or selected_cap.startswith("MCP_")
                     )
                 )

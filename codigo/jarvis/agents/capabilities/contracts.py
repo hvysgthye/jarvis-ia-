@@ -3,8 +3,18 @@ Contratos inmutables para la Capa de Capacidades (Capability Layer).
 """
 
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any, Dict, Optional
 import copy
+
+
+class CapabilityTrustLevel(Enum):
+    """Niveles de confianza ADR para capacidades internas y externas."""
+
+    CORE_INTERNAL = "core_internal"
+    WORKSPACE_SCOPED = "workspace_scoped"
+    EXTERNAL_INTEGRATION = "external_integration"
+    UNTRUSTED_PLUGIN = "untrusted_plugin"
 
 
 @dataclass(frozen=True)

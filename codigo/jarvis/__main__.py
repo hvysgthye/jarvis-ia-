@@ -61,6 +61,7 @@ def _run_mission_once(
     intent: str,
     session_id: Optional[str] = None,
     user_id: str = "cli_user",
+    target: Optional[str] = None,
 ) -> Dict[str, Any]:
     ws_id = workspace.strip()
     WorkspaceRegistry.register(ws_id)
@@ -68,6 +69,8 @@ def _run_mission_once(
     metadata: Dict[str, Any] = {"source": "cli"}
     if session_id:
         metadata["session_id"] = session_id
+    if target and str(target).strip():
+        metadata["target"] = str(target).strip()
     req = CoreRequest(
         message=intent,
         workspace_id=ws_id,
@@ -111,6 +114,7 @@ def _cmd_mission(args: argparse.Namespace) -> int:
             workspace=args.workspace,
             intent=args.intent,
             session_id=args.session_id,
+            target=getattr(args, "target", None),
         )
         if args.json:
             print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -126,9 +130,10 @@ def _cmd_mission(args: argparse.Namespace) -> int:
 def _cmd_chat(args: argparse.Namespace) -> int:
     runtime = _build_runtime_from_args(args)
     session_id = args.session_id or f"cli_sess_{uuid.uuid4().hex[:8]}"
+    target = getattr(args, "target", None)
     try:
         if args.once:
-            res = _run_mission_once(runtime, args.workspace, args.once, session_id=session_id)
+            res = _run_mission_once(runtime, args.workspace, args.once, session_id=session_id, target=target)
             print(f"[{res['status']}] {res['text_output']}")
             return 0 if res["status"] != CoreStatus.ERROR.name else 1
 
@@ -142,11 +147,24 @@ def _cmd_chat(args: argparse.Namespace) -> int:
                 continue
             if user_line.lower() in ("exit", "quit", "/exit", "/quit"):
                 break
-            res = _run_mission_once(runtime, args.workspace, user_line, session_id=session_id)
+            res = _run_mission_once(runtime, args.workspace, user_line, session_id=session_id, target=target)
             print(f"jarvis[{res['status']}]> {res['text_output']}")
         return 0
     finally:
         runtime.shutdown()
+
+
+def _cmd_mcp_serve(args: argparse.Namespace) -> int:
+    from jarvis.mcp import JarvisMCPServer
+
+    server = JarvisMCPServer(
+        workspace_id=args.workspace,
+        workspace_root=args.workspace_root,
+        skills_dir=args.skills_dir,
+        vector_db_path=args.vector_db_path or os.environ.get("JARVIS_VECTOR_DB_PATH", "data/vector.db"),
+    )
+    server.serve_stdio()
+    return 0
 
 
 def _cmd_health(args: argparse.Namespace) -> int:
@@ -270,6 +288,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mission.add_argument("--workspace", default="default_workspace")
     p_mission.add_argument("--intent", required=True)
     p_mission.add_argument("--session-id", default=None)
+    p_mission.add_argument("--target", default=None, help="Capacidad, skill:<nombre> o mcp:<srv>:<tool> explícita")
     p_mission.add_argument("--db-path", default=None)
     p_mission.add_argument("--json", action="store_true")
     p_mission.set_defaults(func=_cmd_mission)
@@ -277,9 +296,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat = sub.add_parser("chat", help="Inicia sesión de chat multi-turno")
     p_chat.add_argument("--workspace", default="default_workspace")
     p_chat.add_argument("--session-id", default=None)
+    p_chat.add_argument("--target", default=None)
     p_chat.add_argument("--db-path", default=None)
     p_chat.add_argument("--once", default=None)
     p_chat.set_defaults(func=_cmd_chat)
+
+    p_mcp = sub.add_parser("mcp-serve", help="Inicia JARVIS como servidor MCP JSON-RPC 2.0 sobre stdio")
+    p_mcp.add_argument("--workspace", default="default_workspace")
+    p_mcp.add_argument("--workspace-root", default=".")
+    p_mcp.add_argument("--skills-dir", default="skills")
+    p_mcp.add_argument("--vector-db-path", default=None)
+    p_mcp.set_defaults(func=_cmd_mcp_serve)
 
     p_health = sub.add_parser("health", help="Inspecciona salud de subsistemas del runtime")
     p_health.add_argument("--db-path", default=None)

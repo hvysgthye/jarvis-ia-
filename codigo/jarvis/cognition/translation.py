@@ -9,7 +9,10 @@ class PromptBuilder:
     
     def build_reasoning_request(self, target_goal: str, context_data: Dict[str, Any], allowed_capabilities: List[str], workspace_id: str = "default") -> LLMRequest:
         prompt_workspace_id = context_data.get("workspace_id", workspace_id if workspace_id != "default" else "UNKNOWN")
-        sanitized_context = {k: v for k, v in (context_data or {}).items() if k != "workspace_id"}
+        sanitized_context = {
+            k: v for k, v in (context_data or {}).items()
+            if k not in ("workspace_id", "allowed_capabilities")
+        }
 
         extra_sections = []
         if sanitized_context.get("default_target"):

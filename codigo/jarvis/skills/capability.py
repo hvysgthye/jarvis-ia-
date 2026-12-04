@@ -62,18 +62,22 @@ class SkillExecutionCapability(BaseCapability):
             tool_output = tool_res.output_text
 
         cog = self._cognitive_engine
+        extra_meta = {}
         if cog is not None and getattr(getattr(cog, "reasoning", None), "_adapter", None) is not None:
+            snippets = tuple(getattr(request.execution_context, "active_memory_snippets", ()) or ())
+            mem_section = ("\nMemorias relevantes:\n" + "\n".join(f"- {s}" for s in snippets[:5])) if snippets else ""
             prompt = (
                 f"Skill: {self._spec.name}\n"
                 f"Instrucciones:\n{self._spec.instructions}\n\n"
                 f"Objetivo del usuario: {request.objective}\n"
+                f"{mem_section}"
             )
             if tool_output:
                 prompt += f"\nSalida de herramienta:\n{tool_output}\n"
             llm_resp = cog.reasoning._adapter.generate(
                 LLMRequest(
                     prompt=prompt,
-                    system_instruction=f"Ejecuta la skill '{self._spec.name}' siguiendo estrictamente sus instrucciones.",
+                    system_instruction=f"Ejecuta la skill '{self._spec.name}' siguiendo estrictamente sus instrucciones en español.",
                     workspace_id=request.execution_context.workspace_id,
                 )
             )
@@ -84,11 +88,18 @@ class SkillExecutionCapability(BaseCapability):
                     error_message=llm_resp.error_message or f"Fallo LLM en skill '{self._spec.name}'.",
                 )
             output_text = llm_resp.text_output or tool_output or f"Skill '{self._spec.name}' ejecutada."
+            extra_meta = {
+                "provider_name": getattr(llm_resp, "provider_name", "skill_engine"),
+                "model_name": getattr(llm_resp, "model_name", ""),
+                "cost_usd": getattr(llm_resp, "estimated_cost_usd", 0.0),
+            }
         else:
             output_text = tool_output or f"Skill '{self._spec.name}' aplicada sobre '{request.objective}'."
 
+        result_data = {"skill_name": self._spec.name, "skill_id": self._spec.skill_id}
+        result_data.update(extra_meta)
         return CapabilityResult(
             success=True,
             output_text=output_text,
-            data={"skill_name": self._spec.name, "skill_id": self._spec.skill_id},
+            data=result_data,
         )

@@ -1,0 +1,36 @@
+{
+  "servers": [
+    {
+      "name": "jarvis_local",
+      "enabled": true,
+      "transport": "stdio",
+      "command": ["${PYTHON}", "-m", "jarvis.mcp.local_server"],
+      "requires_confirmation": false,
+      "timeout_seconds": 15.0
+    },
+    {
+      "name": "filesystem",
+      "enabled": false,
+      "transport": "stdio",
+      "command": ["npx", "-y", "@modelcontextprotocol/server-filesystem", "."],
+      "requires_confirmation": true,
+      "timeout_seconds": 20.0
+    },
+    {
+      "name": "github",
+      "enabled": false,
+      "transport": "stdio",
+      "command": ["npx", "-y", "@modelcontextprotocol/server-github"],
+      "requires_confirmation": true,
+      "timeout_seconds": 20.0
+    },
+    {
+      "name": "brave_search",
+      "enabled": false,
+      "transport": "stdio",
+      "command": ["npx", "-y", "@modelcontextprotocol/server-brave-search"],
+      "requires_confirmation": false,
+      "timeout_seconds": 20.0
+    }
+  ]
+}

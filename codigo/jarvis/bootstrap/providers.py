@@ -8,6 +8,8 @@ Responsabilidades:
 
 import inspect
 import os
+from pathlib import Path
+import sys
 from typing import List, Optional
 
 from jarvis.agents import AgentEngine
@@ -170,6 +172,9 @@ class SystemProviders:
         from jarvis.agents.capabilities.obsidian import ObsidianCapability
         from jarvis.agents.capabilities.ostool import OSToolCapability
         from jarvis.agents.capabilities.file_read import WorkspaceScopedFileReadCapability
+        from jarvis.agents.capabilities.gmail_capability import GmailCapability
+        from jarvis.agents.capabilities.gdrive_capability import GoogleDriveCapability
+        from jarvis.agents.capabilities.whatsapp_capability import WhatsAppSendCapability
 
         is_real_llm = bool(
             config is not None
@@ -187,6 +192,9 @@ class SystemProviders:
         engine.register_capability(ObsidianCapability())
         engine.register_capability(OSToolCapability())
         engine.register_capability(WorkspaceScopedFileReadCapability())
+        engine.register_capability(GmailCapability(llm_adapter=adapter if is_real_llm else None))
+        engine.register_capability(GoogleDriveCapability(memory_engine=memory_engine))
+        engine.register_capability(WhatsAppSendCapability())
 
         from jarvis.agents.tools import (
             ExecutePythonTool,
@@ -274,6 +282,10 @@ class SystemProviders:
 
         loader = SkillLoader()
         skills_dir = os.environ.get("JARVIS_SKILLS_DIR", "").strip()
+        if not skills_dir:
+            default_skills = Path(__file__).resolve().parents[3] / "skills"
+            if default_skills.is_dir():
+                skills_dir = str(default_skills)
         if skills_dir and os.path.isdir(skills_dir):
             for spec in loader.load_directory(skills_dir):
                 cap = SkillExecutionCapability(
@@ -286,9 +298,49 @@ class SystemProviders:
         return loader
 
     @staticmethod
-    def provide_mcp_registry():
+    def provide_mcp_registry(
+        config: Optional[SystemConfiguration] = None,
+        agent_engine: Optional[AgentEngine] = None,
+    ):
         from jarvis.mcp import MCPRegistry
-        return MCPRegistry()
+
+        registry = MCPRegistry()
+        mcp_enabled = os.environ.get("JARVIS_MCP_ENABLED", "true").strip().lower() not in ("0", "false", "no")
+        explicit_cfg = os.environ.get("JARVIS_MCP_CONFIG", "").strip()
+        in_pytest = ("PYTEST_CURRENT_TEST" in os.environ) or ("pytest" in sys.modules)
+
+        cfg_path = ""
+        if mcp_enabled and explicit_cfg:
+            cfg_path = explicit_cfg
+        elif mcp_enabled and not in_pytest and config is not None and config.infrastructure_mode == "real":
+            default_cfg = Path(__file__).resolve().parents[3] / "config" / "mcp_servers.json"
+            if default_cfg.is_file():
+                cfg_path = str(default_cfg)
+
+        if cfg_path and os.path.isfile(cfg_path):
+            repo_root = Path(__file__).resolve().parents[3]
+            extra_env = {
+                "PYTHONPATH": os.environ.get("PYTHONPATH", "").strip() or str(repo_root / "codigo"),
+                "JARVIS_WORKSPACE_ID": os.environ.get(
+                    "JARVIS_WORKSPACE_ID",
+                    getattr(config, "default_workspace_id", "default_workspace"),
+                ),
+                "JARVIS_WORKSPACE_ROOT": str(repo_root),
+                "JARVIS_SKILLS_DIR": os.environ.get("JARVIS_SKILLS_DIR", "").strip() or str(repo_root / "skills"),
+            }
+            if config is not None and getattr(config, "vector_db_path", None):
+                extra_env["JARVIS_VECTOR_DB_PATH"] = str(config.vector_db_path)
+
+            def _reg_cap(cap):
+                if agent_engine is not None and not agent_engine.capability_registry.has_capability(cap.capability_name):
+                    agent_engine.register_capability(cap)
+
+            registry.load_from_config_file(
+                cfg_path,
+                register_capability=_reg_cap if agent_engine is not None else None,
+                extra_env=extra_env,
+            )
+        return registry
 
     @staticmethod
     def provide_gateway_engine(config: SystemConfiguration, core_engine: CoreEngine) -> GatewayEngine:

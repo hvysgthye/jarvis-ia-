@@ -19,6 +19,14 @@ class BaseCapability(ABC):
         """Identidad estable de la capability (Ej. 'MISSION_HEALTH_CHECK')."""
         pass
 
+    @property
+    def requires_confirmation(self) -> bool:
+        return False
+
+    def confirmation_required(self, request: AgentTaskRequest) -> bool:
+        """Permite confirmación granular ADR-002 por acción (lectura libre vs escritura protegida)."""
+        return bool(self.requires_confirmation)
+
     @abstractmethod
     def execute(self, request: AgentTaskRequest) -> CapabilityResult:
         """

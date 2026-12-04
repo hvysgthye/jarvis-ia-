@@ -23,6 +23,8 @@ def _build_mcp_safe_env(extra_env: Optional[Mapping[str, str]] = None) -> Dict[s
         val = os.environ.get(key)
         if val is not None:
             safe_env[key] = val
+    safe_env["PYTHONUTF8"] = "1"
+    safe_env["PYTHONIOENCODING"] = "utf-8"
     if extra_env:
         for key, val in extra_env.items():
             k_str = str(key)

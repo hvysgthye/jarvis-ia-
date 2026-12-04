@@ -44,6 +44,58 @@ export interface SystemStatusResponse {
   skills: string[];
   mcp_servers: string[];
   mcp_tools: string[];
+  capabilities?: string[];
+  omnichannel?: {
+    whatsapp_configured: boolean;
+    owner_phone?: string;
+    whitelist_count?: number;
+    pending_count: number;
+    copilot_default: boolean;
+  };
+}
+
+export interface WhatsAppPolicy {
+  owner_phone: string;
+  whitelist_phones: string[];
+  copilot_default: boolean;
+  knowledge_workspace_id: string;
+}
+
+export interface WhatsAppPendingItem {
+  item_id: string;
+  kind: string;
+  recipient_phone: string;
+  proposed_reply: string;
+  reason: string;
+  workspace_id: string;
+  user_id: string;
+  mission_id: string;
+  original_message: string;
+  sender_name: string;
+  created_at: number;
+  status: string;
+}
+
+export interface WhatsAppStatusResponse {
+  workspace_id: string;
+  policy: WhatsAppPolicy;
+  pending_count: number;
+  pending: WhatsAppPendingItem[];
+  proactive_monitor: Record<string, unknown>;
+  bridge_url: string;
+  bridge_health: Record<string, unknown> | null;
+}
+
+export interface OmnichannelCheckResponse {
+  workspace_id: string;
+  checked_at: number;
+  unread_emails_count: number;
+  urgent_emails_count: number;
+  urgent_subjects: string[];
+  drive_chunks_synced: number;
+  owner_notified: boolean;
+  alert_text: string;
+  errors: string[];
 }
 
 export interface LoginResponse {
@@ -132,11 +184,15 @@ export async function fetchMissions(cfg: JarvisConnectionConfig): Promise<Missio
 export async function submitMission(
   cfg: JarvisConnectionConfig,
   intent: string,
-  sessionId?: string
+  sessionId?: string,
+  targetCapability?: string
 ): Promise<{ status: string; correlation_id: string }> {
   const metadata: Record<string, string> = { source: "web_console" };
   if (sessionId && sessionId.trim()) {
     metadata.session_id = sessionId.trim();
+  }
+  if (targetCapability && targetCapability.trim()) {
+    metadata.target = targetCapability.trim();
   }
   const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/missions`, {
     method: "POST",
@@ -208,6 +264,60 @@ export async function registerWorkspace(
     body: JSON.stringify({ workspace_id: workspaceId.trim() }),
   });
   return readJsonOrThrow<WorkspaceRegisterResponse>(resp);
+}
+
+export async function fetchWhatsAppStatus(
+  cfg: JarvisConnectionConfig,
+  probeBridge = false
+): Promise<WhatsAppStatusResponse> {
+  const query = probeBridge ? "?probe_bridge=true" : "";
+  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/channels/whatsapp/status${query}`, {
+    headers: buildHeaders(cfg),
+    cache: "no-store",
+  });
+  return readJsonOrThrow<WhatsAppStatusResponse>(resp);
+}
+
+export async function updateWhatsAppPolicy(
+  cfg: JarvisConnectionConfig,
+  policy: Partial<WhatsAppPolicy>
+): Promise<{ workspace_id: string; policy: WhatsAppPolicy }> {
+  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/channels/whatsapp/policy`, {
+    method: "POST",
+    headers: buildHeaders(cfg),
+    body: JSON.stringify(policy),
+  });
+  return readJsonOrThrow<{ workspace_id: string; policy: WhatsAppPolicy }>(resp);
+}
+
+export async function decideWhatsAppPending(
+  cfg: JarvisConnectionConfig,
+  itemId: string,
+  approved: boolean,
+  reason = "",
+  autoSend = true
+): Promise<{ workspace_id: string; decision: Record<string, unknown>; pending: WhatsAppPendingItem[] }> {
+  const resp = await fetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/channels/whatsapp/pending/${encodeURIComponent(itemId)}/decision`,
+    {
+      method: "POST",
+      headers: buildHeaders(cfg),
+      body: JSON.stringify({ approved, reason, auto_send: autoSend }),
+    }
+  );
+  return readJsonOrThrow<{ workspace_id: string; decision: Record<string, unknown>; pending: WhatsAppPendingItem[] }>(resp);
+}
+
+export async function runOmnichannelCheck(
+  cfg: JarvisConnectionConfig,
+  payload: { drive_folder_id?: string; gmail_query?: string; notify_owner?: boolean; max_emails?: number } = {}
+): Promise<OmnichannelCheckResponse> {
+  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/integrations/omnicanal/check`, {
+    method: "POST",
+    headers: buildHeaders(cfg),
+    body: JSON.stringify(payload),
+  });
+  return readJsonOrThrow<OmnichannelCheckResponse>(resp);
 }
 
 export function openMissionWebSocket(
