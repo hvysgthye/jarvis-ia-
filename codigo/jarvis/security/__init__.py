@@ -4,9 +4,15 @@ Fase III — Programa A.
 """
 
 from .contracts import Role, UserIdentity, SecurityEvent, SecurityReport
+from .google_oauth import GoogleOAuthManager
 from .identity import CredentialStore, IdentityProvider, SessionManager, AuthenticationManager
 from .rbac import RBACManager
-from .secrets import SecretProvider, EnvironmentSecretProvider, EncodedSecretProvider
+from .secrets import (
+    SecretProvider,
+    EnvironmentSecretProvider,
+    EncodedSecretProvider,
+    FileBackedSecretProvider,
+)
 from .signature import EventSigner
 
 __all__ = [
@@ -14,6 +20,7 @@ __all__ = [
     "UserIdentity",
     "SecurityEvent",
     "SecurityReport",
+    "GoogleOAuthManager",
     "CredentialStore",
     "IdentityProvider",
     "SessionManager",
@@ -22,5 +29,6 @@ __all__ = [
     "SecretProvider",
     "EnvironmentSecretProvider",
     "EncodedSecretProvider",
+    "FileBackedSecretProvider",
     "EventSigner",
 ]

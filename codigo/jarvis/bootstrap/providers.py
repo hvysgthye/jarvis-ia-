@@ -164,6 +164,7 @@ class SystemProviders:
         cognitive_engine=None,
         memory_engine=None,
         tool_cache=None,
+        secret_vault=None,
     ) -> AgentEngine:
         engine = AgentEngine(event_bus=event_bus, tool_cache=tool_cache)
 
@@ -192,8 +193,12 @@ class SystemProviders:
         engine.register_capability(ObsidianCapability())
         engine.register_capability(OSToolCapability())
         engine.register_capability(WorkspaceScopedFileReadCapability())
-        engine.register_capability(GmailCapability(llm_adapter=adapter if is_real_llm else None))
-        engine.register_capability(GoogleDriveCapability(memory_engine=memory_engine))
+        engine.register_capability(
+            GmailCapability(secret_vault=secret_vault, llm_adapter=adapter if is_real_llm else None)
+        )
+        engine.register_capability(
+            GoogleDriveCapability(secret_vault=secret_vault, memory_engine=memory_engine)
+        )
         engine.register_capability(WhatsAppSendCapability())
 
         from jarvis.agents.tools import (

@@ -5,7 +5,10 @@ Fase III — Programa A / Cifrado Autenticado Fernet Fase B (TASK-B2).
 
 import base64
 import hashlib
+import json
 import os
+from pathlib import Path
+import tempfile
 import threading
 from abc import ABC, abstractmethod
 from typing import Dict, Optional, Union
@@ -32,7 +35,7 @@ class EncodedSecretProvider(SecretProvider):
 
     def __init__(self, master_key: Optional[Union[bytes, str]] = None):
         self._vault: Dict[str, str] = {}
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._fernet = self._build_fernet(master_key)
 
     @staticmethod
@@ -64,3 +67,104 @@ class EncodedSecretProvider(SecretProvider):
             return self._fernet.decrypt(encrypted.encode("utf-8")).decode("utf-8")
         except InvalidToken as exc:
             raise ValueError("Secret decryption failed: invalid key or tampered ciphertext.") from exc
+
+    def delete_secret(self, key: str) -> None:
+        with self._lock:
+            self._vault.pop(key, None)
+
+    def has_secret(self, key: str) -> bool:
+        with self._lock:
+            return bool(self._vault.get(key))
+
+
+class FileBackedSecretProvider(EncodedSecretProvider):
+    """Bóveda persistente cifrada con Fernet en JSON atómico y clave persistida por defecto."""
+
+    def __init__(
+        self,
+        vault_path: Union[str, Path] = "data/oauth_vault.json",
+        master_key: Optional[Union[bytes, str]] = None,
+    ):
+        self._vault_path = Path(vault_path)
+        self._vault_dir = self._vault_path.parent
+        self._vault_dir.mkdir(parents=True, exist_ok=True)
+        resolved_key = self._resolve_or_persist_master_key(master_key)
+        super().__init__(master_key=resolved_key)
+        self._load_vault()
+
+    def _resolve_or_persist_master_key(
+        self,
+        master_key: Optional[Union[bytes, str]],
+    ) -> Union[bytes, str]:
+        if master_key is not None:
+            return master_key
+        env_key = os.environ.get("JARVIS_SECRET_MASTER_KEY")
+        if env_key:
+            return env_key
+
+        key_path = self._vault_dir / ".vault_key"
+        if key_path.is_file():
+            existing = key_path.read_bytes().strip()
+            if existing:
+                return existing
+
+        generated = Fernet.generate_key()
+        self._atomic_write_bytes(key_path, generated)
+        try:
+            os.chmod(key_path, 0o600)
+        except OSError:
+            pass
+        return generated
+
+    @staticmethod
+    def _atomic_write_bytes(target_path: Path, data: bytes) -> None:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target_path.name}.",
+            suffix=".tmp",
+            dir=str(target_path.parent),
+        )
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, target_path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    def _load_vault(self) -> None:
+        if not self._vault_path.is_file():
+            return
+        raw_text = self._vault_path.read_text(encoding="utf-8").strip()
+        if not raw_text:
+            return
+        payload = json.loads(raw_text)
+        if not isinstance(payload, dict):
+            return
+        entries = payload.get("secrets") if isinstance(payload.get("secrets"), dict) else payload
+        with self._lock:
+            for k, v in entries.items():
+                if isinstance(k, str) and isinstance(v, str) and v:
+                    self._vault[k] = v
+
+    def _persist_locked(self) -> None:
+        serialized = json.dumps(dict(self._vault), indent=2, sort_keys=True).encode("utf-8")
+        self._atomic_write_bytes(self._vault_path, serialized)
+
+    def set_secret(self, key: str, value_raw: str) -> None:
+        encrypted = self._fernet.encrypt(value_raw.encode("utf-8")).decode("utf-8")
+        with self._lock:
+            self._vault[key] = encrypted
+            self._persist_locked()
+
+    def delete_secret(self, key: str) -> None:
+        with self._lock:
+            existed = key in self._vault
+            self._vault.pop(key, None)
+            if existed:
+                self._persist_locked()

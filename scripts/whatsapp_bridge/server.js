@@ -8,8 +8,11 @@
  *   node server.js
  *
  * Endpoints locales (127.0.0.1:8090):
- *   GET  /status -> estado de sesión, usuario conectado y código QR actual
- *   POST /send   -> envía mensajes de texto o archivos hacia WhatsApp Web
+ *   GET  /status    -> estado de sesión, usuario conectado, QR ASCII y QR DataURL
+ *   GET  /health    -> alias healthcheck JSON con status: "ok"
+ *   POST /send      -> envía mensajes de texto o archivos hacia WhatsApp Web
+ *   POST /reconnect -> reinicia limpiamente la conexión del socket Baileys
+ *   POST /logout    -> cierra sesión, borra credenciales y genera nuevo QR
  */
 
 "use strict";
@@ -43,6 +46,7 @@ const bridgeState = {
   connected: false,
   status: "INITIALIZING",
   qr: null,
+  qr_data_url: null,
   qr_ascii: null,
   user: null,
   lastError: null,
@@ -50,6 +54,54 @@ const bridgeState = {
 
 let sock = null;
 let reconnecting = false;
+let reconnectTimer = null;
+let socketGeneration = 0;
+
+function extractPhoneFromJid(jid) {
+  return String(jid || "")
+    .split("@")[0]
+    .split(":")[0]
+    .replace(/\D+/g, "");
+}
+
+function buildStatusPayload() {
+  return {
+    status: "ok",
+    bridge_status: bridgeState.status,
+    connected: bridgeState.connected,
+    qr: bridgeState.qr,
+    qr_data_url: bridgeState.qr_data_url,
+    qr_ascii: bridgeState.qr_ascii,
+    user: bridgeState.user,
+    lastError: bridgeState.lastError,
+  };
+}
+
+function closeSocketCleanly() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  reconnecting = false;
+  const current = sock;
+  sock = null;
+  socketGeneration += 1;
+  if (!current) return;
+  try {
+    if (current.ws && typeof current.ws.close === "function") {
+      current.ws.close();
+    }
+  } catch (_) {
+    // Ignore errors when closing an already-closed WebSocket.
+  }
+  try {
+    if (typeof current.end === "function") {
+      current.end(undefined);
+    }
+  } catch (_) {
+    // Ignore errors when ending socket lifecycle.
+  }
+}
 
 function toJid(phoneOrJid) {
   const raw = String(phoneOrJid || "").trim();
@@ -78,9 +130,17 @@ function extractTextMessage(msg) {
 }
 
 async function forwardToJarvis(payload) {
+  const jid = String(payload.from || "");
+  const senderPhone =
+    payload.sender_phone || jid.split("@")[0].split(":")[0].replace(/\D+/g, "");
+  const outbound = {
+    ...payload,
+    from: jid,
+    sender_phone: senderPhone,
+  };
   const headers = {
     "Content-Type": "application/json",
-    "X-Workspace-ID": payload.workspace_id || DEFAULT_WORKSPACE,
+    "X-Workspace-ID": outbound.workspace_id || DEFAULT_WORKSPACE,
   };
   if (JARVIS_API_TOKEN) {
     headers["Authorization"] = `Bearer ${JARVIS_API_TOKEN}`;
@@ -88,7 +148,7 @@ async function forwardToJarvis(payload) {
   const resp = await fetch(JARVIS_WEBHOOK_URL, {
     method: "POST",
     headers,
-    body: JSON.stringify(payload),
+    body: JSON.stringify(outbound),
   });
   if (!resp.ok) {
     const errText = await resp.text().catch(() => "");
@@ -98,26 +158,41 @@ async function forwardToJarvis(payload) {
 }
 
 async function startWhatsAppSocket() {
+  closeSocketCleanly();
+  const gen = socketGeneration;
   fs.mkdirSync(AUTH_DIR, { recursive: true });
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
   const { version } = await fetchLatestBaileysVersion();
 
-  sock = makeWASocket({
+  if (gen !== socketGeneration) return;
+
+  const mySock = makeWASocket({
     version,
     logger,
     auth: state,
     printQRInTerminal: false,
     browser: ["JARVIS IA", "Desktop", "1.0.0"],
   });
+  sock = mySock;
 
-  sock.ev.on("creds.update", saveCreds);
+  mySock.ev.on("creds.update", saveCreds);
 
-  sock.ev.on("connection.update", async (update) => {
+  mySock.ev.on("connection.update", async (update) => {
+    if (gen !== socketGeneration || sock !== mySock) return;
     const { connection, lastDisconnect, qr } = update;
     if (qr) {
       bridgeState.connected = false;
       bridgeState.status = "AWAITING_QR_SCAN";
       bridgeState.qr = qr;
+      bridgeState.lastError = null;
+      try {
+        bridgeState.qr_data_url = await QRCode.toDataURL(qr, {
+          margin: 1,
+          width: 260,
+        });
+      } catch (err) {
+        bridgeState.qr_data_url = null;
+      }
       try {
         bridgeState.qr_ascii = await QRCode.toString(qr, {
           type: "utf8",
@@ -134,10 +209,11 @@ async function startWhatsAppSocket() {
       bridgeState.connected = true;
       bridgeState.status = "CONNECTED";
       bridgeState.qr = null;
+      bridgeState.qr_data_url = null;
       bridgeState.qr_ascii = null;
-      bridgeState.user = sock.user || null;
+      bridgeState.user = mySock.user || null;
       bridgeState.lastError = null;
-      console.log("[WA-BRIDGE] Conectado a WhatsApp:", sock.user ? sock.user.id : "OK");
+      console.log("[WA-BRIDGE] Conectado a WhatsApp:", mySock.user ? mySock.user.id : "OK");
     }
 
     if (connection === "close") {
@@ -149,8 +225,10 @@ async function startWhatsAppSocket() {
 
       if (shouldReconnect && !reconnecting) {
         reconnecting = true;
-        setTimeout(() => {
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
           reconnecting = false;
+          if (gen !== socketGeneration) return;
           startWhatsAppSocket().catch((err) => {
             bridgeState.lastError = err.message;
           });
@@ -159,7 +237,8 @@ async function startWhatsAppSocket() {
     }
   });
 
-  sock.ev.on("messages.upsert", async ({ messages, type }) => {
+  mySock.ev.on("messages.upsert", async ({ messages, type }) => {
+    if (gen !== socketGeneration || sock !== mySock) return;
     if (type !== "notify" || !Array.isArray(messages)) return;
     for (const msg of messages) {
       try {
@@ -172,6 +251,7 @@ async function startWhatsAppSocket() {
 
         const payload = {
           from: jid,
+          sender_phone: extractPhoneFromJid(jid),
           sender_name: msg.pushName || "",
           text,
           message_id: msg.key.id || "",
@@ -209,16 +289,82 @@ function readJsonBody(req) {
   });
 }
 
-const server = http.createServer(async (req, res) => {
-  res.setHeader("Content-Type", "application/json; charset=utf-8");
+function applyCorsHeaders(req, res) {
+  const origin = req.headers.origin;
+  if (origin && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin)) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+  }
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Workspace-ID");
+}
 
-  if (req.method === "GET" && req.url === "/status") {
-    res.writeHead(200);
-    res.end(JSON.stringify(bridgeState));
+const server = http.createServer(async (req, res) => {
+  applyCorsHeaders(req, res);
+  if (req.method === "OPTIONS") {
+    res.writeHead(204);
+    res.end();
     return;
   }
 
-  if (req.method === "POST" && req.url === "/send") {
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  const reqPath = String(req.url || "/").split("?")[0];
+
+  if (req.method === "GET" && (reqPath === "/status" || reqPath === "/health")) {
+    res.writeHead(200);
+    res.end(JSON.stringify(buildStatusPayload()));
+    return;
+  }
+
+  if (req.method === "POST" && reqPath === "/reconnect") {
+    try {
+      closeSocketCleanly();
+      bridgeState.connected = false;
+      bridgeState.status = "RECONNECTING";
+      bridgeState.lastError = null;
+      await startWhatsAppSocket();
+      res.writeHead(200);
+      res.end(JSON.stringify({ ok: true, action: "reconnect", ...buildStatusPayload() }));
+    } catch (err) {
+      bridgeState.status = "ERROR";
+      bridgeState.lastError = err.message;
+      res.writeHead(500);
+      res.end(JSON.stringify({ ok: false, error: err.message }));
+    }
+    return;
+  }
+
+  if (req.method === "POST" && reqPath === "/logout") {
+    try {
+      const current = sock;
+      if (current && bridgeState.connected && typeof current.logout === "function") {
+        await Promise.race([
+          current.logout().catch(() => undefined),
+          new Promise((resolve) => setTimeout(resolve, 1500)),
+        ]);
+      }
+      closeSocketCleanly();
+      fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+      bridgeState.connected = false;
+      bridgeState.status = "LOGGED_OUT";
+      bridgeState.qr = null;
+      bridgeState.qr_data_url = null;
+      bridgeState.qr_ascii = null;
+      bridgeState.user = null;
+      bridgeState.lastError = null;
+      await startWhatsAppSocket();
+      res.writeHead(200);
+      res.end(JSON.stringify({ ok: true, action: "logout", ...buildStatusPayload() }));
+    } catch (err) {
+      bridgeState.status = "ERROR";
+      bridgeState.lastError = err.message;
+      res.writeHead(500);
+      res.end(JSON.stringify({ ok: false, error: err.message }));
+    }
+    return;
+  }
+
+  if (req.method === "POST" && reqPath === "/send") {
     try {
       if (!sock || !bridgeState.connected) {
         res.writeHead(503);

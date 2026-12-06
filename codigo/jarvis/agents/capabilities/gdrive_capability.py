@@ -6,8 +6,10 @@ MemoryEngine (FTS5/Vector) o CognitiveMemoryStore, y escritura con confirmación
 
 import json
 import os
+import re
 import shutil
 import subprocess
+import tempfile
 import time
 import urllib.parse
 from pathlib import Path
@@ -88,7 +90,43 @@ class GoogleDriveCapability(BaseCapability):
             except Exception:
                 pass
         env_tok = os.environ.get("GDRIVE_ACCESS_TOKEN") or os.environ.get("GOOGLE_ACCESS_TOKEN")
-        return env_tok.strip() if env_tok and env_tok.strip() else None
+        if env_tok and env_tok.strip():
+            return env_tok.strip()
+
+        refresh_tok = os.environ.get("GOOGLE_REFRESH_TOKEN")
+        client_id = os.environ.get("GOOGLE_CLIENT_ID")
+        client_secret = os.environ.get("GOOGLE_CLIENT_SECRET")
+        if self._secret_vault is not None:
+            try:
+                refresh_tok = refresh_tok or self._secret_vault.get_secret("GOOGLE_REFRESH_TOKEN")
+                client_id = client_id or self._secret_vault.get_secret("GOOGLE_CLIENT_ID")
+                client_secret = client_secret or self._secret_vault.get_secret("GOOGLE_CLIENT_SECRET")
+            except Exception:
+                pass
+
+        if refresh_tok and client_id and client_secret:
+            with self._make_client(timeout=15.0) as client:
+                resp = client.post(
+                    "https://oauth2.googleapis.com/token",
+                    data={
+                        "client_id": client_id,
+                        "client_secret": client_secret,
+                        "refresh_token": refresh_tok,
+                        "grant_type": "refresh_token",
+                    },
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                resp.raise_for_status()
+                token_payload = resp.json()
+                access_token = token_payload.get("access_token")
+                if access_token and self._secret_vault is not None and hasattr(self._secret_vault, "set_secret"):
+                    try:
+                        self._secret_vault.set_secret("GDRIVE_ACCESS_TOKEN", access_token)
+                        self._secret_vault.set_secret("GOOGLE_ACCESS_TOKEN", access_token)
+                    except Exception:
+                        pass
+                return access_token
+        return None
 
     def _rest_json(self, method: str, url: str, token: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
@@ -113,6 +151,8 @@ class GoogleDriveCapability(BaseCapability):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=25,
             check=False,
             shell=False,
@@ -127,6 +167,85 @@ class GoogleDriveCapability(BaseCapability):
             return {"json": json.loads(out), "raw": out}
         except ValueError:
             return {"raw": out}
+
+    @staticmethod
+    def _parse_cli_files(cli_out: Dict[str, Any]) -> List[Dict[str, Any]]:
+        json_payload = cli_out.get("json")
+        if isinstance(json_payload, list):
+            items = json_payload
+        elif isinstance(json_payload, dict) and isinstance(json_payload.get("files"), list):
+            items = json_payload["files"]
+        else:
+            items = None
+
+        if items is not None:
+            normalized: List[Dict[str, Any]] = []
+            for item in items:
+                if isinstance(item, dict):
+                    normalized.append({
+                        "id": str(item.get("id") or item.get("file_id") or ""),
+                        "name": str(item.get("name") or item.get("title") or item.get("id") or ""),
+                        "mimeType": str(item.get("mimeType") or item.get("mime_type") or "application/octet-stream"),
+                    })
+            return normalized
+
+        files: List[Dict[str, Any]] = []
+        raw = str(cli_out.get("raw") or "")
+        for raw_line in raw.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    obj = json.loads(line)
+                    if isinstance(obj, dict):
+                        files.append({
+                            "id": str(obj.get("id") or obj.get("file_id") or ""),
+                            "name": str(obj.get("name") or obj.get("title") or obj.get("id") or ""),
+                            "mimeType": str(obj.get("mimeType") or obj.get("mime_type") or "application/octet-stream"),
+                        })
+                        continue
+                except ValueError:
+                    pass
+            if set(line) <= {"-", "=", " "}:
+                continue
+            if "\t" in line:
+                parts = [p.strip() for p in line.split("\t") if p.strip()]
+            elif "|" in line:
+                parts = [p.strip() for p in line.split("|") if p.strip()]
+            elif "  " in line:
+                parts = [p.strip() for p in re.split(r"\s{2,}", line) if p.strip()]
+            else:
+                cleaned = line[2:].strip() if line.startswith("- ") else line
+                parts = cleaned.split(None, 2)
+            if not parts:
+                continue
+            if parts[0].lower() in ("id", "file_id") and len(parts) > 1 and parts[1].lower() in ("name", "title"):
+                continue
+            fid = parts[0]
+            fname = parts[1] if len(parts) >= 2 else fid
+            raw_mime = parts[2] if len(parts) >= 3 else "application/octet-stream"
+            mime = "application/vnd.google-apps.folder" if raw_mime.strip().lower() == "folder" else raw_mime
+            files.append({"id": fid, "name": fname, "mimeType": mime})
+        return files
+
+    def _read_file_via_cli(self, file_id: str) -> str:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_path = Path(tmp_dir) / "drive_export.txt"
+            cli_out: Dict[str, Any] = {}
+            exported = False
+            try:
+                cli_out = self._run_cli(["readonly", "export", file_id, str(out_path), "--format", "txt"])
+                exported = out_path.is_file() and out_path.stat().st_size > 0
+            except Exception:
+                exported = False
+
+            if not exported:
+                cli_out = self._run_cli(["readonly", "download", file_id, "--out", str(out_path)])
+
+            if out_path.is_file():
+                return out_path.read_text(encoding="utf-8", errors="replace")
+            return str(cli_out.get("raw") or "")
 
     @staticmethod
     def _chunk_text_for_arb19(text: str, max_bytes: int = 460) -> List[str]:
@@ -393,28 +512,79 @@ class GoogleDriveCapability(BaseCapability):
 
         raise RuntimeError(f"Acción '{action}' no disponible en modo carpeta local.")
 
-    def _execute_via_cli(self, action: str, params: Dict[str, Any]) -> CapabilityResult:
+    def _execute_via_cli(self, action: str, params: Dict[str, Any], workspace_id: str = "default_workspace") -> CapabilityResult:
         query = str(params.get("query") or "").strip()
-        if action in ("search_files", "list_files"):
-            args = ["readonly", "ls"]
-            if query:
-                args.extend(["--query", f"name contains '{query}'"])
+        folder_id = str(params.get("folder_id") or "").strip()
+        max_results = max(1, min(100, int(params.get("max_results", 25))))
+
+        if action == "list_files":
+            args = ["readonly", "ls", *([folder_id] if folder_id else []), "--max", str(max_results)]
             cli_out = self._run_cli(args)
+            files = self._parse_cli_files(cli_out)
+            lines = [f"- {f.get('name')} (id: {f.get('id')})" for f in files]
+            text = f"Archivos en Drive ({len(files)}):\n" + "\n".join(lines) if files else (cli_out.get("raw") or "Sin resultados en Google Drive.")
             return CapabilityResult(
                 success=True,
-                output_text=cli_out.get("raw") or "Sin resultados en Google Drive.",
-                data={"action": action, "result": cli_out.get("json") or cli_out.get("raw"), "backend": "cli"},
+                output_text=text,
+                data={"action": action, "files": files, "count": len(files), "backend": "cli"},
             )
+
+        if action == "search_files":
+            if not query:
+                args = ["readonly", "ls", *([folder_id] if folder_id else []), "--max", str(max_results)]
+            else:
+                args = [
+                    "readonly",
+                    "search",
+                    "--name-contains",
+                    query,
+                    *(["--parent-id", folder_id] if folder_id else []),
+                ]
+            cli_out = self._run_cli(args)
+            files = self._parse_cli_files(cli_out)
+            lines = [f"- {f.get('name')} (id: {f.get('id')})" for f in files]
+            text = f"Archivos en Drive ({len(files)}):\n" + "\n".join(lines) if files else (cli_out.get("raw") or "Sin resultados en Google Drive.")
+            return CapabilityResult(
+                success=True,
+                output_text=text,
+                data={"action": action, "files": files, "count": len(files), "backend": "cli"},
+            )
+
         if action == "read_file_content":
             file_id = str(params.get("file_id") or "").strip()
             if not file_id:
                 return CapabilityResult(success=False, output_text="", error_message="Falta parámetro obligatorio: file_id.")
-            cli_out = self._run_cli(["readonly", "cat", file_id])
+            content = self._read_file_via_cli(file_id)
             return CapabilityResult(
                 success=True,
-                output_text=cli_out.get("raw", ""),
-                data={"action": action, "file_id": file_id, "content": cli_out.get("raw", ""), "backend": "cli"},
+                output_text=content[:8000],
+                data={"action": action, "file_id": file_id, "content": content[:8000], "backend": "cli"},
             )
+
+        if action == "sync_knowledge_folder":
+            target_ws = str(params.get("target_workspace_id") or workspace_id)
+            args = ["readonly", "ls", *([folder_id] if folder_id else []), "--max", str(max_results)]
+            cli_out = self._run_cli(args)
+            files = self._parse_cli_files(cli_out)
+            docs: List[Dict[str, Any]] = []
+            for f in files:
+                fid = str(f.get("id") or "").strip()
+                mime = str(f.get("mimeType") or "")
+                if not fid or mime == "application/vnd.google-apps.folder":
+                    continue
+                try:
+                    text = self._read_file_via_cli(fid)
+                    if text.strip():
+                        docs.append({"id": fid, "name": f.get("name") or fid, "content": text})
+                except Exception:
+                    continue
+            indexed = self._index_documents_to_cognitive_memory(target_ws, docs)
+            return CapabilityResult(
+                success=True,
+                output_text=f"Sincronizados {len(docs)} documentos de Drive ({indexed} fragmentos en '{target_ws}').",
+                data={"action": action, "documents_count": len(docs), "indexed_chunks": indexed, "backend": "cli"},
+            )
+
         if action == "upload_file":
             local_path = str(params.get("local_path") or "").strip()
             if not local_path:
@@ -441,7 +611,7 @@ class GoogleDriveCapability(BaseCapability):
                 return self._execute_via_rest(action, params, token, workspace_id)
 
             if self._cli_binary or shutil.which("gdrive"):
-                return self._execute_via_cli(action, params)
+                return self._execute_via_cli(action, params, workspace_id)
 
             if self._local_sync_root is not None and self._local_sync_root.exists():
                 return self._execute_via_local_folder(action, params, workspace_id)

@@ -12,6 +12,7 @@ Dependencias Permitidas:
 """
 
 import os
+from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Type
 from .configuration import SystemConfiguration
 from .registry import Scope, ServiceRegistration
@@ -137,6 +138,9 @@ class DependencyContainer:
         from jarvis.security import (
             AuthenticationManager,
             CredentialStore,
+            EncodedSecretProvider,
+            FileBackedSecretProvider,
+            GoogleOAuthManager,
             IdentityProvider,
             RBACManager,
             Role,
@@ -194,6 +198,33 @@ class DependencyContainer:
         )
         container.register_factory("RBACManager", lambda c: RBACManager(), Scope.SINGLETON)
 
+        if cfg.infrastructure_mode == "real":
+            env_vault_path = os.environ.get("JARVIS_OAUTH_VAULT_PATH", "").strip()
+            if env_vault_path:
+                vault_path = env_vault_path
+            elif (
+                cfg.db_path
+                and cfg.db_path != ":memory:"
+                and not str(cfg.db_path).startswith("file:")
+                and os.path.dirname(cfg.db_path)
+            ):
+                vault_path = str(Path(cfg.db_path).parent / "oauth_vault.json")
+            else:
+                vault_path = "data/oauth_vault.json"
+            container.register_factory(
+                "SecretVault",
+                lambda c, _vp=vault_path: FileBackedSecretProvider(vault_path=_vp),
+                Scope.SINGLETON,
+            )
+        else:
+            container.register_factory("SecretVault", lambda c: EncodedSecretProvider(), Scope.SINGLETON)
+
+        container.register_factory(
+            "GoogleOAuthManager",
+            lambda c: GoogleOAuthManager(secret_vault=c.resolve("SecretVault")),
+            Scope.SINGLETON,
+        )
+
         # 1.6 Conectar Subpaquetes de Persistencia y Caché Multi-Tenant en DI (TASK-C3)
         from jarvis.performance.cache import ToolCache
         from jarvis.persistence.snapshot import SnapshotEngine
@@ -245,6 +276,7 @@ class DependencyContainer:
                 cognitive_engine=c.resolve("CognitiveEngine"),
                 memory_engine=c.resolve("MemoryEngine"),
                 tool_cache=c.resolve("ToolCache"),
+                secret_vault=c.resolve("SecretVault"),
             ),
             Scope.SINGLETON,
         )

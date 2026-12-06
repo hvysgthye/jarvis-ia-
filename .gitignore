@@ -138,6 +138,11 @@ skills-lock.json
 frontend/node_modules/
 frontend/.next/
 *.tsbuildinfo
+logs/
+data/
 /data/
+*.vault_key
+.vault_key
+data/oauth_vault.json
 scripts/whatsapp_bridge/node_modules/
 scripts/whatsapp_bridge/auth_info_baileys/

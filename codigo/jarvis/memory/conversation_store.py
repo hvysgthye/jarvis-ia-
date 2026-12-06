@@ -104,6 +104,91 @@ class ConversationStore:
             turns = self._memory_turns.get((ws, sid), [])
             return [{"role": str(t["role"]), "content": str(t["content"])} for t in turns[-safe_limit:]]
 
+    def get_history_detailed(self, workspace_id: str, session_id: str, limit: int = 50) -> List[Dict[str, object]]:
+        ws = (workspace_id or "").strip()
+        sid = (session_id or "").strip()
+        if not ws or not sid:
+            return []
+        safe_limit = max(1, int(limit))
+        with self._lock:
+            if self.db_path:
+                conn = self._get_conn()
+                rows = conn.execute(
+                    """
+                    SELECT role, content, timestamp FROM (
+                        SELECT id, role, content, timestamp FROM conversation_turns
+                        WHERE workspace_id = ? AND session_id = ?
+                        ORDER BY id DESC LIMIT ?
+                    ) ORDER BY id ASC
+                    """,
+                    (ws, sid, safe_limit),
+                ).fetchall()
+                return [
+                    {"role": str(r[0]), "content": str(r[1]), "timestamp": float(r[2])}
+                    for r in rows
+                ]
+            turns = self._memory_turns.get((ws, sid), [])
+            return [
+                {
+                    "role": str(t["role"]),
+                    "content": str(t["content"]),
+                    "timestamp": float(t.get("timestamp", 0.0)),
+                }
+                for t in turns[-safe_limit:]
+            ]
+
+    def list_sessions(self, workspace_id: str, limit: int = 30) -> List[Dict[str, object]]:
+        ws = (workspace_id or "").strip()
+        if not ws:
+            return []
+        safe_limit = max(1, int(limit))
+        with self._lock:
+            if self.db_path:
+                conn = self._get_conn()
+                rows = conn.execute(
+                    """
+                    SELECT session_id, COUNT(*) AS turn_count, MAX(timestamp) AS updated_at, MAX(id) AS max_id
+                    FROM conversation_turns
+                    WHERE workspace_id = ?
+                    GROUP BY session_id
+                    ORDER BY updated_at DESC, max_id DESC
+                    LIMIT ?
+                    """,
+                    (ws, safe_limit),
+                ).fetchall()
+                sessions: List[Dict[str, object]] = []
+                for sid, turn_count, updated_at, max_id in rows:
+                    preview_row = conn.execute(
+                        "SELECT content FROM conversation_turns WHERE id = ?",
+                        (max_id,),
+                    ).fetchone()
+                    preview_raw = str(preview_row[0]) if preview_row else ""
+                    sessions.append(
+                        {
+                            "session_id": str(sid),
+                            "turn_count": int(turn_count),
+                            "updated_at": float(updated_at or 0.0),
+                            "preview": preview_raw.replace("\n", " ")[:120],
+                        }
+                    )
+                return sessions
+
+            mem_sessions: List[Dict[str, object]] = []
+            for (item_ws, sid), turns in self._memory_turns.items():
+                if item_ws != ws or not turns:
+                    continue
+                last = turns[-1]
+                mem_sessions.append(
+                    {
+                        "session_id": str(sid),
+                        "turn_count": len(turns),
+                        "updated_at": float(last.get("timestamp", 0.0)),
+                        "preview": str(last.get("content", "")).replace("\n", " ")[:120],
+                    }
+                )
+            mem_sessions.sort(key=lambda item: float(item["updated_at"]), reverse=True)
+            return mem_sessions[:safe_limit]
+
     def clear_session(self, workspace_id: str, session_id: str) -> None:
         ws = (workspace_id or "").strip()
         sid = (session_id or "").strip()

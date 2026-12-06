@@ -1,6 +1,8 @@
 import asyncio
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
+import html
+import json
 import logging
 import os
 import time
@@ -9,17 +11,19 @@ import uuid
 import anyio
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse
 import httpx
 from pydantic import BaseModel, Field, field_validator
 from starlette import status
 
+from jarvis.agents.contracts import AgentTaskRequest, ExecutionContext
 from jarvis.core.exceptions import CoreException
 from jarvis.core.lifecycle import CoreState
 from jarvis.events.contracts import SystemEvent
 from jarvis.events.exceptions import SecurityPolicyException, WorkspaceAccessDeniedException
 from jarvis.events.subscribers import EventSubscriber, SubscriberPool
 from jarvis.events.workspace_registry import WorkspaceRegistry
+from jarvis.memory.contracts import EvaluationVerdict, MemoryQuery, MemoryType
 from jarvis.resilience.rate_limiter import RateLimiter, RateLimiterExceededException
 from jarvis.security.contracts import UserIdentity
 
@@ -164,7 +168,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_origins,
     allow_credentials=False,
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Workspace-ID", "X-Idempotency-Key"],
 )
 
@@ -262,6 +266,33 @@ class OmnichannelCheckPayload(BaseModel):
     gmail_query: str = Field(default="is:unread", max_length=512)
     notify_owner: bool = True
     max_emails: int = Field(default=10, ge=1, le=50)
+
+
+class MemoryCreatePayload(BaseModel):
+    content: str = Field(..., min_length=1, max_length=8000)
+    memory_type: str = Field(default="SEMANTIC", max_length=64)
+    tags: Optional[list[str]] = None
+    metadata: Optional[dict] = None
+
+    @field_validator("content")
+    @classmethod
+    def content_must_not_be_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("content must not be empty or whitespace")
+        return value
+
+
+class GoogleOAuthConfigPayload(BaseModel):
+    client_id: str = Field(..., min_length=1, max_length=512)
+    client_secret: str = Field(..., min_length=1, max_length=512)
+
+    @field_validator("client_id", "client_secret")
+    @classmethod
+    def credential_must_not_be_blank(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("client_id and client_secret must not be blank")
+        return cleaned
 
 
 class WebSocketMissionSubscriber(EventSubscriber):
@@ -1119,10 +1150,43 @@ def get_whatsapp_status(
     bridge_health: Optional[dict] = None
     if probe_bridge:
         try:
-            resp = httpx.get(f"{bridge_url}/health", timeout=0.6)
-            bridge_health = resp.json() if resp.status_code == 200 else {"status": "error", "code": resp.status_code}
+            resp = httpx.get(f"{bridge_url}/status", timeout=1.2)
+            if resp.status_code != 200:
+                resp = httpx.get(f"{bridge_url}/health", timeout=1.2)
+            if resp.status_code == 200:
+                raw_bridge = resp.json()
+                if isinstance(raw_bridge, dict):
+                    bridge_health = {
+                        **raw_bridge,
+                        "status": raw_bridge.get("status", "ok"),
+                        "bridge_status": raw_bridge.get("bridge_status") or raw_bridge.get("status") or "unknown",
+                        "connected": bool(raw_bridge.get("connected", False)),
+                        "qr_data_url": raw_bridge.get("qr_data_url"),
+                        "user": raw_bridge.get("user"),
+                        "lastError": raw_bridge.get("lastError"),
+                    }
+                else:
+                    bridge_health = {"status": "ok", "bridge_status": "unknown", "connected": False, "qr_data_url": None, "user": None, "lastError": None}
+            else:
+                bridge_health = {
+                    "status": "error",
+                    "bridge_status": "error",
+                    "connected": False,
+                    "qr_data_url": None,
+                    "user": None,
+                    "lastError": f"HTTP {resp.status_code}",
+                    "code": resp.status_code,
+                }
         except Exception as exc:  # noqa: BLE001
-            bridge_health = {"status": "offline", "error": str(exc)}
+            bridge_health = {
+                "status": "offline",
+                "bridge_status": "offline",
+                "connected": False,
+                "qr_data_url": None,
+                "user": None,
+                "lastError": str(exc),
+                "error": str(exc),
+            }
 
     return {
         "workspace_id": ws_id,
@@ -1219,4 +1283,529 @@ def trigger_omnichannel_check(
         "owner_notified": bool(getattr(res, "owner_notified", False)),
         "alert_text": str(getattr(res, "alert_text", "")),
         "errors": list(getattr(res, "errors", ()) or ()),
+    }
+
+
+@app.post("/api/v1/channels/whatsapp/bridge/{action}")
+def control_whatsapp_bridge(
+    action: str,
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Reenvía comandos de control (reconnect/logout) al puente local de WhatsApp Baileys."""
+    ws_id = x_workspace_id.strip()
+    _authenticate_http_request(authorization, ws_id, "write", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    clean_action = action.strip().lower()
+    if clean_action not in ("reconnect", "logout"):
+        raise HTTPException(status_code=400, detail="Unsupported bridge action; allowed: reconnect, logout")
+
+    bridge_url = os.environ.get("JARVIS_WA_BRIDGE_URL", "http://127.0.0.1:8090").rstrip("/")
+    try:
+        resp = httpx.post(f"{bridge_url}/{clean_action}", timeout=5.0)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"WhatsApp bridge unreachable: {exc}")
+
+    if resp.status_code >= 400:
+        raise HTTPException(status_code=502, detail=f"WhatsApp bridge error ({resp.status_code})")
+
+    try:
+        body = resp.json()
+    except ValueError:
+        body = {"raw": resp.text}
+    if isinstance(body, dict):
+        return {"ok": True, "workspace_id": ws_id, "action": clean_action, **body}
+    return {"ok": True, "workspace_id": ws_id, "action": clean_action, "result": body}
+
+
+@app.get("/api/v1/sessions")
+async def list_workspace_sessions(
+    limit: int = Query(default=30, ge=1, le=100),
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Lista sesiones conversacionales activas del workspace."""
+    ws_id = x_workspace_id.strip()
+    _authenticate_http_request(authorization, ws_id, "read", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    conv_store = container.resolve("ConversationStore")
+    sessions = await anyio.to_thread.run_sync(conv_store.list_sessions, ws_id, limit)
+    return {"workspace_id": ws_id, "sessions": sessions}
+
+
+@app.get("/api/v1/sessions/{session_id}/history")
+async def get_session_history(
+    session_id: str,
+    limit: int = Query(default=50, ge=1, le=200),
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Devuelve el historial detallado de turnos de una sesión."""
+    ws_id = x_workspace_id.strip()
+    _authenticate_http_request(authorization, ws_id, "read", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    conv_store = container.resolve("ConversationStore")
+    messages = await anyio.to_thread.run_sync(conv_store.get_history_detailed, ws_id, session_id, limit)
+    return {"workspace_id": ws_id, "session_id": session_id, "messages": messages}
+
+
+@app.delete("/api/v1/sessions/{session_id}")
+async def delete_workspace_session(
+    session_id: str,
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Elimina los turnos persistidos de una sesión en el workspace."""
+    ws_id = x_workspace_id.strip()
+    _authenticate_http_request(authorization, ws_id, "write", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    conv_store = container.resolve("ConversationStore")
+    await anyio.to_thread.run_sync(conv_store.clear_session, ws_id, session_id)
+    return {"workspace_id": ws_id, "session_id": session_id, "deleted": True}
+
+
+@app.get("/api/v1/memory/search")
+async def search_workspace_memory(
+    q: Optional[str] = Query(default=None, max_length=512),
+    query: Optional[str] = Query(default=None, max_length=512),
+    limit: int = Query(default=20, ge=1, le=100),
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Busca o lista memorias cognitivas del workspace."""
+    ws_id = x_workspace_id.strip()
+    _authenticate_http_request(authorization, ws_id, "read", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    search_text = (q if q is not None else (query or "")).strip()
+    mem_engine = container.resolve("MemoryEngine")
+    mem_query = MemoryQuery(workspace_id=ws_id, query_text=search_text, limit=limit)
+    res = await anyio.to_thread.run_sync(mem_engine.query_context, mem_query)
+    items = [
+        {
+            "memory_id": item.memory_id,
+            "workspace_id": item.workspace_id,
+            "memory_type": item.memory_type.value if hasattr(item.memory_type, "value") else str(item.memory_type),
+            "content": item.content,
+            "tags": list(item.tags or ()),
+            "metadata": _to_json_safe(item.metadata) if item.metadata else {},
+            "timestamp": float(item.timestamp or 0.0),
+        }
+        for item in res.items
+    ]
+    return {"workspace_id": ws_id, "query": search_text, "count": len(items), "items": items}
+
+
+@app.post("/api/v1/memory", status_code=201)
+async def create_workspace_memory(
+    payload: MemoryCreatePayload,
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Crea una nueva nota en la memoria cognitiva del workspace."""
+    ws_id = x_workspace_id.strip()
+    _authenticate_http_request(authorization, ws_id, "write", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    raw_type = (payload.memory_type or "SEMANTIC").strip().upper()
+    try:
+        mem_type = MemoryType[raw_type]
+    except KeyError:
+        raise HTTPException(status_code=400, detail=f"Invalid memory_type: {payload.memory_type}")
+
+    meta = dict(payload.metadata or {})
+    if payload.tags:
+        meta["tags"] = list(payload.tags)
+
+    mem_engine = container.resolve("MemoryEngine")
+    eval_res = await anyio.to_thread.run_sync(
+        mem_engine.evaluate_and_store,
+        ws_id,
+        payload.content.strip(),
+        mem_type,
+        meta,
+    )
+    if eval_res.verdict == EvaluationVerdict.DISCARD or eval_res.proposed_item is None:
+        raise HTTPException(status_code=400, detail=eval_res.reason)
+    if eval_res.requires_user_confirmation:
+        await anyio.to_thread.run_sync(mem_engine.save_confirmed_item, eval_res.proposed_item)
+
+    item = eval_res.proposed_item
+    return {
+        "workspace_id": ws_id,
+        "memory_id": item.memory_id,
+        "memory_type": item.memory_type.value if hasattr(item.memory_type, "value") else str(item.memory_type),
+        "content": item.content,
+        "timestamp": float(item.timestamp or 0.0),
+    }
+
+
+@app.delete("/api/v1/memory/{memory_id}")
+async def delete_workspace_memory(
+    memory_id: str,
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Marca como eliminada una memoria del workspace."""
+    ws_id = x_workspace_id.strip()
+    _authenticate_http_request(authorization, ws_id, "write", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    mem_engine = container.resolve("MemoryEngine")
+    await anyio.to_thread.run_sync(mem_engine.forget, ws_id, memory_id)
+    return {"workspace_id": ws_id, "memory_id": memory_id, "deleted": True}
+
+
+@app.get("/api/v1/skills/catalog")
+def get_skills_catalog(
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Retorna el catálogo completo de Skills declarativas, herramientas MCP y capacidades."""
+    ws_id = x_workspace_id.strip()
+    _authenticate_http_request(authorization, ws_id, "read", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    skills_list: list = []
+    try:
+        loader = container.resolve("SkillLoader")
+        list_fn = getattr(loader, "list_skills", None) or getattr(loader, "get_loaded_skills", None)
+        raw_skills = list_fn() if callable(list_fn) else []
+        for sk in raw_skills:
+            name = str(getattr(sk, "name", sk))
+            skills_list.append(
+                {
+                    "skill_id": str(getattr(sk, "skill_id", name)),
+                    "name": name,
+                    "description": str(getattr(sk, "description", "")),
+                    "allowed_tools": [str(t) for t in (getattr(sk, "allowed_tools", ()) or ())],
+                    "requires_confirmation": bool(getattr(sk, "requires_confirmation", False)),
+                    "target": f"skill:{name}",
+                }
+            )
+    except Exception:  # noqa: BLE001
+        pass
+
+    mcp_servers: list = []
+    mcp_tools: list = []
+    mcp_tool_details: list = []
+    try:
+        mcp_reg = container.resolve("MCPRegistry")
+        list_srv = getattr(mcp_reg, "list_servers", None)
+        if callable(list_srv):
+            mcp_servers = [str(s) for s in list_srv()]
+        list_tools = getattr(mcp_reg, "list_tools", None)
+        if callable(list_tools):
+            for tool in list_tools():
+                srv_name = str(getattr(tool, "server_name", ""))
+                tool_name = str(getattr(tool, "name", tool))
+                mcp_tools.append(f"{srv_name}:{tool_name}" if srv_name else tool_name)
+                mcp_tool_details.append(
+                    {
+                        "server_name": srv_name,
+                        "name": tool_name,
+                        "description": str(getattr(tool, "description", "")),
+                        "requires_confirmation": bool(getattr(tool, "requires_confirmation", True)),
+                        "target": f"mcp:{srv_name}:{tool_name}" if srv_name else tool_name,
+                    }
+                )
+    except Exception:  # noqa: BLE001
+        pass
+
+    capabilities_list: list = []
+    try:
+        agent_engine = container.resolve("AgentEngine")
+        cap_reg = getattr(agent_engine, "capability_registry", None)
+        list_caps = getattr(cap_reg, "list_capabilities", None)
+        if callable(list_caps):
+            capabilities_list = sorted(str(c) for c in list_caps())
+    except Exception:  # noqa: BLE001
+        pass
+
+    return {
+        "workspace_id": ws_id,
+        "skills": skills_list,
+        "mcp_servers": mcp_servers,
+        "mcp_tools": mcp_tools,
+        "mcp_tool_details": mcp_tool_details,
+        "capabilities": capabilities_list,
+    }
+
+
+@app.get("/api/v1/integrations/google/status")
+def get_google_integration_status(
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Retorna el estado de autenticación Google (OAuth Vault, env, CLI)."""
+    ws_id = x_workspace_id.strip()
+    _authenticate_http_request(authorization, ws_id, "read", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    oauth_mgr = container.resolve("GoogleOAuthManager")
+    return {"workspace_id": ws_id, **oauth_mgr.get_status()}
+
+
+@app.post("/api/v1/integrations/google/oauth/config")
+def save_google_oauth_config(
+    payload: GoogleOAuthConfigPayload,
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Guarda CLIENT_ID y CLIENT_SECRET de Google OAuth2 en la bóveda cifrada."""
+    ws_id = x_workspace_id.strip()
+    _authenticate_http_request(authorization, ws_id, "write", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    oauth_mgr = container.resolve("GoogleOAuthManager")
+    try:
+        res = oauth_mgr.save_client_credentials(payload.client_id, payload.client_secret)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"workspace_id": ws_id, **res, **oauth_mgr.get_status()}
+
+
+@app.get("/api/v1/integrations/google/oauth/start")
+def start_google_oauth(
+    redirect_uri: Optional[str] = Query(default=None, max_length=1024),
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Inicia flujo OAuth2 + PKCE para Google y devuelve URL de autorización."""
+    ws_id = x_workspace_id.strip()
+    _authenticate_http_request(authorization, ws_id, "write", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    oauth_mgr = container.resolve("GoogleOAuthManager")
+    try:
+        res = oauth_mgr.start_authorization(workspace_id=ws_id, redirect_uri=redirect_uri)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"workspace_id": ws_id, **res}
+
+
+@app.get("/api/v1/integrations/google/oauth/callback", response_class=HTMLResponse)
+async def google_oauth_callback(
+    code: Optional[str] = Query(default=None),
+    state: Optional[str] = Query(default=None),
+    error: Optional[str] = Query(default=None),
+    container: Any = Depends(get_container),
+):
+    """Callback OAuth2 de Google (popup) que intercambia el código y notifica a window.opener."""
+    if error:
+        safe_err = html.escape(error)
+        return HTMLResponse(
+            content=(
+                "<!doctype html><html lang='es'><head><meta charset='utf-8'>"
+                "<title>Error OAuth2 Google</title></head>"
+                "<body style='font-family:sans-serif;background:#070b12;color:#ff6b81;padding:24px;'>"
+                f"<h2>Error de autorización Google</h2><p>{safe_err}</p></body></html>"
+            ),
+            status_code=400,
+        )
+    if not code or not state:
+        return HTMLResponse(
+            content=(
+                "<!doctype html><html lang='es'><head><meta charset='utf-8'>"
+                "<title>Callback OAuth2 inválido</title></head>"
+                "<body style='font-family:sans-serif;background:#070b12;color:#ff6b81;padding:24px;'>"
+                "<h2>Faltan parámetros code o state</h2></body></html>"
+            ),
+            status_code=400,
+        )
+
+    oauth_mgr = container.resolve("GoogleOAuthManager")
+    try:
+        result = await anyio.to_thread.run_sync(oauth_mgr.handle_callback, code, state)
+    except Exception as exc:  # noqa: BLE001
+        safe_err = html.escape(str(exc))
+        return HTMLResponse(
+            content=(
+                "<!doctype html><html lang='es'><head><meta charset='utf-8'>"
+                "<title>Error OAuth2 Google</title></head>"
+                "<body style='font-family:sans-serif;background:#070b12;color:#ff6b81;padding:24px;'>"
+                f"<h2>No se pudo completar OAuth2</h2><p>{safe_err}</p></body></html>"
+            ),
+            status_code=400,
+        )
+
+    connected_email = str(result.get("connected_email") or "")
+    safe_email_html = html.escape(connected_email or "Cuenta Google")
+    msg_payload = json.dumps(
+        {
+            "type": "JARVIS_GOOGLE_OAUTH_OK",
+            "connected_email": connected_email,
+            "workspace_id": result.get("workspace_id", "default_workspace"),
+        }
+    )
+    return HTMLResponse(
+        content=(
+            "<!doctype html><html lang='es'><head><meta charset='utf-8'>"
+            "<title>Google Conectado — JARVIS</title></head>"
+            "<body style='font-family:sans-serif;background:#070b12;color:#00f0ff;padding:24px;'>"
+            "<h2>Google conectado correctamente</h2>"
+            f"<p style='color:#e6f4ff;'>Cuenta: {safe_email_html}</p>"
+            "<p style='color:#9fb4c7;'>Puedes cerrar esta ventana.</p>"
+            "<script>"
+            f"try{{if(window.opener){{window.opener.postMessage({msg_payload},'*');}}}}catch(e){{}}"
+            "setTimeout(function(){window.close();},400);"
+            "</script></body></html>"
+        ),
+        status_code=200,
+    )
+
+
+@app.post("/api/v1/integrations/google/oauth/disconnect")
+def disconnect_google_oauth(
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Elimina tokens OAuth2 de Google de la bóveda cifrada."""
+    ws_id = x_workspace_id.strip()
+    _authenticate_http_request(authorization, ws_id, "write", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    oauth_mgr = container.resolve("GoogleOAuthManager")
+    res = oauth_mgr.disconnect()
+    return {"workspace_id": ws_id, **res, **oauth_mgr.get_status()}
+
+
+@app.get("/api/v1/integrations/gmail/messages")
+async def list_gmail_messages_quick(
+    q: Optional[str] = Query(default=None, max_length=512),
+    query: Optional[str] = Query(default=None, max_length=512),
+    max_results: int = Query(default=10, ge=1, le=50),
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Consulta rápida de bandeja Gmail vía GmailCapability (REST/OAuth o CLI)."""
+    ws_id = x_workspace_id.strip()
+    identity = _authenticate_http_request(authorization, ws_id, "read", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    resolved_query = (q if q is not None else (query or "is:unread")).strip() or "is:unread"
+    agent_engine = container.resolve("AgentEngine")
+    gmail_cap = agent_engine.capability_registry.resolve("GMAIL_CAPABILITY")
+    req = AgentTaskRequest(
+        task_id=f"gw_gm_{uuid.uuid4().hex[:8]}",
+        mission_id=f"gw_gm_{uuid.uuid4().hex[:8]}",
+        agent_type="GMAIL_CAPABILITY",
+        objective="Listar correos Gmail",
+        parameters={"action": "list_messages", "query": resolved_query, "max_results": max_results},
+        execution_context=ExecutionContext(
+            workspace_id=ws_id,
+            user_id=identity.user_id if identity is not None else "api_user",
+        ),
+    )
+    res = await anyio.to_thread.run_sync(gmail_cap.execute, req)
+    if not res.success:
+        return {
+            "workspace_id": ws_id,
+            "ok": False,
+            "query": resolved_query,
+            "count": 0,
+            "messages": [],
+            "error": res.error_message,
+        }
+    data = dict(res.data or {})
+    messages = list(data.get("messages") or [])
+    return {
+        "workspace_id": ws_id,
+        "ok": True,
+        "query": resolved_query,
+        "count": len(messages),
+        "messages": _to_json_safe(messages),
+        "summary": res.output_text,
+        "backend": str(data.get("backend") or "unknown"),
+    }
+
+
+@app.get("/api/v1/integrations/gdrive/files")
+async def list_gdrive_files_quick(
+    q: Optional[str] = Query(default=None, max_length=512),
+    query: Optional[str] = Query(default=None, max_length=512),
+    folder_id: Optional[str] = Query(default=None, max_length=256),
+    max_results: int = Query(default=20, ge=1, le=100),
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Listado/búsqueda rápida de Google Drive vía GoogleDriveCapability (REST/OAuth o CLI)."""
+    ws_id = x_workspace_id.strip()
+    identity = _authenticate_http_request(authorization, ws_id, "read", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    resolved_query = (q if q is not None else (query or "")).strip()
+    action = "search_files" if resolved_query else "list_files"
+    agent_engine = container.resolve("AgentEngine")
+    drive_cap = agent_engine.capability_registry.resolve("GDRIVE_CAPABILITY")
+    req = AgentTaskRequest(
+        task_id=f"gw_gd_{uuid.uuid4().hex[:8]}",
+        mission_id=f"gw_gd_{uuid.uuid4().hex[:8]}",
+        agent_type="GDRIVE_CAPABILITY",
+        objective="Listar archivos Google Drive",
+        parameters={
+            "action": action,
+            "query": resolved_query,
+            "folder_id": (folder_id or "").strip(),
+            "max_results": max_results,
+        },
+        execution_context=ExecutionContext(
+            workspace_id=ws_id,
+            user_id=identity.user_id if identity is not None else "api_user",
+        ),
+    )
+    res = await anyio.to_thread.run_sync(drive_cap.execute, req)
+    if not res.success:
+        return {
+            "workspace_id": ws_id,
+            "ok": False,
+            "query": resolved_query,
+            "folder_id": (folder_id or "").strip(),
+            "count": 0,
+            "files": [],
+            "error": res.error_message,
+        }
+    data = dict(res.data or {})
+    files = list(data.get("files") or [])
+    return {
+        "workspace_id": ws_id,
+        "ok": True,
+        "query": resolved_query,
+        "folder_id": (folder_id or "").strip(),
+        "count": len(files),
+        "files": _to_json_safe(files),
+        "summary": res.output_text,
+        "backend": str(data.get("backend") or "unknown"),
     }

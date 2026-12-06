@@ -6,9 +6,12 @@ con confirmación explícita obligatoria (ADR-002).
 
 import base64
 from email.message import EmailMessage
+import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -117,6 +120,7 @@ class GmailCapability(BaseCapability):
                 if access_token and self._secret_vault is not None and hasattr(self._secret_vault, "set_secret"):
                     try:
                         self._secret_vault.set_secret("GMAIL_ACCESS_TOKEN", access_token)
+                        self._secret_vault.set_secret("GOOGLE_ACCESS_TOKEN", access_token)
                     except Exception:
                         pass
                 return access_token
@@ -151,6 +155,8 @@ class GmailCapability(BaseCapability):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=25,
             check=False,
             shell=False,
@@ -162,10 +168,42 @@ class GmailCapability(BaseCapability):
         if not out:
             return {"raw": ""}
         try:
-            import json
             return {"json": json.loads(out), "raw": out}
         except ValueError:
             return {"raw": out}
+
+    @staticmethod
+    def _normalize_cli_messages(raw_json: Any) -> List[Dict[str, Any]]:
+        if isinstance(raw_json, list):
+            items = raw_json
+        elif isinstance(raw_json, dict):
+            candidate = (
+                raw_json.get("messages")
+                or raw_json.get("threads")
+                or raw_json.get("items")
+                or raw_json.get("results")
+            )
+            if isinstance(candidate, list):
+                items = candidate
+            elif "id" in raw_json or "subject" in raw_json:
+                items = [raw_json]
+            else:
+                items = []
+        else:
+            items = []
+
+        normalized: List[Dict[str, Any]] = []
+        for item in items:
+            if isinstance(item, dict):
+                normalized.append({
+                    **item,
+                    "id": item.get("id") or item.get("message_id") or item.get("threadId") or "",
+                    "from": item.get("from") or item.get("sender") or item.get("From") or "",
+                    "subject": item.get("subject") or item.get("Subject") or "",
+                    "snippet": item.get("snippet") or item.get("body") or "",
+                    "date": item.get("date") or item.get("Date") or "",
+                })
+        return normalized
 
     @staticmethod
     def _build_raw_mime(to_addr: str, subject: str, body: str, thread_id: Optional[str] = None) -> Dict[str, Any]:
@@ -363,14 +401,49 @@ class GmailCapability(BaseCapability):
 
         return CapabilityResult(success=False, output_text="", error_message=f"Acción Gmail no soportada: {action}")
 
+    def _enrich_cli_messages(self, messages: List[Dict[str, Any]], cap: int = 8) -> List[Dict[str, Any]]:
+        enriched: List[Dict[str, Any]] = []
+        fetched = 0
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            msg_id = str(msg.get("id") or "").strip()
+            has_meta = bool(msg.get("subject") or msg.get("from") or msg.get("snippet"))
+            if msg_id and not has_meta and fetched < cap:
+                fetched += 1
+                try:
+                    detail = self._run_cli(["readonly", "get", msg_id, "--json"]).get("json")
+                    if isinstance(detail, dict):
+                        hdrs = {
+                            str(h.get("name", "")).lower(): str(h.get("value", ""))
+                            for h in (detail.get("payload", {}) or {}).get("headers", [])
+                            if isinstance(h, dict)
+                        }
+                        enriched.append({
+                            **msg,
+                            "from": hdrs.get("from", msg.get("from", "")),
+                            "subject": hdrs.get("subject", msg.get("subject", "")),
+                            "date": hdrs.get("date", msg.get("date", "")),
+                            "snippet": detail.get("snippet") or msg.get("snippet", ""),
+                            "labelIds": detail.get("labelIds") or msg.get("labelIds") or [],
+                        })
+                        continue
+                except Exception:
+                    pass
+            enriched.append(msg)
+        return enriched
+
     def _execute_via_cli(self, action: str, params: Dict[str, Any]) -> CapabilityResult:
         query = str(params.get("query") or ("is:unread" if action in ("list_unread", "summarize_inbox") else "in:inbox")).strip()
         max_results = max(1, min(50, int(params.get("max_results", 10))))
 
         if action in ("list_messages", "list_unread", "summarize_inbox"):
-            cli_out = self._run_cli(["readonly", "search", query, "--max", str(max_results), "--json"])
-            raw_json = cli_out.get("json")
-            messages = raw_json if isinstance(raw_json, list) else (raw_json.get("messages", []) if isinstance(raw_json, dict) else [])
+            if query.startswith("-"):
+                search_args = ["readonly", "search", "--max", str(max_results), "--json", "--", query]
+            else:
+                search_args = ["readonly", "search", query, "--max", str(max_results), "--json"]
+            cli_out = self._run_cli(search_args)
+            messages = self._enrich_cli_messages(self._normalize_cli_messages(cli_out.get("json")))
             summary = self._summarize_messages(messages, query) if messages else (cli_out.get("raw") or f"Sin correos para '{query}'.")
             return CapabilityResult(
                 success=True,
@@ -379,10 +452,14 @@ class GmailCapability(BaseCapability):
             )
 
         if action == "read_message":
+            msg_id = str(params.get("message_id") or "").strip()
             search_term = str(params.get("message_id") or params.get("query") or "").strip()
             if not search_term:
                 return CapabilityResult(success=False, output_text="", error_message="Falta parámetro 'message_id' o 'query'.")
-            cli_out = self._run_cli(["readonly", "read", search_term, "--max", "1", "--json"])
+            if msg_id and " " not in msg_id:
+                cli_out = self._run_cli(["readonly", "get", msg_id])
+            else:
+                cli_out = self._run_cli(["readonly", "read", search_term, "--max", "1"])
             return CapabilityResult(
                 success=True,
                 output_text=cli_out.get("raw", ""),
@@ -395,7 +472,12 @@ class GmailCapability(BaseCapability):
             body = str(params.get("body") or "").strip()
             if not to_addr or not subject:
                 return CapabilityResult(success=False, output_text="", error_message="Faltan parámetros 'to' o 'subject'.")
-            cli_out = self._run_cli(["mutate", "create-draft", "--to", to_addr, "--subject", subject, "--body", body])
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                body_path = Path(tmp_dir) / "draft.md"
+                body_path.write_text(body, encoding="utf-8")
+                cli_out = self._run_cli(
+                    ["mutate", "create-draft", "--to", to_addr, "--subject", subject, "--md", "--body-file", str(body_path)]
+                )
             return CapabilityResult(
                 success=True,
                 output_text=cli_out.get("raw") or f"Borrador creado para {to_addr}.",
@@ -408,11 +490,27 @@ class GmailCapability(BaseCapability):
             body = str(params.get("body") or "").strip()
             if not to_addr or not body:
                 return CapabilityResult(success=False, output_text="", error_message="Faltan parámetros 'to' o 'body'.")
-            cli_out = self._run_cli(["mutate", "send", "--to", to_addr, "--subject", subject, "--body", body])
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                body_path = Path(tmp_dir) / "message.md"
+                body_path.write_text(body, encoding="utf-8")
+                cli_out = self._run_cli(
+                    ["mutate", "send", "--to", to_addr, "--subject", subject, "--md", "--body-file", str(body_path)]
+                )
             return CapabilityResult(
                 success=True,
                 output_text=cli_out.get("raw") or f"Correo enviado a {to_addr}.",
                 data={"action": action, "to": to_addr, "subject": subject, "backend": "cli"},
+            )
+
+        if action == "trash_message":
+            msg_id = str(params.get("message_id") or "").strip()
+            if not msg_id:
+                return CapabilityResult(success=False, output_text="", error_message="Falta parámetro obligatorio: message_id.")
+            cli_out = self._run_cli(["mutate", "trash", msg_id])
+            return CapabilityResult(
+                success=True,
+                output_text=cli_out.get("raw") or f"Mensaje {msg_id} movido a papelera.",
+                data={"action": action, "message_id": msg_id, "backend": "cli"},
             )
 
         return CapabilityResult(success=False, output_text="", error_message=f"Acción Gmail CLI no soportada: {action}")

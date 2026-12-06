@@ -76,6 +76,20 @@ export interface WhatsAppPendingItem {
   status: string;
 }
 
+export interface WhatsAppBridgeHealth {
+  status?: string;
+  bridge_status?: string;
+  connected?: boolean;
+  qr?: string | null;
+  qr_data_url?: string | null;
+  qr_ascii?: string | null;
+  user?: { id?: string; name?: string } | null;
+  lastError?: string | null;
+  error?: string;
+  code?: number;
+  [key: string]: unknown;
+}
+
 export interface WhatsAppStatusResponse {
   workspace_id: string;
   policy: WhatsAppPolicy;
@@ -83,7 +97,17 @@ export interface WhatsAppStatusResponse {
   pending: WhatsAppPendingItem[];
   proactive_monitor: Record<string, unknown>;
   bridge_url: string;
-  bridge_health: Record<string, unknown> | null;
+  bridge_health: WhatsAppBridgeHealth | null;
+}
+
+export interface WhatsAppBridgeControlResponse {
+  status?: string;
+  action?: string;
+  bridge_status?: string;
+  connected?: boolean;
+  qr_data_url?: string | null;
+  message?: string;
+  [key: string]: unknown;
 }
 
 export interface OmnichannelCheckResponse {
@@ -121,10 +145,110 @@ export interface MissionEventFrame {
   payload: Record<string, unknown>;
 }
 
+export interface SessionSummary {
+  session_id: string;
+  turn_count: number;
+  updated_at: number;
+  preview: string;
+}
+
+export interface SessionTurn {
+  role: string;
+  content: string;
+  timestamp?: number;
+}
+
+export interface MemoryEntry {
+  memory_id: string;
+  workspace_id?: string;
+  memory_type?: string;
+  content: string;
+  lifecycle_state?: string;
+  tags?: string[];
+  timestamp?: number;
+  score?: number;
+}
+
+export interface SkillCatalogItem {
+  skill_id?: string;
+  name: string;
+  description: string;
+  allowed_tools?: string[];
+  requires_confirmation?: boolean;
+  instructions?: string;
+  source_path?: string | null;
+}
+
+export interface SkillsCatalogResponse {
+  skills: SkillCatalogItem[];
+  mcp_servers?: string[];
+  mcp_tools?: string[];
+  capabilities?: string[];
+}
+
+export interface GoogleStatusResponse {
+  configured: boolean;
+  auth_source: "oauth_vault" | "env" | "cli" | "none" | string;
+  connected_email: string;
+  has_client_credentials: boolean;
+  gmail_cli_available: boolean;
+  gdrive_cli_available: boolean;
+  redirect_uri: string;
+}
+
+export interface GoogleOAuthStartResponse {
+  authorization_url: string;
+  state: string;
+  redirect_uri: string;
+}
+
+export interface GmailMessageItem {
+  id?: string;
+  message_id?: string;
+  threadId?: string;
+  subject?: string;
+  from?: string;
+  sender?: string;
+  date?: string;
+  snippet?: string;
+  body?: string;
+  unread?: boolean;
+  labels?: string[];
+  [key: string]: unknown;
+}
+
+export interface GmailMessagesResponse {
+  messages: GmailMessageItem[];
+  source?: string;
+  count?: number;
+  error?: string;
+}
+
+export interface DriveFileItem {
+  id: string;
+  name: string;
+  mimeType?: string;
+  mime_type?: string;
+  modifiedTime?: string;
+  modified_time?: string;
+  size?: string | number;
+  webViewLink?: string;
+  web_view_link?: string;
+  parents?: string[];
+  [key: string]: unknown;
+}
+
+export interface DriveFilesResponse {
+  files: DriveFileItem[];
+  source?: string;
+  count?: number;
+  error?: string;
+}
+
 async function readJsonOrThrow<T>(resp: Response): Promise<T> {
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    const detail = (data as { detail?: unknown }).detail;
+    const detail = (data as { detail?: unknown; message?: unknown }).detail ?? (data as { message?: unknown }).message;
     throw new Error(typeof detail === "string" ? detail : `HTTP ${resp.status}`);
   }
   return data as T;
@@ -161,11 +285,7 @@ export async function fetchSystemStatus(cfg: JarvisConnectionConfig): Promise<Sy
     headers: buildHeaders(cfg),
     cache: "no-store",
   });
-  if (!resp.ok) {
-    const err = await resp.json().catch(() => ({}));
-    throw new Error(typeof err.detail === "string" ? err.detail : `HTTP ${resp.status}`);
-  }
-  return (await resp.json()) as SystemStatusResponse;
+  return readJsonOrThrow<SystemStatusResponse>(resp);
 }
 
 export async function fetchMissions(cfg: JarvisConnectionConfig): Promise<MissionSummary[]> {
@@ -173,11 +293,7 @@ export async function fetchMissions(cfg: JarvisConnectionConfig): Promise<Missio
     headers: buildHeaders(cfg),
     cache: "no-store",
   });
-  if (!resp.ok) {
-    const err = await resp.json().catch(() => ({}));
-    throw new Error(typeof err.detail === "string" ? err.detail : `HTTP ${resp.status}`);
-  }
-  const body = (await resp.json()) as { missions?: MissionSummary[] };
+  const body = await readJsonOrThrow<{ missions?: MissionSummary[] }>(resp);
   return body.missions ?? [];
 }
 
@@ -199,11 +315,7 @@ export async function submitMission(
     headers: buildHeaders(cfg),
     body: JSON.stringify({ intent, metadata }),
   });
-  if (!resp.ok) {
-    const err = await resp.json().catch(() => ({}));
-    throw new Error(typeof err.detail === "string" ? err.detail : `HTTP ${resp.status}`);
-  }
-  return (await resp.json()) as { status: string; correlation_id: string };
+  return readJsonOrThrow<{ status: string; correlation_id: string }>(resp);
 }
 
 export async function confirmMission(
@@ -217,11 +329,7 @@ export async function confirmMission(
     headers: buildHeaders(cfg),
     body: JSON.stringify({ approved, reason }),
   });
-  if (!resp.ok) {
-    const err = await resp.json().catch(() => ({}));
-    throw new Error(typeof err.detail === "string" ? err.detail : `HTTP ${resp.status}`);
-  }
-  return (await resp.json()) as { status: string; mission_id: string; text_output?: string };
+  return readJsonOrThrow<{ status: string; mission_id: string; text_output?: string }>(resp);
 }
 
 export async function loginWithCredentials(
@@ -278,6 +386,17 @@ export async function fetchWhatsAppStatus(
   return readJsonOrThrow<WhatsAppStatusResponse>(resp);
 }
 
+export async function controlWhatsAppBridge(
+  cfg: JarvisConnectionConfig,
+  action: "reconnect" | "logout"
+): Promise<WhatsAppBridgeControlResponse> {
+  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/channels/whatsapp/bridge/${action}`, {
+    method: "POST",
+    headers: buildHeaders(cfg),
+  });
+  return readJsonOrThrow<WhatsAppBridgeControlResponse>(resp);
+}
+
 export async function updateWhatsAppPolicy(
   cfg: JarvisConnectionConfig,
   policy: Partial<WhatsAppPolicy>
@@ -318,6 +437,205 @@ export async function runOmnichannelCheck(
     body: JSON.stringify(payload),
   });
   return readJsonOrThrow<OmnichannelCheckResponse>(resp);
+}
+
+export async function fetchSessions(cfg: JarvisConnectionConfig): Promise<SessionSummary[]> {
+  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/sessions`, {
+    headers: buildHeaders(cfg),
+    cache: "no-store",
+  });
+  const body = await readJsonOrThrow<{ sessions?: SessionSummary[] } | SessionSummary[]>(resp);
+  if (Array.isArray(body)) return body;
+  return body.sessions ?? [];
+}
+
+export async function fetchSessionHistory(cfg: JarvisConnectionConfig, sessionId: string): Promise<SessionTurn[]> {
+  const resp = await fetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/sessions/${encodeURIComponent(sessionId)}/history`,
+    {
+      headers: buildHeaders(cfg),
+      cache: "no-store",
+    }
+  );
+  const body = await readJsonOrThrow<{
+    turns?: SessionTurn[];
+    history?: SessionTurn[];
+    messages?: SessionTurn[];
+  } | SessionTurn[]>(resp);
+  if (Array.isArray(body)) return body;
+  return body.turns ?? body.history ?? body.messages ?? [];
+}
+
+export async function deleteSession(
+  cfg: JarvisConnectionConfig,
+  sessionId: string
+): Promise<{ status?: string; deleted?: boolean; session_id?: string }> {
+  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/sessions/${encodeURIComponent(sessionId)}`, {
+    method: "DELETE",
+    headers: buildHeaders(cfg),
+  });
+  return readJsonOrThrow<{ status?: string; deleted?: boolean; session_id?: string }>(resp);
+}
+
+export async function searchMemory(
+  cfg: JarvisConnectionConfig,
+  query: string,
+  limit = 15
+): Promise<MemoryEntry[]> {
+  const params = new URLSearchParams({
+    q: query,
+    query,
+    limit: String(limit),
+  });
+  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/memory/search?${params.toString()}`, {
+    headers: buildHeaders(cfg),
+    cache: "no-store",
+  });
+  const body = await readJsonOrThrow<{ items?: MemoryEntry[]; memories?: MemoryEntry[]; results?: MemoryEntry[] } | MemoryEntry[]>(
+    resp
+  );
+  if (Array.isArray(body)) return body;
+  return body.items ?? body.memories ?? body.results ?? [];
+}
+
+export async function createMemoryNote(
+  cfg: JarvisConnectionConfig,
+  content: string,
+  memoryType = "SEMANTIC"
+): Promise<{ status?: string; memory_id?: string; verdict?: string; item?: MemoryEntry }> {
+  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/memory`, {
+    method: "POST",
+    headers: buildHeaders(cfg),
+    body: JSON.stringify({ content, memory_type: memoryType }),
+  });
+  return readJsonOrThrow<{ status?: string; memory_id?: string; verdict?: string; item?: MemoryEntry }>(resp);
+}
+
+export async function deleteMemoryItem(
+  cfg: JarvisConnectionConfig,
+  memoryId: string
+): Promise<{ status?: string; memory_id?: string }> {
+  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/memory/${encodeURIComponent(memoryId)}`, {
+    method: "DELETE",
+    headers: buildHeaders(cfg),
+  });
+  return readJsonOrThrow<{ status?: string; memory_id?: string }>(resp);
+}
+
+export async function fetchSkillsCatalog(cfg: JarvisConnectionConfig): Promise<SkillsCatalogResponse> {
+  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/skills/catalog`, {
+    headers: buildHeaders(cfg),
+    cache: "no-store",
+  });
+  const body = await readJsonOrThrow<SkillsCatalogResponse>(resp);
+  return {
+    skills: Array.isArray(body.skills) ? body.skills : [],
+    mcp_servers: Array.isArray(body.mcp_servers) ? body.mcp_servers : [],
+    mcp_tools: Array.isArray(body.mcp_tools) ? body.mcp_tools : [],
+    capabilities: Array.isArray(body.capabilities) ? body.capabilities : [],
+  };
+}
+
+export async function fetchGoogleStatus(cfg: JarvisConnectionConfig): Promise<GoogleStatusResponse> {
+  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/integrations/google/status`, {
+    headers: buildHeaders(cfg),
+    cache: "no-store",
+  });
+  return readJsonOrThrow<GoogleStatusResponse>(resp);
+}
+
+export async function saveGoogleOAuthConfig(
+  cfg: JarvisConnectionConfig,
+  clientId: string,
+  clientSecret: string
+): Promise<{ status?: string; has_client_credentials?: boolean; [key: string]: unknown }> {
+  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/integrations/google/oauth/config`, {
+    method: "POST",
+    headers: buildHeaders(cfg),
+    body: JSON.stringify({ client_id: clientId.trim(), client_secret: clientSecret.trim() }),
+  });
+  return readJsonOrThrow<{ status?: string; has_client_credentials?: boolean; [key: string]: unknown }>(resp);
+}
+
+export async function startGoogleOAuth(
+  cfg: JarvisConnectionConfig,
+  redirectUri?: string
+): Promise<GoogleOAuthStartResponse> {
+  const params = new URLSearchParams();
+  if (redirectUri && redirectUri.trim()) {
+    params.set("redirect_uri", redirectUri.trim());
+  }
+  const qs = params.toString();
+  const resp = await fetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/integrations/google/oauth/start${qs ? `?${qs}` : ""}`,
+    {
+      headers: buildHeaders(cfg),
+      cache: "no-store",
+    }
+  );
+  return readJsonOrThrow<GoogleOAuthStartResponse>(resp);
+}
+
+export async function disconnectGoogleOAuth(cfg: JarvisConnectionConfig): Promise<{ status?: string; ok?: boolean }> {
+  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/integrations/google/oauth/disconnect`, {
+    method: "POST",
+    headers: buildHeaders(cfg),
+  });
+  return readJsonOrThrow<{ status?: string; ok?: boolean }>(resp);
+}
+
+export async function fetchGmailMessages(
+  cfg: JarvisConnectionConfig,
+  query = "is:unread",
+  maxResults = 12
+): Promise<GmailMessagesResponse> {
+  const params = new URLSearchParams({
+    q: query,
+    query,
+    max_results: String(maxResults),
+  });
+  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/integrations/gmail/messages?${params.toString()}`, {
+    headers: buildHeaders(cfg),
+    cache: "no-store",
+  });
+  const body = await readJsonOrThrow<GmailMessagesResponse | GmailMessageItem[]>(resp);
+  if (Array.isArray(body)) {
+    return { messages: body, count: body.length };
+  }
+  return {
+    ...body,
+    messages: Array.isArray(body.messages) ? body.messages : [],
+  };
+}
+
+export async function fetchDriveFiles(
+  cfg: JarvisConnectionConfig,
+  query = "",
+  folderId = "",
+  maxResults = 20
+): Promise<DriveFilesResponse> {
+  const params = new URLSearchParams({
+    max_results: String(maxResults),
+  });
+  if (query.trim()) {
+    params.set("q", query.trim());
+    params.set("query", query.trim());
+  }
+  if (folderId.trim()) {
+    params.set("folder_id", folderId.trim());
+  }
+  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/integrations/gdrive/files?${params.toString()}`, {
+    headers: buildHeaders(cfg),
+    cache: "no-store",
+  });
+  const body = await readJsonOrThrow<DriveFilesResponse | DriveFileItem[]>(resp);
+  if (Array.isArray(body)) {
+    return { files: body, count: body.length };
+  }
+  return {
+    ...body,
+    files: Array.isArray(body.files) ? body.files : [],
+  };
 }
 
 export function openMissionWebSocket(
