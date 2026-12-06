@@ -26,6 +26,7 @@ const {
   default: makeWASocket,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   useMultiFileAuthState,
 } = require("@whiskeysockets/baileys");
 
@@ -162,7 +163,21 @@ async function startWhatsAppSocket() {
   const gen = socketGeneration;
   fs.mkdirSync(AUTH_DIR, { recursive: true });
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-  const { version } = await fetchLatestBaileysVersion();
+  let version;
+  try {
+    if (typeof fetchLatestWaWebVersion === "function") {
+      const waVer = await fetchLatestWaWebVersion({});
+      if (waVer && waVer.isLatest && Array.isArray(waVer.version)) {
+        version = waVer.version;
+      }
+    }
+  } catch (_) {
+    // Fallback to Baileys default lookup below.
+  }
+  if (!version) {
+    const latest = await fetchLatestBaileysVersion();
+    version = latest.version;
+  }
 
   if (gen !== socketGeneration) return;
 
