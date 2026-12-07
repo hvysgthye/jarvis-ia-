@@ -159,6 +159,19 @@ class DependencyContainer:
         sess_manager = SessionManager(db_path=session_db)
         sess_manager.purge_by_source("bootstrap_env")
 
+        admin_user = os.environ.get("JARVIS_ADMIN_USERNAME", "").strip()
+        admin_pass = os.environ.get("JARVIS_ADMIN_PASSWORD", "")
+        if admin_user and admin_pass and len(admin_pass) >= 8:
+            cred_store.register_user(admin_user, admin_pass)
+            admin_identity = UserIdentity(
+                user_id=f"admin_{admin_user}",
+                username=admin_user,
+                role=Role.ADMIN,
+                permissions=["read", "write", "execute", "admin", "*"],
+                metadata={"source": "admin_login"},
+            )
+            id_provider.register_identity(admin_identity)
+
         bootstrap_token = os.environ.get("JARVIS_API_TOKEN", "").strip()
         if bootstrap_token and bootstrap_token != "change-me-strong-bootstrap-token" and len(bootstrap_token) >= 16:
             bootstrap_admin = UserIdentity(
@@ -170,19 +183,6 @@ class DependencyContainer:
             )
             id_provider.register_identity(bootstrap_admin)
             sess_manager.register_token(bootstrap_token, bootstrap_admin, ttl_seconds=31536000.0)
-
-        admin_user = os.environ.get("JARVIS_ADMIN_USERNAME", "").strip()
-        admin_pass = os.environ.get("JARVIS_ADMIN_PASSWORD", "")
-        if admin_user and admin_pass and len(admin_pass) >= 8:
-            cred_store.register_user(admin_user, admin_pass)
-            admin_identity = UserIdentity(
-                user_id=f"admin_{admin_user}",
-                username=admin_user,
-                role=Role.ADMIN,
-                permissions=["read", "write", "execute", "admin", "*"],
-                metadata={"source": "bootstrap_env"},
-            )
-            id_provider.register_identity(admin_identity)
 
         container.register_instance("CredentialStore", cred_store)
         container.register_instance("IdentityProvider", id_provider)
@@ -227,8 +227,19 @@ class DependencyContainer:
 
         # 1.6 Conectar Subpaquetes de Persistencia y Caché Multi-Tenant en DI (TASK-C3)
         from jarvis.performance.cache import ToolCache
+        from jarvis.persistence.backup import BackupManager
         from jarvis.persistence.snapshot import SnapshotEngine
         from jarvis.persistence.sqlite_snapshot_engine import SQLiteSnapshotEngine
+
+        backup_retention = int(os.environ.get("JARVIS_BACKUP_RETENTION", "7") or 7)
+        container.register_factory(
+            "BackupManager",
+            lambda c, _ret=backup_retention: BackupManager(
+                db_path=cfg.db_path if cfg.infrastructure_mode == "real" else None,
+                max_backups=_ret,
+            ),
+            Scope.SINGLETON,
+        )
 
         container.register_factory("ToolCache", lambda c: ToolCache(capacity=256, ttl_seconds=60.0), Scope.SINGLETON)
         from jarvis.memory.conversation_store import ConversationStore
@@ -330,6 +341,7 @@ class DependencyContainer:
                 whatsapp_capability=c.resolve("AgentEngine").capability_registry.resolve("WHATSAPP_CAPABILITY"),
                 memory_engine=c.resolve("MemoryEngine"),
                 llm_adapter=c.resolve("ModelRouter"),
+                db_path=cfg.db_path if cfg.infrastructure_mode == "real" else None,
             ),
             Scope.SINGLETON,
         )

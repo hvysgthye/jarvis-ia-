@@ -11,7 +11,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     JARVIS_WATCHDOG_ENABLED=true \
     JARVIS_DB_PATH=/app/data/jarvis.db \
     JARVIS_VECTOR_DB_PATH=/app/data/vector.db \
-    JARVIS_TELEMETRY_DB_PATH=/app/data/telemetry.db
+    JARVIS_TELEMETRY_DB_PATH=/app/data/telemetry.db \
+    JARVIS_SKILLS_DIR=/app/skills \
+    JARVIS_MCP_CONFIG=/app/config/mcp_servers.json \
+    JARVIS_MCP_ENABLED=true \
+    JARVIS_AUTO_BACKUP_ENABLED=true
 
 WORKDIR /app
 
@@ -19,10 +23,12 @@ COPY requirements.txt pyproject.toml ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY codigo ./codigo
+COPY skills ./skills
+COPY config ./config
 RUN pip install --no-cache-dir --no-deps .
 
 RUN groupadd --system jarvis && useradd --system --gid jarvis --home-dir /app jarvis \
-    && mkdir -p /app/data/backups \
+    && mkdir -p /app/data/backups /app/logs \
     && chown -R jarvis:jarvis /app
 
 USER jarvis

@@ -6,7 +6,7 @@ class TestKnowledgeGraph(unittest.TestCase):
         kg = KnowledgeGraphManager()
         n1 = kg.add_node("WS_1", "Node1", "Type1")
         n2 = kg.add_node("WS_1", "Node2", "Type2")
-        e1 = kg.add_edge("WS_1", n1.node_id, n2.node_id, "CONNECTS")
+        kg.add_edge("WS_1", n1.node_id, n2.node_id, "CONNECTS")
         self.assertEqual(len(kg.get_nodes("WS_1")), 2)
         self.assertEqual(len(kg.get_edges("WS_1")), 1)
 

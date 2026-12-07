@@ -82,7 +82,8 @@ def test_swarm_tracing():
     
     bus.stop()
     container.shutdown_resources()
-    import gc; gc.collect()
+    import gc
+    gc.collect()
     temp_dir.cleanup()
 
 

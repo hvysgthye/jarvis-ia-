@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import {
+  controlProactiveMonitor,
   controlWhatsAppBridge,
   decideWhatsAppPending,
   disconnectGoogleOAuth,
@@ -59,6 +60,8 @@ export function OmnichannelCenter({
   const [clientSecretInput, setClientSecretInput] = useState<string>("");
   const [driveFolderMonitorInput, setDriveFolderMonitorInput] = useState<string>("");
   const [monitorResult, setMonitorResult] = useState<OmnichannelCheckResponse | null>(null);
+  const [monitorRunning, setMonitorRunning] = useState<boolean>(false);
+  const [monitorInterval, setMonitorInterval] = useState<number | null>(null);
   const [googleBusy, setGoogleBusy] = useState<boolean>(false);
   const [googleNotice, setGoogleNotice] = useState<string | null>(null);
 
@@ -78,6 +81,11 @@ export function OmnichannelCenter({
       try {
         const status = await fetchWhatsAppStatus(config, probeBridge);
         setWaStatus(status);
+        const pm = status.proactive_monitor;
+        setMonitorRunning(Boolean(pm?.running));
+        if (typeof pm?.interval_seconds === "number") {
+          setMonitorInterval(pm.interval_seconds);
+        }
         if (syncInputs) {
           setWaOwnerInput(status.policy.owner_phone || "");
           setWaWhitelistInput((status.policy.whitelist_phones || []).join(", "));
@@ -263,6 +271,30 @@ export function OmnichannelCenter({
       await loadWhatsApp(false, false);
     } catch (err) {
       setGoogleNotice(err instanceof Error ? err.message : "Error ejecutando monitor proactivo");
+    } finally {
+      setGoogleBusy(false);
+    }
+  }
+
+  async function handleToggleProactiveMonitor() {
+    setGoogleBusy(true);
+    setGoogleNotice(null);
+    const nextAction = monitorRunning ? "stop" : "start";
+    try {
+      const res = await controlProactiveMonitor(config, nextAction);
+      setMonitorRunning(Boolean(res.running));
+      if (typeof res.interval_seconds === "number") {
+        setMonitorInterval(res.interval_seconds);
+      }
+      setGoogleNotice(
+        res.running
+          ? `Monitor 24/7 iniciado${typeof res.interval_seconds === "number" ? ` (cada ${res.interval_seconds}s)` : ""}.`
+          : "Monitor 24/7 detenido."
+      );
+      await loadWhatsApp(false, false);
+      await onRefreshSystemStatus();
+    } catch (err) {
+      setGoogleNotice(err instanceof Error ? err.message : "Error cambiando estado del Monitor 24/7");
     } finally {
       setGoogleBusy(false);
     }
@@ -545,7 +577,17 @@ export function OmnichannelCenter({
         </div>
 
         <div className="field" style={{ marginTop: "0.35rem" }}>
-          <label htmlFor="wa-drive-folder">Monitor Proactivo (Gmail + Drive → WhatsApp)</label>
+          <div className="mission-meta">
+            <label htmlFor="wa-drive-folder">Monitor Proactivo (Gmail + Drive → WhatsApp)</label>
+            <div className="row">
+              <span className={monitorRunning ? "pill ok" : "pill warn"}>
+                Monitor 24/7: {monitorRunning ? "ACTIVO" : "DETENIDO"}
+              </span>
+              {monitorInterval !== null && (
+                <span className="mono">Intervalo: {monitorInterval}s</span>
+              )}
+            </div>
+          </div>
           <div className="row">
             <input
               id="wa-drive-folder"
@@ -560,6 +602,14 @@ export function OmnichannelCenter({
               onClick={() => void handleRunMonitor()}
             >
               {googleBusy ? "Ejecutando..." : "Ejecutar Monitor Proactivo"}
+            </button>
+            <button
+              type="button"
+              className={monitorRunning ? "btn-secondary" : "btn-approve"}
+              disabled={googleBusy}
+              onClick={() => void handleToggleProactiveMonitor()}
+            >
+              {monitorRunning ? "Detener Monitor 24/7" : "Iniciar Monitor 24/7"}
             </button>
           </div>
           {monitorResult && (

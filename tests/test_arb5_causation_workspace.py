@@ -43,7 +43,6 @@ class TestArb5CausationWorkspace(unittest.TestCase):
 
     def test_h02_h03_agent_executor_workspace_causation(self):
         # Misión original
-        mission_event_id = "evt_Mission123"
         task_req = AgentTaskRequest(
             task_id="task_1",
             mission_id="mission_1",

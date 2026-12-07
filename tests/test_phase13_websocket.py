@@ -131,7 +131,7 @@ def test_websocket_clean_disconnect_and_no_orphaned_subscribers(ws_client):
     mission_id = f"m_{uuid.uuid4().hex[:8]}"
     ws_id = "ws_tenant_1"
     
-    with client.websocket_connect(f"/api/v1/ws/missions/{mission_id}", headers={"x-workspace-id": ws_id}) as ws:
+    with client.websocket_connect(f"/api/v1/ws/missions/{mission_id}", headers={"x-workspace-id": ws_id}):
         assert len(bus._global_subscribers) == initial_subs_count + 1
     
     assert len(bus._global_subscribers) == initial_subs_count

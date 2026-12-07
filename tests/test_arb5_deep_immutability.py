@@ -15,7 +15,7 @@ class TestArb5DeepImmutability(unittest.TestCase):
         mutable_bytes = bytearray(b"safe")
         
         with self.assertRaises(InvalidEventPayloadException):
-            event = SystemEvent(
+            SystemEvent(
                 event_id="evt_001",
                 timestamp=time.time(),
                 correlation_id="corr_01",

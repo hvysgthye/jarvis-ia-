@@ -19,12 +19,18 @@ class TestPhase11APersistence(unittest.TestCase):
 
     def tearDown(self):
         try:
-            if hasattr(self, "store1"): self.store1.close()
-            if hasattr(self, "store2"): self.store2.close()
-            if hasattr(self, "store"): self.store.close()
-            if hasattr(self, "provider1"): self.provider1.close()
-            if hasattr(self, "provider2"): self.provider2.close()
-            if hasattr(self, "provider"): self.provider.close()
+            if hasattr(self, "store1"):
+                self.store1.close()
+            if hasattr(self, "store2"):
+                self.store2.close()
+            if hasattr(self, "store"):
+                self.store.close()
+            if hasattr(self, "provider1"):
+                self.provider1.close()
+            if hasattr(self, "provider2"):
+                self.provider2.close()
+            if hasattr(self, "provider"):
+                self.provider.close()
         except Exception:
             pass
         if hasattr(self, "temp_dir"):

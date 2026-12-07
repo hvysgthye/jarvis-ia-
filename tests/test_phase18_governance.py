@@ -75,7 +75,8 @@ def test_governance_workspace_boundary():
     
     bus.stop()
     container.shutdown_resources()
-    import gc; gc.collect()
+    import gc
+    gc.collect()
     temp_dir.cleanup()
 
 
@@ -121,6 +122,7 @@ def test_governance_forbidden_tool():
     
     bus.stop()
     container.shutdown_resources()
-    import gc; gc.collect()
+    import gc
+    gc.collect()
     temp_dir.cleanup()
 

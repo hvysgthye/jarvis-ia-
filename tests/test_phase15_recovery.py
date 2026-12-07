@@ -46,7 +46,7 @@ def test_e2e_destruction_and_restart():
 
     # 3. Crear mision
     mission_id = f"m_{uuid.uuid4().hex[:6]}"
-    req = CoreRequest(
+    CoreRequest(
         request_id=mission_id,
         user_id="u1",
         workspace_id=ws,
@@ -71,7 +71,7 @@ def test_e2e_destruction_and_restart():
     store_A.append(evt_acc)
 
     # 5. Persistir checkpoint
-    snap_A = snap_engine_A.create_snapshot(
+    snap_engine_A.create_snapshot(
         runtime_id=mission_id,
         state_name="RUNNING",
         payload={"agent_step": 1, "status": "partial"}

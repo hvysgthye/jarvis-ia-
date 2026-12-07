@@ -5,9 +5,10 @@ Fase III — Programa D.
 
 import os
 import sqlite3
+import threading
 import time
 import uuid
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 from .contracts import BackupMetadata, SnapshotData
 from .snapshot import SnapshotEngine
 
@@ -27,6 +28,13 @@ class BackupManager:
         self._backup_dir = backup_dir
         self._max_backups = max(1, int(max_backups))
         self._backups: Dict[str, BackupMetadata] = {}
+        self._lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._interval_seconds: float = 21600.0
+        self._last_backup_at: Optional[float] = None
+        self._last_backup_file: Optional[str] = None
+        self._last_error: Optional[str] = None
 
     def create_backup(self, backup_type: str = "FULL", snapshot_ids: List[str] = None) -> BackupMetadata:
         b_id = f"bak_{uuid.uuid4().hex[:8]}"
@@ -92,10 +100,14 @@ class BackupManager:
             raise RuntimeError(f"SQLite backup integrity verification failed: {dest_path}")
 
         self._prune_old_backups(dest_dir, base_name, retention)
+        with self._lock:
+            self._last_backup_at = time.time()
+            self._last_backup_file = dest_path
+            self._last_error = None
         return dest_path
 
     def restore_sqlite(self, backup_file_path: str, target_db_path: str) -> None:
-        """Restaura una base SQLite verificando integridad previa mediante sqlite3.backup()."""
+        """Restaura una base SQLite verificando integridad previa mediante sqlite3.backup() atómico."""
         if not os.path.exists(backup_file_path):
             raise FileNotFoundError(f"Backup file not found: {backup_file_path}")
         if not self.verify_sqlite_integrity(backup_file_path):
@@ -105,15 +117,31 @@ class BackupManager:
         if parent:
             os.makedirs(parent, exist_ok=True)
 
+        tmp_target = f"{target_db_path}.restore_{uuid.uuid4().hex[:8]}"
         src_conn = sqlite3.connect(backup_file_path, timeout=10.0)
         try:
-            dst_conn = sqlite3.connect(target_db_path, timeout=10.0)
+            dst_conn = sqlite3.connect(tmp_target, timeout=10.0)
             try:
                 src_conn.backup(dst_conn)
             finally:
                 dst_conn.close()
+        except Exception:
+            if os.path.exists(tmp_target):
+                try:
+                    os.remove(tmp_target)
+                except OSError:
+                    pass
+            raise
         finally:
             src_conn.close()
+
+        for sidecar in (f"{target_db_path}-wal", f"{target_db_path}-shm"):
+            if os.path.exists(sidecar):
+                try:
+                    os.remove(sidecar)
+                except OSError:
+                    pass
+        os.replace(tmp_target, target_db_path)
 
     @staticmethod
     def _prune_old_backups(backup_dir: str, base_name: str, max_backups: int) -> None:
@@ -131,3 +159,85 @@ class BackupManager:
                 os.remove(oldest_path)
             except OSError:
                 pass
+
+    def list_sqlite_backups(self, backup_dir: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Lista respaldos SQLite ordenados del más reciente al más antiguo con verificación de integridad."""
+        target_dir = backup_dir or self._backup_dir
+        if not target_dir and self._db_path:
+            target_dir = os.path.join(os.path.dirname(os.path.abspath(self._db_path)), "backups")
+        if not target_dir or not os.path.isdir(target_dir):
+            return []
+
+        entries: List[tuple] = []
+        for entry in os.listdir(target_dir):
+            if not entry.endswith(".db"):
+                continue
+            full_path = os.path.join(target_dir, entry)
+            if not os.path.isfile(full_path):
+                continue
+            try:
+                st = os.stat(full_path)
+            except OSError:
+                continue
+            entries.append((st.st_mtime_ns, entry, full_path, st))
+
+        entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [
+            {
+                "filename": entry,
+                "path": full_path,
+                "size_bytes": int(st.st_size),
+                "created_at": float(st.st_mtime),
+                "integrity_ok": self.verify_sqlite_integrity(full_path),
+            }
+            for _, entry, full_path, st in entries
+        ]
+
+    def start_periodic_backups(self, interval_seconds: float = 21600.0) -> None:
+        """Inicia de forma idempotente el hilo daemon de backups periódicos SQLite."""
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._interval_seconds = max(0.05, float(interval_seconds))
+            self._stop_event.clear()
+
+            def _loop() -> None:
+                while not self._stop_event.wait(self._interval_seconds):
+                    try:
+                        self.backup_sqlite()
+                    except Exception as exc:  # noqa: BLE001
+                        with self._lock:
+                            self._last_error = str(exc)
+
+            self._thread = threading.Thread(
+                target=_loop,
+                name="jarvis-sqlite-backup-scheduler",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def stop_periodic_backups(self) -> None:
+        """Detiene el programador periódico de respaldos y espera su cierre limpio."""
+        self._stop_event.set()
+        with self._lock:
+            thread = self._thread
+            self._thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+
+    def close(self) -> None:
+        """Cierra recursos del gestor de respaldos deteniendo el hilo periódico."""
+        self.stop_periodic_backups()
+
+    def get_scheduler_status(self) -> Dict[str, Any]:
+        """Retorna el estado actual del programador periódico de respaldos."""
+        with self._lock:
+            running = bool(self._thread is not None and self._thread.is_alive())
+            return {
+                "running": running,
+                "interval_seconds": self._interval_seconds,
+                "last_backup_at": self._last_backup_at,
+                "last_backup_file": self._last_backup_file,
+                "last_error": self._last_error,
+                "db_path": self._db_path,
+            }

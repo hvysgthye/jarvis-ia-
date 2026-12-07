@@ -12,7 +12,7 @@ Dependencias Permitidas:
 
 import time
 from abc import ABC, abstractmethod
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict
 from .contracts import ComponentHealth, HealthStatus
 
 
@@ -88,3 +88,50 @@ class GenericComponentHealthChecker(HealthCheckable):
             details={"checked_type": type(self._target_object).__name__, "check_mode": "instance_bound"},
             timestamp=timestamp_now,
         )
+
+
+class CallableProbeHealthChecker(HealthCheckable):
+    """Auditor de salud mediante sonda I/O profunda ejecutable con medición de latencia."""
+
+    def __init__(self, component_id: str, probe_fn: Callable[[], Dict[str, Any]]):
+        self._component_id = component_id
+        self._probe_fn = probe_fn
+
+    @property
+    def component_id(self) -> str:
+        return self._component_id
+
+    def check_health(self) -> ComponentHealth:
+        t0 = time.perf_counter()
+        timestamp_now = time.time()
+        try:
+            raw = self._probe_fn()
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            details = dict(raw) if isinstance(raw, dict) else {"result": str(raw)}
+            raw_status = str(details.pop("status", "healthy")).strip().lower()
+            if raw_status == "unhealthy":
+                status = HealthStatus.UNHEALTHY
+            elif raw_status == "degraded":
+                status = HealthStatus.DEGRADED
+            else:
+                status = HealthStatus.HEALTHY
+            details["latency_ms"] = latency_ms
+            details["check_mode"] = "deep_io_probe"
+            return ComponentHealth(
+                component_id=self._component_id,
+                status=status,
+                details=details,
+                timestamp=timestamp_now,
+            )
+        except Exception as exc:  # noqa: BLE001
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            return ComponentHealth(
+                component_id=self._component_id,
+                status=HealthStatus.UNHEALTHY,
+                details={
+                    "error": str(exc),
+                    "latency_ms": latency_ms,
+                    "check_mode": "deep_io_probe",
+                },
+                timestamp=timestamp_now,
+            )

@@ -3,9 +3,12 @@ Motor Principal (CoreEngine) del Core Oficial de JARVIS AI.
 Facade central que coordina el flujo completo según el Diseño Técnico (Misión 003).
 """
 
+import logging
 import time
 import uuid
 from typing import Callable, Optional, Dict, Any, List
+
+_core_logger = logging.getLogger(__name__)
 from jarvis.events import SystemEvent
 from jarvis.events.exceptions import (
     EventStorageException,

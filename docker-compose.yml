@@ -17,6 +17,11 @@ services:
       JARVIS_DB_PATH: /app/data/jarvis.db
       JARVIS_VECTOR_DB_PATH: /app/data/vector.db
       JARVIS_TELEMETRY_DB_PATH: /app/data/telemetry.db
+      JARVIS_SKILLS_DIR: /app/skills
+      JARVIS_MCP_CONFIG: /app/config/mcp_servers.json
+      JARVIS_MCP_ENABLED: "true"
+      JARVIS_WA_BRIDGE_URL: http://jarvis-whatsapp-bridge:8090
+      JARVIS_AUTO_BACKUP_ENABLED: "true"
       OLLAMA_BASE_URL: http://ollama:11434
     volumes:
       - jarvis_data:/app/data
@@ -40,6 +45,30 @@ services:
       jarvis-api:
         condition: service_healthy
 
+  jarvis-whatsapp-bridge:
+    build:
+      context: ./scripts/whatsapp_bridge
+      dockerfile: Dockerfile
+    container_name: jarvis-whatsapp-bridge
+    restart: unless-stopped
+    ports:
+      - "8090:8090"
+    env_file:
+      - .env
+    environment:
+      WA_BRIDGE_HOST: 0.0.0.0
+      WA_BRIDGE_PORT: "8090"
+      WA_AUTH_DIR: /app/auth_info_baileys
+      JARVIS_WEBHOOK_URL: http://jarvis-api:8000/api/v1/channels/whatsapp/webhook
+    volumes:
+      - whatsapp_auth:/app/auth_info_baileys
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8090/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
   ollama:
     image: ollama/ollama:latest
     container_name: jarvis-ollama
@@ -52,4 +81,5 @@ services:
 
 volumes:
   jarvis_data:
+  whatsapp_auth:
   ollama_models:

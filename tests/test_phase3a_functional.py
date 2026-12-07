@@ -101,7 +101,7 @@ class TestPhase3AFunctional(unittest.TestCase):
     def test_d_causation_chain(self):
         # Test D: Causation Chain
         req = InboundChannelRequest(channel_id="cli", channel_user_id="u1", raw_message="MISSION_CHAIN", workspace_id="tenant_1")
-        resp = self.gateway.process_channel_request(req)
+        self.gateway.process_channel_request(req)
         time.sleep(0.1)
         
         evts = self.store.list("tenant_1")

@@ -8,8 +8,10 @@ clasificando cada remitente en tres niveles de autonomía:
 """
 
 from dataclasses import dataclass, field
+import json
 import os
 import re
+import sqlite3
 import threading
 import time
 import uuid
@@ -126,6 +128,7 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
         copilot_default: bool = True,
         knowledge_workspace_id: str = "default_workspace",
         hud_notifier: Optional[Callable[..., Any]] = None,
+        db_path: Optional[str] = None,
     ):
         super().__init__(channel_id="whatsapp")
         self._gateway_engine = gateway_engine
@@ -134,29 +137,218 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
         self._memory_engine = memory_engine
         self._llm_adapter = llm_adapter
         self._hud_notifier = hud_notifier
-
-        resolved_owner = (
-            owner_phone
-            if owner_phone is not None
-            else os.environ.get("JARVIS_WA_OWNER_PHONE", "")
-        )
-        if whitelist_phones is None:
-            raw_wl = os.environ.get("JARVIS_WA_WHITELIST", "")
-            whitelist_iter = [p.strip() for p in raw_wl.split(",") if p.strip()]
-        else:
-            whitelist_iter = list(whitelist_phones)
-
+        self._db_path = db_path
+        self._conn: Optional[sqlite3.Connection] = None
         self._lock = threading.RLock()
-        self._owner_phone = self.normalize_phone(resolved_owner)
-        self._whitelist_phones = tuple(
-            dict.fromkeys(
-                p for p in (self.normalize_phone(item) for item in whitelist_iter) if p
-            )
-        )
-        self._copilot_default = bool(copilot_default)
-        self._knowledge_workspace_id = knowledge_workspace_id.strip() or "default_workspace"
         self._pending_items: Dict[str, WhatsAppPendingItemState] = {}
         self._pending_order: List[str] = []
+
+        if self._db_path:
+            self._init_db()
+
+        persisted_policy = self._load_policy_row() if self._conn is not None else None
+        if persisted_policy is not None and owner_phone is None and whitelist_phones is None:
+            raw_owner, raw_wl_list, raw_copilot, raw_kb_ws = persisted_policy
+            self._owner_phone = self.normalize_phone(raw_owner)
+            self._whitelist_phones = tuple(
+                dict.fromkeys(
+                    p for p in (self.normalize_phone(item) for item in raw_wl_list) if p
+                )
+            )
+            self._copilot_default = bool(raw_copilot)
+            self._knowledge_workspace_id = str(raw_kb_ws or "").strip() or "default_workspace"
+        else:
+            if owner_phone is not None:
+                resolved_owner = owner_phone
+            elif persisted_policy is not None and not os.environ.get("JARVIS_WA_OWNER_PHONE", "").strip():
+                resolved_owner = persisted_policy[0]
+            else:
+                resolved_owner = os.environ.get("JARVIS_WA_OWNER_PHONE", "")
+
+            if whitelist_phones is not None:
+                whitelist_iter = list(whitelist_phones)
+            elif persisted_policy is not None and not os.environ.get("JARVIS_WA_WHITELIST", "").strip():
+                whitelist_iter = list(persisted_policy[1])
+            else:
+                raw_wl = os.environ.get("JARVIS_WA_WHITELIST", "")
+                whitelist_iter = [p.strip() for p in raw_wl.split(",") if p.strip()]
+
+            self._owner_phone = self.normalize_phone(resolved_owner)
+            self._whitelist_phones = tuple(
+                dict.fromkeys(
+                    p for p in (self.normalize_phone(item) for item in whitelist_iter) if p
+                )
+            )
+            self._copilot_default = bool(copilot_default)
+            self._knowledge_workspace_id = knowledge_workspace_id.strip() or "default_workspace"
+            if self._conn is not None and (persisted_policy is None or owner_phone is not None or whitelist_phones is not None):
+                with self._lock:
+                    self._persist_policy_locked()
+
+        if self._conn is not None:
+            self._load_pending_items()
+
+    def _init_db(self) -> None:
+        if not self._db_path:
+            return
+        if self._db_path != ":memory:" and not str(self._db_path).startswith("file:"):
+            parent = os.path.dirname(os.path.abspath(self._db_path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+        with self._lock:
+            self._conn = sqlite3.connect(self._db_path, timeout=10.0, check_same_thread=False)
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS whatsapp_policy (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    owner_phone TEXT NOT NULL,
+                    whitelist_json TEXT NOT NULL,
+                    copilot_default INTEGER NOT NULL,
+                    knowledge_workspace_id TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS whatsapp_pending_items (
+                    item_id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    recipient_phone TEXT NOT NULL,
+                    proposed_reply TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    workspace_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    mission_id TEXT NOT NULL,
+                    original_message TEXT NOT NULL,
+                    sender_name TEXT NOT NULL,
+                    authorization_json TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    status TEXT NOT NULL
+                )
+                """
+            )
+            self._conn.commit()
+
+    def _load_policy_row(self) -> Optional[Tuple[str, List[str], bool, str]]:
+        if self._conn is None:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT owner_phone, whitelist_json, copilot_default, knowledge_workspace_id "
+                "FROM whatsapp_policy WHERE id = 1"
+            ).fetchone()
+            if row is None:
+                return None
+            try:
+                wl_list = json.loads(row[1] or "[]")
+                if not isinstance(wl_list, list):
+                    wl_list = []
+            except (ValueError, TypeError):
+                wl_list = []
+            return (
+                str(row[0] or ""),
+                [str(item) for item in wl_list],
+                bool(row[2]),
+                str(row[3] or "default_workspace"),
+            )
+
+    def _persist_policy_locked(self) -> None:
+        if self._conn is None:
+            return
+        self._conn.execute(
+            """
+            INSERT OR REPLACE INTO whatsapp_policy
+            (id, owner_phone, whitelist_json, copilot_default, knowledge_workspace_id, updated_at)
+            VALUES (1, ?, ?, ?, ?, ?)
+            """,
+            (
+                self._owner_phone,
+                json.dumps(list(self._whitelist_phones)),
+                1 if self._copilot_default else 0,
+                self._knowledge_workspace_id,
+                time.time(),
+            ),
+        )
+        self._conn.commit()
+
+    def _persist_pending_item_locked(self, item: WhatsAppPendingItemState) -> None:
+        if self._conn is None:
+            return
+        self._conn.execute(
+            """
+            INSERT OR REPLACE INTO whatsapp_pending_items
+            (item_id, kind, recipient_phone, proposed_reply, reason, workspace_id, user_id,
+             mission_id, original_message, sender_name, authorization_json, created_at, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                item.item_id,
+                item.kind,
+                item.recipient_phone,
+                item.proposed_reply,
+                item.reason,
+                item.workspace_id,
+                item.user_id,
+                item.mission_id,
+                item.original_message,
+                item.sender_name,
+                json.dumps(dict(item.authorization or {})),
+                float(item.created_at),
+                item.status,
+            ),
+        )
+        self._conn.commit()
+
+    def _load_pending_items(self) -> None:
+        if self._conn is None:
+            return
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT item_id, kind, recipient_phone, proposed_reply, reason, workspace_id, user_id,
+                       mission_id, original_message, sender_name, authorization_json, created_at, status
+                FROM whatsapp_pending_items
+                WHERE status = 'PENDING'
+                ORDER BY created_at ASC
+                """
+            ).fetchall()
+            for row in rows:
+                try:
+                    auth = json.loads(row[10] or "{}")
+                    if not isinstance(auth, dict):
+                        auth = {}
+                except (ValueError, TypeError):
+                    auth = {}
+                item = WhatsAppPendingItemState(
+                    item_id=str(row[0]),
+                    kind=str(row[1]),
+                    recipient_phone=str(row[2]),
+                    proposed_reply=str(row[3]),
+                    reason=str(row[4]),
+                    workspace_id=str(row[5]),
+                    user_id=str(row[6]),
+                    mission_id=str(row[7]),
+                    original_message=str(row[8]),
+                    sender_name=str(row[9]),
+                    authorization=auth,
+                    created_at=float(row[11]),
+                    status=str(row[12]),
+                )
+                self._pending_items[item.item_id] = item
+                if item.item_id not in self._pending_order:
+                    self._pending_order.append(item.item_id)
+
+    def close(self) -> None:
+        """Cierra de forma segura la conexión SQLite de persistencia WhatsApp."""
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except sqlite3.Error:
+                    pass
+                self._conn = None
 
     @staticmethod
     def normalize_phone(phone: str) -> str:
@@ -199,6 +391,7 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
                 self._copilot_default = bool(copilot_default)
             if knowledge_workspace_id is not None and knowledge_workspace_id.strip():
                 self._knowledge_workspace_id = knowledge_workspace_id.strip()
+            self._persist_policy_locked()
             return self.get_policy_state()
 
     def classify_sender(self, sender_phone: str) -> str:
@@ -228,6 +421,7 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
             self._pending_items[item.item_id] = item
             if item.item_id not in self._pending_order:
                 self._pending_order.append(item.item_id)
+            self._persist_pending_item_locked(item)
 
     def _pop_pending(self, target_id: Optional[str]) -> Optional[WhatsAppPendingItemState]:
         with self._lock:
@@ -247,7 +441,7 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
             item = self._pending_items.get(item_id)
             if item is None:
                 return
-            self._pending_items[item_id] = WhatsAppPendingItemState(
+            updated = WhatsAppPendingItemState(
                 item_id=item.item_id,
                 kind=item.kind,
                 recipient_phone=item.recipient_phone,
@@ -262,6 +456,8 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
                 created_at=item.created_at,
                 status=new_status,
             )
+            self._pending_items[item_id] = updated
+            self._persist_pending_item_locked(updated)
 
     def _notify_hud(
         self,

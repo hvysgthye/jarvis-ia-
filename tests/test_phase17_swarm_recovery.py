@@ -58,7 +58,7 @@ def test_swarm_recovery():
     core = c2.resolve("CoreEngine")
     
     # Esto inyectara `events` al orchestrator -> swarm_orch
-    recovered = core.recover_state(workspace)
+    core.recover_state(workspace)
     
     swarm_orch = core._orchestrator._swarm_orch
     mission = swarm_orch._pending_missions.get(corr_id)
@@ -76,7 +76,8 @@ def test_swarm_recovery():
 
     c2.resolve("SystemEventBus").stop()
     c2.shutdown_resources()
-    import gc; gc.collect()
+    import gc
+    gc.collect()
     temp_dir.cleanup()
 
     

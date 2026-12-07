@@ -177,7 +177,7 @@ def test_deterministic_recovery_after_restart():
     
     container = DependencyContainer.build_default()
     store = container.resolve("EventStore")
-    bus = container.resolve("SystemEventBus")
+    container.resolve("SystemEventBus")
     core = container.resolve("CoreEngine")
     
     mission_id = f"m_crash_{uuid.uuid4().hex[:6]}"

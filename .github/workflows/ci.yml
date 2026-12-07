@@ -30,28 +30,30 @@ jobs:
           pip install -e ".[dev]"
 
       - name: Verify syntax (compileall)
-        run: python -m compileall codigo/ -q
+        run: python -m compileall codigo/ scripts/clap_sentinel.py -q
 
       - name: Verify ConstitutionValidator
         env:
           PYTHONPATH: "codigo"
         run: python -c "from jarvis.bootstrap.constitution_validator import ConstitutionValidator; r = ConstitutionValidator('codigo/jarvis').validate(); print(r); assert r.passed, r.violations"
 
-      - name: Run ARB-19 Gate 1 tests
-        env:
-          PYTHONPATH: "codigo"
-        run: pytest tests/test_phase19_gate1_storage.py --tb=short -v
+      - name: Verify clap_sentinel self-test
+        run: python scripts/clap_sentinel.py --self-test
 
-      - name: Run security integration tests (auth enabled)
+      - name: Run security, omnichannel, and 24/7 closure suites (auth enabled)
         env:
           PYTHONPATH: "codigo"
           JARVIS_AUTH_ENABLED: "true"
-        run: pytest tests/test_security_integration.py --tb=short -v
-
-      - name: Run security unit and adversarial tests
-        env:
-          PYTHONPATH: "codigo"
-        run: pytest tests/test_security.py tests/test_phase_b_security.py --tb=short -v
+        run: >
+          pytest
+          tests/test_security_integration.py
+          tests/test_phase_b_security.py
+          tests/test_phase_e_agents_mcp_skills.py
+          tests/test_phase_i_j_sre_cli.py
+          tests/test_omnichannel_mcp_e2e.py
+          tests/test_console_oauth_live_integrations.py
+          tests/test_production_24_7_closure.py
+          --tb=short -v
 
       - name: Run full test suite with coverage
         env:
@@ -67,6 +69,178 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: pip
       - run: pip install -e ".[dev]"
       - name: Ruff check
-        run: ruff check codigo/ tests/ --output-format=github
+        run: ruff check codigo/ tests/ scripts/clap_sentinel.py --output-format=github
+
+  frontend:
+    name: Frontend & WA Bridge Check
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install frontend dependencies
+        run: npm ci --no-audit --no-fund
+      - name: TypeScript typecheck
+        run: npm run typecheck
+      - name: Next.js production build
+        run: npm run build
+      - name: WhatsApp Bridge syntax check
+        run: node --check ../scripts/whatsapp_bridge/server.js
+
+  docker-smoke:
+    name: Docker Compose 3-Service Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Generate ephemeral CI .env
+        run: |
+          cat <<'EOF' > .env
+          JARVIS_ENV=production
+          JARVIS_INFRA_MODE=real
+          JARVIS_AUTH_ENABLED=true
+          JARVIS_API_TOKEN=ci_docker_smoke_token_1234567890
+          JARVIS_ADMIN_USERNAME=admin
+          JARVIS_ADMIN_PASSWORD=CiDockerAdmin!2026
+          JARVIS_AUTHORIZED_WORKSPACES=default_workspace
+          JARVIS_LLM_PROVIDER=ollama
+          OLLAMA_BASE_URL=http://127.0.0.1:11434
+          EOF
+
+      - name: Build and start 3-service stack
+        run: docker compose up --build -d jarvis-api jarvis-web jarvis-whatsapp-bridge
+
+      - name: Wait for services to become ready
+        run: |
+          python - <<'PY'
+          import time
+          import urllib.request
+
+          targets = [
+              ("jarvis-api", "http://127.0.0.1:8000/readyz"),
+              ("jarvis-web", "http://127.0.0.1:3000/"),
+              ("jarvis-whatsapp-bridge", "http://127.0.0.1:8090/health"),
+          ]
+          deadline = time.time() + 180.0
+          for name, url in targets:
+              while True:
+                  try:
+                      with urllib.request.urlopen(url, timeout=5) as resp:
+                          if resp.status == 200:
+                              print(f"[OK] {name} ready ({url})")
+                              break
+                  except Exception as exc:
+                      last_err = exc
+                  if time.time() > deadline:
+                      raise SystemExit(f"[FAIL] Timed out waiting for {name} at {url}: {last_err}")
+                  time.sleep(2)
+          PY
+
+      - name: Verify API status, deep health, WA policy persistence across restart, and backups
+        run: |
+          python - <<'PY'
+          import json
+          import urllib.request
+
+          BASE = "http://127.0.0.1:8000"
+          HEADERS = {
+              "Authorization": "Bearer ci_docker_smoke_token_1234567890",
+              "X-Workspace-ID": "default_workspace",
+              "Content-Type": "application/json",
+          }
+
+          def req(method, path, body=None):
+              data = json.dumps(body).encode("utf-8") if body is not None else None
+              r = urllib.request.Request(f"{BASE}{path}", data=data, headers=HEADERS, method=method)
+              with urllib.request.urlopen(r, timeout=15) as resp:
+                  return resp.status, json.loads(resp.read().decode("utf-8"))
+
+          code, status_data = req("GET", "/api/v1/system/status")
+          assert code == 200, status_data
+          skills = status_data.get("skills") or []
+          assert len(skills) == 7, f"Expected 7 skills, got {len(skills)}: {skills}"
+          mcp_servers = status_data.get("mcp_servers") or []
+          assert "jarvis_local" in mcp_servers, f"jarvis_local missing in {mcp_servers}"
+          print(f"[OK] /api/v1/system/status: {len(skills)} skills, mcp_servers={mcp_servers}")
+
+          code, deep = req("GET", "/api/v1/system/health/deep")
+          assert code == 200, deep
+          print(f"[OK] /api/v1/system/health/deep: status={deep.get('status')}")
+
+          code, pol_resp = req(
+              "POST",
+              "/api/v1/channels/whatsapp/policy",
+              {"owner_phone": "5215512345678", "copilot_default": True},
+          )
+          assert code == 200, pol_resp
+          assert (pol_resp.get("policy") or {}).get("owner_phone") == "5215512345678", pol_resp
+          print("[OK] POST /api/v1/channels/whatsapp/policy persisted")
+          PY
+
+          docker compose restart jarvis-api
+
+          python - <<'PY'
+          import json
+          import time
+          import urllib.request
+
+          BASE = "http://127.0.0.1:8000"
+          HEADERS = {
+              "Authorization": "Bearer ci_docker_smoke_token_1234567890",
+              "X-Workspace-ID": "default_workspace",
+              "Content-Type": "application/json",
+          }
+
+          deadline = time.time() + 120.0
+          while True:
+              try:
+                  with urllib.request.urlopen(f"{BASE}/readyz", timeout=5) as resp:
+                      if resp.status == 200:
+                          print("[OK] jarvis-api ready after restart")
+                          break
+              except Exception as exc:
+                  last_err = exc
+              if time.time() > deadline:
+                  raise SystemExit(f"[FAIL] Timed out waiting for jarvis-api after restart: {last_err}")
+              time.sleep(2)
+
+          def req(method, path, body=None):
+              data = json.dumps(body).encode("utf-8") if body is not None else None
+              r = urllib.request.Request(f"{BASE}{path}", data=data, headers=HEADERS, method=method)
+              with urllib.request.urlopen(r, timeout=15) as resp:
+                  return resp.status, json.loads(resp.read().decode("utf-8"))
+
+          code, wa_status = req("GET", "/api/v1/channels/whatsapp/status")
+          assert code == 200, wa_status
+          owner_phone = (wa_status.get("policy") or {}).get("owner_phone")
+          assert owner_phone == "5215512345678", f"Expected persisted owner_phone, got {wa_status}"
+          print("[OK] WhatsApp owner_phone persisted across container restart via SQLite WAL volume")
+
+          code, backup_resp = req("POST", "/api/v1/system/backups", {})
+          assert code == 200, backup_resp
+          assert backup_resp.get("integrity_ok") is True, backup_resp
+          print(f"[OK] POST /api/v1/system/backups integrity_ok=True ({backup_resp.get('backup_file')})")
+          PY
+
+      - name: Dump compose diagnostics on failure
+        if: failure()
+        run: |
+          docker compose ps
+          docker compose logs --tail=80
+
+      - name: Tear down compose stack
+        if: always()
+        run: docker compose down -v

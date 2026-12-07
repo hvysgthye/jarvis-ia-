@@ -147,7 +147,7 @@ class TestPhase9Swarm(unittest.TestCase):
                 )
                 self_swarm.event_bus.publish(dispatch_evt)
                 
-            completed = mission_event.wait(timeout=timeout)
+            mission_event.wait(timeout=timeout)
             with self_swarm._results_lock:
                 mission_data = self_swarm._pending_missions.pop(corr_id, None)
                 
@@ -198,7 +198,9 @@ class TestPhase9Swarm(unittest.TestCase):
             plan = ExecutionPlan(plan_id="p1", assigned_target="goal", strategy="swarm")
             context = EnrichedContext(workspace_id="ws1", user_id="u1", session_metadata={"use_swarm": True, "correlation_id": "mission_c1"})
             res = self.orchestrator.execute_plan(plan, context)
-            print(res.data); print("RES_DATA:", res.data); self.assertTrue(res.success)
+            print(res.data)
+            print("RES_DATA:", res.data)
+            self.assertTrue(res.success)
             self.assertEqual(len(self.agent1.executions), 1)
             self.assertEqual(len(self.agent2.executions), 1)
         finally:
@@ -275,7 +277,9 @@ class TestPhase9Swarm(unittest.TestCase):
             plan = ExecutionPlan(plan_id="p6", assigned_target="goal", strategy="swarm")
             context = EnrichedContext(workspace_id="ws1", user_id="u1", session_metadata={"use_swarm": True})
             res = self.orchestrator.execute_plan(plan, context)
-            print(res.data); print("RES_DATA:", res.data); self.assertTrue(res.success)
+            print(res.data)
+            print("RES_DATA:", res.data)
+            self.assertTrue(res.success)
             self.assertEqual(res.data["swarm_result"]["val"], 2) # agent2's val
         finally:
             jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = orig
@@ -317,7 +321,9 @@ class TestPhase9Swarm(unittest.TestCase):
             plan = ExecutionPlan(plan_id="p9", assigned_target="goal", strategy="swarm")
             context = EnrichedContext(workspace_id="ws1", user_id="u1", session_metadata={"use_swarm": True, "correlation_id": "CORR_123"})
             res = self.orchestrator.execute_plan(plan, context)
-            print(res.data); print("RES_DATA:", res.data); self.assertTrue(res.success)
+            print(res.data)
+            print("RES_DATA:", res.data)
+            self.assertTrue(res.success)
             # Find the execution in agent1
             exec_req = self.agent1.executions[-1]
             self.assertEqual(exec_req.mission_id, "CORR_123")
@@ -332,7 +338,9 @@ class TestPhase9Swarm(unittest.TestCase):
             plan = ExecutionPlan(plan_id="p10", assigned_target="goal", strategy="swarm")
             context = EnrichedContext(workspace_id="ws1", user_id="u1", session_metadata={"use_swarm": True, "causation_id": "CAUSE_123"})
             res = self.orchestrator.execute_plan(plan, context)
-            print(res.data); print("RES_DATA:", res.data); self.assertTrue(res.success)
+            print(res.data)
+            print("RES_DATA:", res.data)
+            self.assertTrue(res.success)
             exec_req = self.agent1.executions[-1]
             self.assertTrue(exec_req.task_id.startswith("CAUSE_123"))
         finally:
@@ -368,7 +376,8 @@ class TestPhase9Swarm(unittest.TestCase):
             plan = ExecutionPlan(plan_id="p12", assigned_target="goal", strategy="swarm")
             context = EnrichedContext(workspace_id="ws1", user_id="u1", session_metadata={"use_swarm": True})
             res = self.orchestrator.execute_plan(plan, context)
-            print("RES_DATA:", res.data); self.assertTrue(res.success)
+            print("RES_DATA:", res.data)
+            self.assertTrue(res.success)
             self.assertEqual(res.data["swarm_result"]["val"], 2) # agent2 still wins despite being slow
         finally:
             jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = orig
@@ -431,7 +440,7 @@ class TestPhase9Swarm(unittest.TestCase):
         try:
             plan = ExecutionPlan(plan_id="p15", assigned_target="goal", strategy="swarm")
             context = EnrichedContext(workspace_id="ws1", user_id="u1", session_metadata={"use_swarm": True})
-            res = self.orchestrator.execute_plan(plan, context)
+            self.orchestrator.execute_plan(plan, context)
             # The agent cannot access memory of ws_other because the runtime isolates the context
             # In our DummyAgent we didn't mock memory read, but we assert that the framework 
             # propagates the ExecutionContext's workspace_id exactly as requested.
@@ -457,7 +466,8 @@ class TestPhase9Swarm(unittest.TestCase):
             res = self.orchestrator.execute_plan(plan, context)
             # We get partial results. Since Agent1 succeeds, does ConsensusManager accept it?
             # Our ConsensusManager picks the best valid result. So it should succeed!
-            print("RES_DATA:", res.data); self.assertTrue(res.success)
+            print("RES_DATA:", res.data)
+            self.assertTrue(res.success)
             self.assertEqual(res.data["swarm_result"]["val"], 1)
         finally:
             jarvis.agents.orchestration.SwarmOrchestrator.execute_swarm = orig

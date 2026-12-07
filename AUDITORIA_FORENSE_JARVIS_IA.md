@@ -1197,3 +1197,31 @@ Tras la auditoría forense inicial (**24.23 / 100 — `PROTOTIPO`** en la Secci�
   - `jarvis serve` se validó con mock de `uvicorn.run` y `GeminiAdapter`/`OllamaAdapter`/`MCPClient` mediante transportes simulados.
 
 **Fin de la Evaluación Post-Remediación.**
+
+---
+
+## Anexo 20 — Certificación Swarm Fase 11 (8 Compuertas de Producción 24/7)
+
+### 1. Resumen de Cierre por Compuerta
+
+1. **Persistencia real:** `WhatsAppChannelAdapter` persiste política (`whatsapp_policy`) y cola Copiloto (`whatsapp_pending_items`) en SQLite WAL (`codigo/jarvis/gateway/whatsapp_adapter.py`); `FileBackedSecretProvider` cifra tokens OAuth2 en bóveda Fernet (`oauth_vault.json`); `DependencyContainer` separa `admin_identity` (`metadata={"source": "admin_login"}`, registrada antes de `bootstrap_admin`) de tokens estáticos `JARVIS_API_TOKEN` (`"source": "bootstrap_env"`) en `codigo/jarvis/bootstrap/container.py`, preservando las sesiones interactivas de `/api/v1/auth/login` en `auth_sessions` tras reinicios y rotaciones de token bootstrap.
+2. **Autonomía controlada:** `BackupManager` implementa scheduler periódico idempotente (`start_periodic_backups()`, `stop_periodic_backups()`, `get_scheduler_status()`, intervalo por defecto `21600` s en modo `real` fuera de `pytest`) y `ProactiveOmnichannelMonitor` expone arranque/parada idempotentes desde UI y `POST /api/v1/integrations/omnicanal/monitor/{start|stop}`, con apagado determinista en `RuntimeEngine.shutdown()`.
+3. **Recuperación:** `BackupManager.list_sqlite_backups()`, `restore_sqlite()` atómico (`os.replace`) sobre ruta temporal, verificación `PRAGMA integrity_check`, endpoints `GET/POST /api/v1/system/backups` y CLI `python -m jarvis backup --restore <bak> --db-path <db>`.
+4. **Seguridad:** RBAC (`401`/`403`/`200`) cubierto sobre los endpoints nuevos (`monitor/{action}`, `/system/backups`, `/system/health/deep`), usuarios no-root (`jarvis` y `node`) en contenedores Docker, y tokens Bearer mantenidos únicamente en memoria React en el cliente web (sin `localStorage`).
+5. **Docker (3 servicios):** Manifiestos actualizados para `jarvis-api` (`Dockerfile` copiando `skills/` y `config/`), `jarvis-web` (`frontend/Dockerfile`) y `jarvis-whatsapp-bridge` (`scripts/whatsapp_bridge/Dockerfile` en `node:20-alpine` con volumen `whatsapp_auth`) en `docker-compose.yml`, junto con job automatizado `docker-smoke` en `.github/workflows/ci.yml`.
+6. **Windows 11:** Autoarranque opcional y reversible sin privilegios de Administrador mediante acceso directo `.lnk` en `Startup` (`scripts/install_jarvis_autostart.ps1` / `scripts/uninstall_jarvis_autostart.ps1`, ambos probados con `-DryRun` con salida `0`).
+7. **CI/CD:** `.github/workflows/ci.yml` unificado con 4 jobs: `test` (Python 3.11 y 3.12), `lint` (`ruff check --output-format=github`), `frontend` (`npm run typecheck`, `npm run build`, `node --check ../scripts/whatsapp_bridge/server.js`) y `docker-smoke` (levantamiento real de los 3 contenedores, pruebas `/readyz`, persistencia tras `docker compose restart jarvis-api` y validación de no-root `id -u`).
+8. **Documentación verificada:** `README.md`, `documentacion/RUNBOOK_24_7.md` y este Anexo 20 reflejan exactamente los números y comportamientos observados tras la última edición.
+
+### 2. Evidencia Verificada Post-Edición (Host Local + Browser Vivo)
+
+- **`python -m compileall -q codigo tests scripts/clap_sentinel.py`:** `exit 0`.
+- **`python -m ruff check codigo/ tests/ scripts/clap_sentinel.py`:** **`All checks passed!`** (`0` errores; incluyó corrección de 4 `F821` reales en `core/engine.py` y `core/orchestrator.py` y limpieza de 49 avisos heredados en `tests/`).
+- **`python scripts/clap_sentinel.py --self-test`:** `[SELF-TEST PASS] noise=0, single_clap=0, double_clap_380ms=1 (threshold=0.22)` (`exit 0`).
+- **Autoarranque Windows 11 (`-DryRun`):** `install_jarvis_autostart.ps1 -DryRun -WithClapSentinel` (`exit 0`) y `uninstall_jarvis_autostart.ps1 -DryRun` (`exit 0`).
+- **`python -m pytest -q tests/test_constitution_validator.py tests/test_phase_c_architecture.py`:** **`10 passed in 6.65s`** (`5/5` reglas, `0` ciclos DAG).
+- **`JARVIS_AUTH_ENABLED=true` (7 suites):** **`59 passed in 21.02s`** (`test_security_integration.py`, `test_phase_b_security.py`, `test_phase_e_agents_mcp_skills.py`, `test_phase_i_j_sre_cli.py`, `test_omnichannel_mcp_e2e.py`, `test_console_oauth_live_integrations.py`, `test_production_24_7_closure.py`).
+- **`JARVIS_AUTH_ENABLED=false` (suite completa + cobertura):** **`439 passed in 106.22s`**, **`11,145`** sentencias, **`1,592`** no cubiertas, cobertura total **`85.72%`** (`>= 85%`, `exit 0`).
+- **Frontend Next.js (`frontend/`):** `tsc --noEmit` (`exit 0`) y `next build` standalone (`Route /: 21.3 kB`, `First Load JS: 108 kB`, `.next/standalone/server.js = True`).
+- **Prueba en vivo UI + Reinicio (`http://127.0.0.1:3000`):** Verificado `Monitor 24/7` (`DETENIDO -> ACTIVO -> DETENIDO`), `Salud I/O: HEALTHY` (8 sondas: `EventStore`, `MemoryEngine`, `CoreEngine`, `SystemEventBus`, `ModelRouter`, `MCPRegistry`, `BackupManager`, `ProactiveOmnichannelMonitor`), `Auto-Backup: ACTIVO` (`21600s`), creación de respaldo (`jarvis_backup_1796659152319099_97838c.db`, `136.0 KB`, `OK`), supervivencia de `Owner: 5215599990001` y del respaldo tras reiniciar `jarvis-api`, y persistencia confirmada (`200 OK` sin re-login vía **Sincronizar**) del Bearer token previo al reinicio.
+- **Higiene:** `ROOT_DB_COUNT=0`.

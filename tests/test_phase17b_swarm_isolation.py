@@ -88,7 +88,8 @@ def test_swarm_workspace_isolation():
 
     c3.resolve("SystemEventBus").stop()
     c3.shutdown_resources()
-    import gc; gc.collect()
+    import gc
+    gc.collect()
     temp_dir.cleanup()
 
 

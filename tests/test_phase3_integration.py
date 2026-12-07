@@ -99,7 +99,7 @@ class TestPhase3EnterpriseIntegration(unittest.TestCase):
         """Verifica la integración entre alertas de resiliencia y métricas de observabilidad."""
         alert_mgr = AlertManager()
         metrics = MetricsEngine()
-        cb = CircuitBreaker()
+        CircuitBreaker()
 
         metrics.record_metric("circuit_breaker_state", 1.0, unit="state")
         alert = alert_mgr.raise_alert("WARNING", "CircuitBreaker", "Estado en observación")

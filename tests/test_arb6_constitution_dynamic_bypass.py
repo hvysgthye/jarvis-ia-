@@ -21,28 +21,28 @@ class TestArb6ConstitutionDynamicBypass(unittest.TestCase):
 
     def test_h06_detects_exec_import(self):
         content = 'exec("import jarvis.cognition.engine")\n'
-        path = self.write_test_file("test_exec.py", content)
+        self.write_test_file("test_exec.py", content)
         self.validator._violations.clear()
         self.validator._validate_dynamic_imports()
         self.assertGreater(len(self.validator._violations), 0, "VULNERABILITY: exec bypass not detected")
 
     def test_h06_detects_eval_import(self):
         content = 'eval("__import__(\'codigo.cognition.engine\')")\n'
-        path = self.write_test_file("test_eval.py", content)
+        self.write_test_file("test_eval.py", content)
         self.validator._violations.clear()
         self.validator._validate_dynamic_imports()
         self.assertGreater(len(self.validator._violations), 0, "VULNERABILITY: eval bypass not detected")
 
     def test_h06_detects_getattr_import(self):
         content = 'getattr(__builtins__, "__import__")("codigo.cognition.engine")\n'
-        path = self.write_test_file("test_getattr.py", content)
+        self.write_test_file("test_getattr.py", content)
         self.validator._violations.clear()
         self.validator._validate_dynamic_imports()
         self.assertGreater(len(self.validator._violations), 0, "VULNERABILITY: getattr bypass not detected")
 
     def test_h06_detects_importlib_import_module(self):
         content = 'import importlib as x\nx.import_module("codigo.cognition.engine")\n'
-        path = self.write_test_file("test_importlib.py", content)
+        self.write_test_file("test_importlib.py", content)
         self.validator._violations.clear()
         self.validator._validate_dynamic_imports()
         self.assertGreater(len(self.validator._violations), 0, "VULNERABILITY: importlib bypass not detected")

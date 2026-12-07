@@ -506,7 +506,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         webbrowser.open(args.ui_url)
 
     print(
-        f"[CLAP-SENTINEL] Listening on default Windows microphone "
+        "[CLAP-SENTINEL] Listening on default Windows microphone "
         f"(16kHz mono, threshold={analyzer.threshold:.2f}, gap=220-900ms)..."
     )
     listener = WinMMQuadBufferListener(analyzer=analyzer, on_double_clap=handle_double_clap)

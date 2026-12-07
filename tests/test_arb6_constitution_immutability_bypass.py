@@ -27,7 +27,7 @@ class DynamicDataReq:
     pass
 '''
         # It's in a contracts.py file!
-        path = self.write_test_file("codigo/core/contracts.py", content)
+        self.write_test_file("codigo/core/contracts.py", content)
         self.validator._violations.clear()
         self.validator._validate_immutability()
         self.assertGreater(len(self.validator._violations), 0, "VULNERABILITY: Non-frozen dataclass in contracts.py allowed because of deceptive suffix!")
@@ -36,7 +36,7 @@ class DynamicDataReq:
         content = '''
 DynamicReq = type("DynamicReq", (object,), {})
 '''
-        path = self.write_test_file("codigo/core/contracts.py", content)
+        self.write_test_file("codigo/core/contracts.py", content)
         self.validator._violations.clear()
         self.validator._validate_dynamic_imports() # or wherever we check type()
         self.assertGreater(len(self.validator._violations), 0, "VULNERABILITY: Dynamic class creation via type() allowed!")

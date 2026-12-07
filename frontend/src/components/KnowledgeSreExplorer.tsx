@@ -3,15 +3,33 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
   createMemoryNote,
+  createSystemBackup,
+  DeepHealthResponse,
   deleteMemoryItem,
+  fetchDeepHealth,
   fetchSkillsCatalog,
+  fetchSystemBackups,
   JarvisConnectionConfig,
   MemoryEntry,
   searchMemory,
   SkillCatalogItem,
   SkillsCatalogResponse,
+  SystemBackupsResponse,
   SystemStatusResponse,
 } from "@/lib/jarvisApi";
+
+function probeStatusPillClass(status?: string): string {
+  const normalized = (status || "").toLowerCase();
+  if (normalized === "healthy" || normalized === "ok") return "pill ok";
+  if (normalized === "degraded" || normalized === "warn" || normalized === "warning") return "pill warn";
+  return "pill err";
+}
+
+function formatUnixTimestamp(ts?: number | null): string {
+  if (typeof ts !== "number" || !Number.isFinite(ts) || ts <= 0) return "";
+  const ms = ts > 1e12 ? ts : ts * 1000;
+  return new Date(ms).toLocaleString();
+}
 
 interface KnowledgeSreExplorerProps {
   config: JarvisConnectionConfig;
@@ -34,6 +52,14 @@ export function KnowledgeSreExplorer({
   const [catalog, setCatalog] = useState<SkillsCatalogResponse | null>(null);
   const [catalogBusy, setCatalogBusy] = useState<boolean>(false);
   const [catalogError, setCatalogError] = useState<string | null>(null);
+
+  const [deepHealth, setDeepHealth] = useState<DeepHealthResponse | null>(null);
+  const [healthBusy, setHealthBusy] = useState<boolean>(false);
+  const [healthNotice, setHealthNotice] = useState<string | null>(null);
+
+  const [backupsData, setBackupsData] = useState<SystemBackupsResponse | null>(null);
+  const [backupsBusy, setBackupsBusy] = useState<boolean>(false);
+  const [backupsNotice, setBackupsNotice] = useState<string | null>(null);
 
   const loadMemory = useCallback(
     async (queryText: string) => {
@@ -64,10 +90,38 @@ export function KnowledgeSreExplorer({
     }
   }, [config]);
 
+  const loadDeepHealth = useCallback(async () => {
+    setHealthBusy(true);
+    setHealthNotice(null);
+    try {
+      const data = await fetchDeepHealth(config);
+      setDeepHealth(data);
+    } catch (err) {
+      setHealthNotice(err instanceof Error ? err.message : "Sondas I/O no disponibles (verifica sesión/API)");
+    } finally {
+      setHealthBusy(false);
+    }
+  }, [config]);
+
+  const loadBackups = useCallback(async () => {
+    setBackupsBusy(true);
+    setBackupsNotice(null);
+    try {
+      const data = await fetchSystemBackups(config);
+      setBackupsData(data);
+    } catch (err) {
+      setBackupsNotice(err instanceof Error ? err.message : "Respaldos no disponibles (verifica sesión/API)");
+    } finally {
+      setBackupsBusy(false);
+    }
+  }, [config]);
+
   useEffect(() => {
     void loadMemory("");
     void loadCatalog();
-  }, [loadMemory, loadCatalog]);
+    void loadDeepHealth();
+    void loadBackups();
+  }, [loadMemory, loadCatalog, loadDeepHealth, loadBackups]);
 
   async function handleSearchMemory(e: React.FormEvent) {
     e.preventDefault();
@@ -102,6 +156,26 @@ export function KnowledgeSreExplorer({
       setMemoryNotice(err instanceof Error ? err.message : "Error eliminando memoria");
     } finally {
       setMemoryBusy(false);
+    }
+  }
+
+  async function handleCreateBackup() {
+    setBackupsBusy(true);
+    setBackupsNotice(null);
+    try {
+      const res = await createSystemBackup(config);
+      setBackupsData({
+        workspace_id: res.workspace_id,
+        scheduler: res.scheduler,
+        backups: res.backups,
+      });
+      setBackupsNotice(
+        `Respaldo ${res.backup_file} creado · Integridad: ${res.integrity_ok ? "OK" : "ERROR"}.`
+      );
+    } catch (err) {
+      setBackupsNotice(err instanceof Error ? err.message : "Error creando respaldo SQLite WAL");
+    } finally {
+      setBackupsBusy(false);
     }
   }
 
@@ -330,6 +404,128 @@ export function KnowledgeSreExplorer({
           )}
         </section>
       </div>
+
+      {/* Row 3: Respaldos SQLite WAL & Sondas I/O Profundas (24/7) */}
+      <section className="card" aria-label="Respaldos SQLite WAL y Sondas I/O Profundas">
+        <div className="mission-meta">
+          <h2>Respaldos SQLite WAL &amp; Sondas I/O Profundas (24/7)</h2>
+          <div className="row">
+            {deepHealth && (
+              <span className={probeStatusPillClass(deepHealth.status)}>
+                Salud I/O: {deepHealth.status.toUpperCase()}
+              </span>
+            )}
+            <span className={backupsData?.scheduler?.running ? "pill ok" : "pill warn"}>
+              Auto-Backup: {backupsData?.scheduler?.running ? "ACTIVO" : "INACTIVO"}
+            </span>
+          </div>
+        </div>
+
+        <div className="explorer-grid">
+          {/* Sondas I/O Profundas */}
+          <div className="field">
+            <div className="mission-meta">
+              <h3 className="section-subtitle">Sondas I/O Profundas</h3>
+              <button
+                type="button"
+                className="btn-primary btn-sm"
+                disabled={healthBusy}
+                onClick={() => void loadDeepHealth()}
+              >
+                {healthBusy ? "Sondeando..." : "Sondear Salud I/O"}
+              </button>
+            </div>
+
+            {deepHealth?.checked_at ? (
+              <div className="mono" style={{ fontSize: "0.74rem", color: "var(--muted)" }}>
+                Último sondeo: {formatUnixTimestamp(deepHealth.checked_at)}
+              </div>
+            ) : null}
+
+            {healthNotice && <div className="mono">{healthNotice}</div>}
+
+            <div className="mission-list">
+              {!deepHealth || deepHealth.probes.length === 0 ? (
+                <p className="mono">Pulsa &ldquo;Sondear Salud I/O&rdquo; para inspeccionar subsistemas.</p>
+              ) : (
+                deepHealth.probes.map((probe) => (
+                  <div key={probe.component} className="event-card">
+                    <div className="mission-meta">
+                      <strong>{probe.component}</strong>
+                      <div className="row">
+                        <span className="mono">{Number(probe.latency_ms).toFixed(1)} ms</span>
+                        <span className={probeStatusPillClass(probe.status)}>{probe.status}</span>
+                      </div>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+
+          {/* Respaldos SQLite WAL */}
+          <div className="field">
+            <div className="mission-meta">
+              <h3 className="section-subtitle">
+                Respaldos SQLite WAL ({backupsData?.backups?.length ?? 0})
+              </h3>
+              <div className="row">
+                <button
+                  type="button"
+                  className="btn-approve btn-sm"
+                  disabled={backupsBusy}
+                  onClick={() => void handleCreateBackup()}
+                >
+                  {backupsBusy ? "Respaldando..." : "Crear Respaldo Ahora"}
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary btn-sm"
+                  disabled={backupsBusy}
+                  onClick={() => void loadBackups()}
+                >
+                  Refrescar
+                </button>
+              </div>
+            </div>
+
+            {backupsData?.scheduler && (
+              <div className="mono" style={{ fontSize: "0.74rem", color: "var(--muted)" }}>
+                {typeof backupsData.scheduler.interval_seconds === "number"
+                  ? `Intervalo: ${backupsData.scheduler.interval_seconds}s`
+                  : "Scheduler SQLite"}
+                {backupsData.scheduler.last_backup_at
+                  ? ` · Último: ${formatUnixTimestamp(backupsData.scheduler.last_backup_at)}`
+                  : ""}
+                {backupsData.scheduler.last_error ? ` · Error: ${backupsData.scheduler.last_error}` : ""}
+              </div>
+            )}
+
+            {backupsNotice && <div className="mono">{backupsNotice}</div>}
+
+            <div className="mission-list">
+              {!backupsData || backupsData.backups.length === 0 ? (
+                <p className="mono">No hay respaldos registrados todavía.</p>
+              ) : (
+                backupsData.backups.map((b) => (
+                  <div key={b.filename} className="event-card">
+                    <div className="mission-meta">
+                      <strong className="mono">{b.filename}</strong>
+                      <span className={b.integrity_ok ? "pill ok" : "pill err"}>
+                        {b.integrity_ok ? "OK" : "ERROR"}
+                      </span>
+                    </div>
+                    <div className="mission-meta" style={{ marginTop: "0.3rem" }}>
+                      <span className="mono">{(b.size_bytes / 1024).toFixed(1)} KB</span>
+                      <span className="mono">{formatUnixTimestamp(b.created_at)}</span>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      </section>
     </div>
   );
 }

@@ -90,14 +90,74 @@ export interface WhatsAppBridgeHealth {
   [key: string]: unknown;
 }
 
+export interface ProactiveMonitorState {
+  running?: boolean;
+  interval_seconds?: number;
+  seen_email_count?: number;
+  last_result?: Record<string, unknown> | null;
+  [key: string]: unknown;
+}
+
 export interface WhatsAppStatusResponse {
   workspace_id: string;
   policy: WhatsAppPolicy;
   pending_count: number;
   pending: WhatsAppPendingItem[];
-  proactive_monitor: Record<string, unknown>;
+  proactive_monitor: ProactiveMonitorState;
   bridge_url: string;
   bridge_health: WhatsAppBridgeHealth | null;
+}
+
+export interface ProactiveMonitorStatusResponse {
+  workspace_id?: string;
+  action?: string;
+  running: boolean;
+  interval_seconds?: number;
+  seen_email_count?: number;
+  last_result?: Record<string, unknown> | null;
+}
+
+export interface SystemBackupItem {
+  filename: string;
+  path: string;
+  size_bytes: number;
+  created_at: number;
+  integrity_ok: boolean;
+}
+
+export interface SystemBackupsResponse {
+  workspace_id: string;
+  scheduler: {
+    running: boolean;
+    interval_seconds?: number;
+    last_backup_at?: number | null;
+    last_backup_file?: string | null;
+    last_error?: string | null;
+  };
+  backups: SystemBackupItem[];
+}
+
+export interface CreateBackupResponse {
+  workspace_id: string;
+  backup_file: string;
+  path: string;
+  integrity_ok: boolean;
+  scheduler: SystemBackupsResponse["scheduler"];
+  backups: SystemBackupItem[];
+}
+
+export interface DeepHealthProbe {
+  component: string;
+  status: string;
+  latency_ms: number;
+  details?: Record<string, unknown>;
+}
+
+export interface DeepHealthResponse {
+  workspace_id: string;
+  status: string;
+  checked_at: number;
+  probes: DeepHealthProbe[];
 }
 
 export interface WhatsAppBridgeControlResponse {
@@ -437,6 +497,41 @@ export async function runOmnichannelCheck(
     body: JSON.stringify(payload),
   });
   return readJsonOrThrow<OmnichannelCheckResponse>(resp);
+}
+
+export async function controlProactiveMonitor(
+  cfg: JarvisConnectionConfig,
+  action: "start" | "stop"
+): Promise<ProactiveMonitorStatusResponse> {
+  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/integrations/omnicanal/monitor/${action}`, {
+    method: "POST",
+    headers: buildHeaders(cfg),
+  });
+  return readJsonOrThrow<ProactiveMonitorStatusResponse>(resp);
+}
+
+export async function fetchSystemBackups(cfg: JarvisConnectionConfig): Promise<SystemBackupsResponse> {
+  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/system/backups`, {
+    headers: buildHeaders(cfg),
+    cache: "no-store",
+  });
+  return readJsonOrThrow<SystemBackupsResponse>(resp);
+}
+
+export async function createSystemBackup(cfg: JarvisConnectionConfig): Promise<CreateBackupResponse> {
+  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/system/backups`, {
+    method: "POST",
+    headers: buildHeaders(cfg),
+  });
+  return readJsonOrThrow<CreateBackupResponse>(resp);
+}
+
+export async function fetchDeepHealth(cfg: JarvisConnectionConfig): Promise<DeepHealthResponse> {
+  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/system/health/deep`, {
+    headers: buildHeaders(cfg),
+    cache: "no-store",
+  });
+  return readJsonOrThrow<DeepHealthResponse>(resp);
 }
 
 export async function fetchSessions(cfg: JarvisConnectionConfig): Promise<SessionSummary[]> {

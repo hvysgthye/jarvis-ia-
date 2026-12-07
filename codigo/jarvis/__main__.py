@@ -200,6 +200,14 @@ def _cmd_backup(args: argparse.Namespace) -> int:
         print(json.dumps({"file": args.verify, "integrity_ok": ok}))
         return 0 if ok else 1
 
+    restore_src = getattr(args, "restore", None)
+    if restore_src:
+        target_db = args.db_path or os.environ.get("JARVIS_DB_PATH", "data/jarvis.db")
+        manager.restore_sqlite(restore_src, target_db)
+        ok = manager.verify_sqlite_integrity(target_db)
+        print(json.dumps({"restored_from": restore_src, "target_db": target_db, "integrity_ok": ok}))
+        return 0 if ok else 1
+
     backup_file = manager.backup_sqlite(
         source_db_path=args.db_path,
         backup_dir=args.out_dir,
@@ -318,6 +326,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_backup.add_argument("--out-dir", default="data/backups")
     p_backup.add_argument("--max-backups", type=int, default=7)
     p_backup.add_argument("--verify", default=None)
+    p_backup.add_argument("--restore", default=None, help="Ruta de archivo .db respaldo a restaurar sobre --db-path")
     p_backup.set_defaults(func=_cmd_backup)
 
     p_token = sub.add_parser("token", help="Gestiona tokens Bearer persistidos en SQLite")

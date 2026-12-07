@@ -11,18 +11,19 @@ Dependencias Permitidas:
 - bootstrap (DependencyContainer).
 """
 
+import logging
+import os
+import sys
 import time
 import uuid
-import logging
-from typing import Optional
-from jarvis.bootstrap import DependencyContainer, SystemConfiguration
-from .contracts import ComponentHealth, HealthStatus, RuntimeReport, RuntimeState
-from .health import GenericComponentHealthChecker
+from typing import Any, Dict, Optional
+from jarvis.bootstrap import DependencyContainer
+from .contracts import HealthStatus, RuntimeReport, RuntimeState
+from .health import CallableProbeHealthChecker, GenericComponentHealthChecker
 from .supervisor import SystemSupervisor
 from jarvis.events import SystemEvent, SystemEventBus
 from jarvis.events.exceptions import EventStorageException, InvalidEventPayloadException
 from jarvis.bootstrap.constitution_validator import ConstitutionValidator, ConstitutionViolationException
-import os
 
 _logger = logging.getLogger(__name__)
 
@@ -69,6 +70,97 @@ class RuntimeEngine:
     def container(self) -> DependencyContainer:
         return self._container
 
+    def _resolve_optional(self, token: str) -> Any:
+        try:
+            return self._container.resolve(token)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _register_deep_probes(
+        self,
+        event_store: Any,
+        memory_engine: Any,
+        model_router: Any,
+        mcp_registry: Any,
+    ) -> None:
+        def _probe_event_store() -> Dict[str, Any]:
+            if event_store is None:
+                return {"status": "degraded", "reason": "EventStore not registered"}
+            exists = event_store.check_correlation_exists("__health_probe__")
+            return {
+                "status": "healthy",
+                "backend": type(event_store).__name__,
+                "probe_hit": bool(exists),
+            }
+
+        def _probe_memory_engine() -> Dict[str, Any]:
+            if memory_engine is None:
+                return {"status": "degraded", "reason": "MemoryEngine not registered"}
+            provider = getattr(memory_engine, "_provider", None)
+            if provider is None:
+                return {"status": "degraded", "reason": "MemoryEngine provider missing"}
+            get_conn = getattr(provider, "_get_conn", None)
+            if callable(get_conn):
+                conn = get_conn()
+                row = conn.execute("SELECT COUNT(*) FROM vector_memory").fetchone()
+                return {
+                    "status": "healthy",
+                    "backend": type(provider).__name__,
+                    "vector_count": int(row[0]) if row else 0,
+                }
+            retriever = getattr(memory_engine, "_retriever", None)
+            if retriever is not None and callable(getattr(retriever, "retrieve", None)):
+                from jarvis.memory.contracts import MemoryQuery
+
+                res = retriever.retrieve(
+                    MemoryQuery(
+                        workspace_id="default_workspace",
+                        query_text="__health_probe__",
+                        limit=1,
+                    )
+                )
+                return {
+                    "status": "healthy",
+                    "backend": type(provider).__name__,
+                    "probe_hits": len(getattr(res, "items", ()) or ()),
+                }
+            return {"status": "healthy", "backend": type(provider).__name__}
+
+        def _probe_model_router() -> Dict[str, Any]:
+            if model_router is None:
+                return {"status": "degraded", "reason": "ModelRouter not registered"}
+            raw_adapters = getattr(model_router, "adapters", None)
+            if isinstance(raw_adapters, (list, tuple)):
+                names = [str(getattr(a, "provider_name", type(a).__name__)) for a in raw_adapters]
+            elif hasattr(model_router, "provider_name"):
+                names = [str(getattr(model_router, "provider_name"))]
+            else:
+                names = []
+            return {
+                "status": "healthy" if names else "degraded",
+                "adapters": names,
+                "adapter_count": len(names),
+            }
+
+        def _probe_mcp_registry() -> Dict[str, Any]:
+            if mcp_registry is None:
+                return {"status": "degraded", "reason": "MCPRegistry not registered"}
+            list_srv = getattr(mcp_registry, "list_servers", None)
+            list_tools = getattr(mcp_registry, "list_tools", None)
+            servers = [str(s) for s in list_srv()] if callable(list_srv) else []
+            tools = list(list_tools()) if callable(list_tools) else []
+            return {
+                "status": "healthy",
+                "servers": servers,
+                "server_count": len(servers),
+                "tool_count": len(tools),
+            }
+
+        self._supervisor.register_checker(CallableProbeHealthChecker("EventStoreSQLite", _probe_event_store))
+        self._supervisor.register_checker(CallableProbeHealthChecker("MemoryEngineStorage", _probe_memory_engine))
+        self._supervisor.register_checker(CallableProbeHealthChecker("ModelRouterProbe", _probe_model_router))
+        self._supervisor.register_checker(CallableProbeHealthChecker("MCPRegistryProbe", _probe_mcp_registry))
+
     def bootstrap_and_start(self) -> None:
         """Proceso completo de arranque: Bootstrap -> Validator -> Containers -> Start Core & Gateway -> RUNNING."""
         from jarvis.core.lifecycle import CoreState
@@ -99,12 +191,16 @@ class RuntimeEngine:
         gateway_engine = self._container.resolve("GatewayEngine")
         memory_engine = self._container.resolve("MemoryEngine")
         agent_engine = self._container.resolve("AgentEngine")
+        event_store = self._resolve_optional("EventStore")
+        model_router = self._resolve_optional("ModelRouter")
+        mcp_registry = self._resolve_optional("MCPRegistry")
 
-        # Registrar auditores de salud
+        # Registrar auditores de salud y sondas profundas I/O
         self._supervisor.register_checker(GenericComponentHealthChecker("GatewayEngine", gateway_engine))
         self._supervisor.register_checker(GenericComponentHealthChecker("CoreEngine", core_engine))
         self._supervisor.register_checker(GenericComponentHealthChecker("MemoryEngine", memory_engine))
         self._supervisor.register_checker(GenericComponentHealthChecker("AgentEngine", agent_engine))
+        self._register_deep_probes(event_store, memory_engine, model_router, mcp_registry)
 
         # Iniciar subsistemas
         self._state = RuntimeState.READY
@@ -128,6 +224,21 @@ class RuntimeEngine:
         if os.environ.get("JARVIS_WATCHDOG_ENABLED", "false").strip().lower() in ("1", "true", "yes"):
             interval = float(os.environ.get("JARVIS_WATCHDOG_INTERVAL", "5.0"))
             self._supervisor.start_watchdog(interval_seconds=interval)
+
+        if (
+            "PYTEST_CURRENT_TEST" not in os.environ
+            and "pytest" not in sys.modules
+            and self._container.config.infrastructure_mode == "real"
+        ):
+            if os.environ.get("JARVIS_AUTO_BACKUP_ENABLED", "true").strip().lower() in ("1", "true", "yes"):
+                backup_mgr = self._resolve_optional("BackupManager")
+                if backup_mgr is not None and callable(getattr(backup_mgr, "start_periodic_backups", None)):
+                    backup_interval = float(os.environ.get("JARVIS_AUTO_BACKUP_INTERVAL", "21600") or 21600)
+                    backup_mgr.start_periodic_backups(backup_interval)
+            if os.environ.get("JARVIS_PROACTIVE_MONITOR_ENABLED", "false").strip().lower() in ("1", "true", "yes"):
+                monitor = self._resolve_optional("ProactiveOmnichannelMonitor")
+                if monitor is not None and callable(getattr(monitor, "start", None)):
+                    monitor.start()
 
     def shutdown(self) -> None:
         """Secuencia de apagado ordenado inverso: Watchdog -> Core -> Container -> EventBus -> STOPPED."""
@@ -179,6 +290,8 @@ class RuntimeEngine:
             "SnapshotEngine",
             "ConversationStore",
             "ProactiveOmnichannelMonitor",
+            "BackupManager",
+            "WhatsAppChannelAdapter",
             "MCPRegistry",
         ):
             reg = registrations.get(token)

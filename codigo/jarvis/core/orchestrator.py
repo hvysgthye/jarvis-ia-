@@ -6,7 +6,7 @@ Integrado con el Subsistema de Agentes (Misión 020).
 import logging
 import uuid
 import time
-from typing import Optional, Any
+from typing import Optional, Any, Dict
 from .contracts import EnrichedContext, ExecutionPlan, ExecutionResult
 from .exceptions import CapabilityExecutionException, UserConfirmationRequiredException
 from jarvis.agents import AgentEngine, AgentTaskRequest, ExecutionContext, AgentState

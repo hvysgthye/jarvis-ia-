@@ -11,7 +11,7 @@ class TestArb6CoreDefaults(unittest.TestCase):
     def test_h02_core_request_no_default_workspace(self):
         # A request created without workspace_id should fail at construction (TypeError)
         with self.assertRaises(TypeError, msg="VULNERABILITY: CoreRequest allowed instantiation without workspace_id!"):
-            req = CoreRequest(
+            CoreRequest(
                 request_id=str(uuid.uuid4()),
                 user_id="test_client",
                 message="Test mission"

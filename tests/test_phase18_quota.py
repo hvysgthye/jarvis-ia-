@@ -83,6 +83,7 @@ def test_governance_resource_quota():
     
     bus.stop()
     container.shutdown_resources()
-    import gc; gc.collect()
+    import gc
+    gc.collect()
     temp_dir.cleanup()
 

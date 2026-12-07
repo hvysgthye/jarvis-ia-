@@ -1809,3 +1809,211 @@ async def list_gdrive_files_quick(
         "summary": res.output_text,
         "backend": str(data.get("backend") or "unknown"),
     }
+
+
+@app.post("/api/v1/integrations/omnicanal/monitor/{action}")
+def control_proactive_monitor(
+    action: str,
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Inicia o detiene de forma idempotente el monitor proactivo omnicanal en background."""
+    ws_id = x_workspace_id.strip()
+    _authenticate_http_request(authorization, ws_id, "write", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    clean_action = action.strip().lower()
+    if clean_action not in ("start", "stop"):
+        raise HTTPException(status_code=400, detail="Unsupported monitor action; allowed: start, stop")
+
+    monitor = container.resolve("ProactiveOmnichannelMonitor")
+    if clean_action == "start":
+        monitor.start()
+    else:
+        monitor.stop()
+    return {"workspace_id": ws_id, "action": clean_action, **_to_json_safe(monitor.get_status() or {})}
+
+
+@app.get("/api/v1/system/backups")
+async def list_system_backups(
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Lista respaldos SQLite disponibles y el estado del programador periódico."""
+    ws_id = x_workspace_id.strip()
+    _authenticate_http_request(authorization, ws_id, "read", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    bm = container.resolve("BackupManager")
+    scheduler = await anyio.to_thread.run_sync(bm.get_scheduler_status)
+    backups = await anyio.to_thread.run_sync(bm.list_sqlite_backups)
+    return {
+        "workspace_id": ws_id,
+        "scheduler": _to_json_safe(scheduler),
+        "backups": _to_json_safe(backups),
+    }
+
+
+@app.post("/api/v1/system/backups")
+async def create_system_backup(
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Ejecuta bajo demanda un respaldo online SQLite con verificación PRAGMA integrity_check."""
+    ws_id = x_workspace_id.strip()
+    _authenticate_http_request(authorization, ws_id, "write", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    bm = container.resolve("BackupManager")
+    db_path = getattr(bm, "_db_path", None)
+    if not db_path or not os.path.exists(db_path):
+        raise HTTPException(
+            status_code=400,
+            detail=f"SQLite backup unavailable: database path is missing or does not exist ({db_path})",
+        )
+
+    path = await anyio.to_thread.run_sync(bm.backup_sqlite)
+    integrity_ok = await anyio.to_thread.run_sync(bm.verify_sqlite_integrity, path)
+    scheduler = await anyio.to_thread.run_sync(bm.get_scheduler_status)
+    backups = await anyio.to_thread.run_sync(bm.list_sqlite_backups)
+    return {
+        "workspace_id": ws_id,
+        "backup_file": os.path.basename(path),
+        "path": path,
+        "integrity_ok": bool(integrity_ok),
+        "scheduler": _to_json_safe(scheduler),
+        "backups": _to_json_safe(backups),
+    }
+
+
+def _run_deep_io_probe(component: str, probe_fn: Callable[[], dict]) -> dict:
+    t0 = time.perf_counter()
+    try:
+        raw = probe_fn()
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        details = dict(raw) if isinstance(raw, dict) else {"result": str(raw)}
+        probe_status = str(details.pop("status", "healthy")).strip().lower()
+        if probe_status not in ("healthy", "degraded", "unhealthy"):
+            probe_status = "healthy"
+        return {
+            "component": component,
+            "status": probe_status,
+            "latency_ms": latency_ms,
+            "details": _to_json_safe(details),
+        }
+    except Exception as exc:  # noqa: BLE001
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return {
+            "component": component,
+            "status": "unhealthy",
+            "latency_ms": latency_ms,
+            "details": {"error": str(exc)},
+        }
+
+
+@app.get("/api/v1/system/health/deep")
+async def get_deep_system_health(
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Ejecuta sondas reales no bloqueantes I/O sobre todos los subsistemas críticos 24/7."""
+    ws_id = x_workspace_id.strip()
+    _authenticate_http_request(authorization, ws_id, "read", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    def _probe_event_store() -> dict:
+        store = container.resolve("EventStore")
+        hit = store.check_correlation_exists("__health_probe__")
+        return {"status": "healthy", "backend": type(store).__name__, "probe_hit": bool(hit)}
+
+    def _probe_memory_engine() -> dict:
+        mem = container.resolve("MemoryEngine")
+        provider = getattr(mem, "_provider", None)
+        if provider is None:
+            return {"status": "degraded", "reason": "provider missing"}
+        get_conn = getattr(provider, "_get_conn", None)
+        if callable(get_conn):
+            conn = get_conn()
+            row = conn.execute("SELECT COUNT(*) FROM vector_memory").fetchone()
+            return {"status": "healthy", "backend": type(provider).__name__, "vector_count": int(row[0]) if row else 0}
+        retriever = getattr(mem, "_retriever", None)
+        if retriever is not None and callable(getattr(retriever, "retrieve", None)):
+            res = retriever.retrieve(MemoryQuery(workspace_id=ws_id, query_text="__health_probe__", limit=1))
+            return {"status": "healthy", "backend": type(provider).__name__, "probe_hits": len(getattr(res, "items", ()) or ())}
+        return {"status": "healthy", "backend": type(provider).__name__}
+
+    def _probe_core_engine() -> dict:
+        core = container.resolve("CoreEngine")
+        state = getattr(core, "state", None)
+        state_name = getattr(state, "name", "UNKNOWN")
+        if state == CoreState.READY:
+            st = "healthy"
+        elif state == CoreState.SHUTDOWN:
+            st = "unhealthy"
+        else:
+            st = "degraded"
+        return {"status": st, "core_state": state_name}
+
+    def _probe_event_bus() -> dict:
+        bus = container.resolve("SystemEventBus")
+        running = bool(getattr(bus, "is_running", False))
+        return {"status": "healthy" if running else "degraded", "is_running": running}
+
+    def _probe_model_router() -> dict:
+        router = container.resolve("ModelRouter")
+        raw_adapters = getattr(router, "adapters", None)
+        if isinstance(raw_adapters, (list, tuple)):
+            names = [str(getattr(a, "provider_name", type(a).__name__)) for a in raw_adapters]
+        elif hasattr(router, "provider_name"):
+            names = [str(getattr(router, "provider_name"))]
+        else:
+            names = []
+        return {"status": "healthy" if names else "degraded", "adapters": names, "adapter_count": len(names)}
+
+    def _probe_mcp_registry() -> dict:
+        reg = container.resolve("MCPRegistry")
+        list_srv = getattr(reg, "list_servers", None)
+        list_tools = getattr(reg, "list_tools", None)
+        servers = [str(s) for s in list_srv()] if callable(list_srv) else []
+        tools = list(list_tools()) if callable(list_tools) else []
+        return {"status": "healthy", "servers": servers, "server_count": len(servers), "tool_count": len(tools)}
+
+    def _probe_backup_manager() -> dict:
+        bm = container.resolve("BackupManager")
+        sched = bm.get_scheduler_status()
+        return {"status": "healthy", **sched}
+
+    def _probe_proactive_monitor() -> dict:
+        mon = container.resolve("ProactiveOmnichannelMonitor")
+        st = mon.get_status()
+        return {"status": "healthy", **st}
+
+    def _run_all_probes() -> list:
+        specs = (
+            ("EventStore", _probe_event_store),
+            ("MemoryEngine", _probe_memory_engine),
+            ("CoreEngine", _probe_core_engine),
+            ("SystemEventBus", _probe_event_bus),
+            ("ModelRouter", _probe_model_router),
+            ("MCPRegistry", _probe_mcp_registry),
+            ("BackupManager", _probe_backup_manager),
+            ("ProactiveOmnichannelMonitor", _probe_proactive_monitor),
+        )
+        return [_run_deep_io_probe(name, fn) for name, fn in specs]
+
+    probes = await anyio.to_thread.run_sync(_run_all_probes)
+    overall = "healthy" if all(p["status"] == "healthy" for p in probes) else "degraded"
+    return {
+        "workspace_id": ws_id,
+        "status": overall,
+        "checked_at": time.time(),
+        "probes": probes,
+    }
