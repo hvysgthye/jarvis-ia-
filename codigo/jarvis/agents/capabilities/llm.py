@@ -24,6 +24,16 @@ class LLMTimeoutException(LLMClientException):
     pass
 
 
+_PROJECT_BRIEFING_SYSTEM_INSTRUCTION = (
+    "Cuando el usuario pregunte por el estado, avance o resumen de un proyecto "
+    "(por ejemplo: '¿Dónde nos quedamos con...?'), responde utilizando exclusivamente "
+    "los recuerdos de memoria semántica proporcionados en el contexto. "
+    "No inventes información; si falta algún dato, indica explícitamente 'sin datos registrados'. "
+    "Estructura la respuesta de forma breve y natural para ser leída en voz alta en estos 5 puntos: "
+    "1) último hito, 2) decisiones tomadas, 3) pendientes, 4) riesgos y 5) siguiente acción recomendada."
+)
+
+
 class DummyLLMClient:
     """Cliente simulado determinista para LLMCapability en modo mock/testing."""
 
@@ -73,6 +83,18 @@ class LLMCapability(BaseCapability):
     def _invoke_adapter(self, request: AgentTaskRequest, prompt: str):
         assert self._adapter is not None
         params = dict(request.parameters or {})
+        exec_ctx = getattr(request, "execution_context", None)
+        raw_snippets = getattr(exec_ctx, "active_memory_snippets", None) or ()
+        memory_snippets = [str(s).strip() for s in raw_snippets if s is not None and str(s).strip()]
+
+        effective_prompt = prompt
+        if memory_snippets:
+            memory_block = "\n".join(f"- {snippet}" for snippet in memory_snippets)
+            effective_prompt = (
+                f"Contexto de memoria semántica recuperada:\n{memory_block}\n\n"
+                f"Solicitud del usuario:\n{prompt}"
+            )
+
         raw_messages = params.get("messages")
         if isinstance(raw_messages, (list, tuple)) and raw_messages:
             messages = tuple(raw_messages)
@@ -83,14 +105,21 @@ class LLMCapability(BaseCapability):
                 for t in conv_hist
                 if isinstance(t, dict) and t.get("content")
             ]
-            if hist_msgs and prompt:
-                hist_msgs.append(ChatMessage(role="user", content=prompt))
+            if hist_msgs and effective_prompt:
+                hist_msgs.append(ChatMessage(role="user", content=effective_prompt))
             messages = tuple(hist_msgs)
+
+        base_system = params.get("system_instruction")
+        if base_system and str(base_system).strip():
+            system_instruction = f"{str(base_system).strip()}\n\n{_PROJECT_BRIEFING_SYSTEM_INSTRUCTION}"
+        else:
+            system_instruction = _PROJECT_BRIEFING_SYSTEM_INSTRUCTION
+
         raw_tools = params.get("tools")
         tools = tuple(raw_tools) if isinstance(raw_tools, (list, tuple)) else ()
         llm_req = LLMRequest(
-            prompt=prompt,
-            system_instruction=params.get("system_instruction"),
+            prompt=effective_prompt,
+            system_instruction=system_instruction,
             temperature=float(params.get("temperature", 0.7)),
             max_tokens=int(params.get("max_tokens", 1000)),
             parameters=params,
