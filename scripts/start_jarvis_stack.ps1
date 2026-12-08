@@ -20,7 +20,7 @@ $FrontendDir = Join-Path $RepoRoot "frontend"
 $StandaloneDir = Join-Path $FrontendDir ".next\standalone"
 $StandaloneServer = Join-Path $StandaloneDir "server.js"
 $PidsFile = Join-Path $LogsDir "stack_pids.json"
-$FallbackBridgeNodeModules = "C:\Users\susig\OneDrive\Desktop\proyectos\JARVIS IA\scripts\whatsapp_bridge\node_modules"
+$FallbackBridgeNodeModules = "C:\JARVIS\JARVIS IA\scripts\whatsapp_bridge\node_modules"
 
 function Import-DotEnvSafe {
     param([string]$Path)
