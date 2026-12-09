@@ -5,17 +5,22 @@ import html
 import json
 import logging
 import os
+import threading
 import time
 from typing import Any, Callable, Optional, Protocol, Set
 import uuid
 import anyio
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
 import httpx
 from pydantic import BaseModel, Field, field_validator
 from starlette import status
 
+from jarvis.adapters.local_runtime import (
+    LocalModelUnavailableError,
+    LocalRuntimeContractError,
+)
 from jarvis.adapters.openai_compatible import (
     ChatCompletionMessage,
     OpenAICompatibleAdapter,
@@ -2074,6 +2079,45 @@ class IntelligenceChatPayload(BaseModel):
     max_tokens: Optional[int] = Field(default=None, ge=1, le=32768)
     offline_mode: bool = Field(default=False)
     prefer_local: bool = Field(default=True)
+    route_name: Optional[str] = Field(default=None, max_length=64)
+
+
+def _resolve_intelligence_gateway_request(
+    payload: IntelligenceChatPayload,
+    x_workspace_id: str,
+    x_user_id: Optional[str],
+    authorization: Optional[str],
+    container: Any,
+) -> IntelligenceGatewayRequest:
+    ws_id = x_workspace_id.strip()
+    identity = _authenticate_http_request(authorization, ws_id, "execute", container)
+
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    # Resolución fail-closed de user_id evitando suplantación entre sesiones
+    header_uid = x_user_id.strip() if isinstance(x_user_id, str) and x_user_id.strip() else None
+    body_uid = payload.user_id.strip() if isinstance(payload.user_id, str) and payload.user_id.strip() else None
+
+    if header_uid and body_uid and header_uid != body_uid:
+        raise HTTPException(status_code=403, detail="Cross-user mismatch between X-User-ID and payload user_id")
+
+    resolved_uid = header_uid or body_uid or (identity.user_id if identity is not None else "")
+    if identity is not None and resolved_uid != identity.user_id:
+        raise HTTPException(status_code=403, detail="Cross-user access denied for authenticated token")
+
+    return IntelligenceGatewayRequest(
+        workspace_id=ws_id,
+        user_id=resolved_uid,
+        messages=tuple(ChatCompletionMessage(role=m.role, content=m.content) for m in payload.messages),
+        privacy_scope=payload.privacy_scope,
+        model=payload.model,
+        temperature=payload.temperature,
+        max_tokens=payload.max_tokens,
+        offline_mode=payload.offline_mode,
+        prefer_local=payload.prefer_local,
+        route_name=payload.route_name,
+    )
 
 
 @app.get("/v1/intelligence/health")
@@ -2101,38 +2145,35 @@ def intelligence_chat(
     container: Any = Depends(get_container),
     gateway: IntelligenceGateway = Depends(get_intelligence_gateway),
 ):
-    ws_id = x_workspace_id.strip()
-    identity = _authenticate_http_request(authorization, ws_id, "execute", container)
-
-    if not WorkspaceRegistry.is_authorized(ws_id):
-        raise HTTPException(status_code=403, detail="Workspace not authorized")
-
-    # Resolución fail-closed de user_id evitando suplantación entre sesiones
-    header_uid = x_user_id.strip() if isinstance(x_user_id, str) and x_user_id.strip() else None
-    body_uid = payload.user_id.strip() if isinstance(payload.user_id, str) and payload.user_id.strip() else None
-
-    if header_uid and body_uid and header_uid != body_uid:
-        raise HTTPException(status_code=403, detail="Cross-user mismatch between X-User-ID and payload user_id")
-
-    resolved_uid = header_uid or body_uid or (identity.user_id if identity is not None else "")
-    if identity is not None and resolved_uid != identity.user_id:
-        raise HTTPException(status_code=403, detail="Cross-user access denied for authenticated token")
-
-    req = IntelligenceGatewayRequest(
-        workspace_id=ws_id,
-        user_id=resolved_uid,
-        messages=tuple(ChatCompletionMessage(role=m.role, content=m.content) for m in payload.messages),
-        privacy_scope=payload.privacy_scope,
-        model=payload.model,
-        temperature=payload.temperature,
-        max_tokens=payload.max_tokens,
-        offline_mode=payload.offline_mode,
-        prefer_local=payload.prefer_local,
+    req = _resolve_intelligence_gateway_request(
+        payload=payload,
+        x_workspace_id=x_workspace_id,
+        x_user_id=x_user_id,
+        authorization=authorization,
+        container=container,
     )
     try:
         resp = gateway.chat(req)
     except GatewayRoutingViolationError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except LocalModelUnavailableError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "state": "BLOCKED",
+                "reason_code": exc.reason_code,
+                "detail": str(exc),
+            },
+        ) from exc
+    except LocalRuntimeContractError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "state": "FAIL",
+                "reason_code": exc.reason_code,
+                "detail": str(exc),
+            },
+        ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -2152,5 +2193,97 @@ def intelligence_chat(
             "total_tokens": resp.total_tokens,
         },
         "latency_ms": resp.latency_ms,
+        "ttft_ms": resp.ttft_ms,
+        "tokens_per_s": resp.tokens_per_s,
         "routed_local": resp.routed_local,
+        "degraded_model": resp.degraded_model,
+        "availability_state": resp.availability_state,
+        "route_name": resp.route_name,
     }
+
+
+@app.post("/v1/intelligence/chat/stream")
+async def intelligence_chat_stream(
+    http_request: Request,
+    payload: IntelligenceChatPayload,
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+    gateway: IntelligenceGateway = Depends(get_intelligence_gateway),
+):
+    """Streaming SSE extremo a extremo (ADR-024 / G12) con cancelación y backpressure acotado."""
+    req = _resolve_intelligence_gateway_request(
+        payload=payload,
+        x_workspace_id=x_workspace_id,
+        x_user_id=x_user_id,
+        authorization=authorization,
+        container=container,
+    )
+
+    cancel_event = threading.Event()
+    try:
+        event_iter = gateway.stream_chat(req, cancel_event=cancel_event)
+    except GatewayRoutingViolationError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except LocalModelUnavailableError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "state": "BLOCKED",
+                "reason_code": exc.reason_code,
+                "detail": str(exc),
+            },
+        ) from exc
+    except LocalRuntimeContractError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "state": "FAIL",
+                "reason_code": exc.reason_code,
+                "detail": str(exc),
+            },
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    _sentinel = object()
+
+    def _pull_next() -> Any:
+        try:
+            return next(event_iter)
+        except StopIteration:
+            return _sentinel
+
+    def _close_stream() -> None:
+        cancel_event.set()
+        close_fn = getattr(event_iter, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def _sse_generator():
+        try:
+            while True:
+                if await http_request.is_disconnected():
+                    cancel_event.set()
+                    break
+                item = await anyio.to_thread.run_sync(_pull_next)
+                if item is _sentinel:
+                    break
+                if await http_request.is_disconnected():
+                    cancel_event.set()
+                    break
+                yield item.to_sse()
+        finally:
+            await anyio.to_thread.run_sync(_close_stream)
+
+    return StreamingResponse(
+        _sse_generator(),
+        media_type="text/event-stream",
+        headers={"X-Accel-Buffering": "no"},
+    )

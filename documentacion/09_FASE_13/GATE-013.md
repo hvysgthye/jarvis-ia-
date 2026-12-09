@@ -3,7 +3,7 @@
 **Código:** GATE-013  
 **Nombre:** Matriz Oficial de Compuertas G11–G15 (Fase 13)  
 **Versión:** 1.0.0  
-**Estado:** En Curso — G11 Aprobada (`1/5` certificadas)  
+**Estado:** En Curso — G11 y G12 Certificadas (`2/5` certificadas)  
 **Clasificación:** Contrato de Gobernanza y Certificación  
 **Ubicación:** `documentacion/09_FASE_13/`  
 **Última actualización:** Diciembre 2026
@@ -17,7 +17,7 @@
 # 1. Contexto, Alcance y Separación de Productos
 
 - **Base certificada previa:** Fase 12 (`v0.12.0-phase12-certified`, commit `35b0fed`, `G01–G10` en `PASS` según [GATE-012.md](../08_FASE_12/GATE-012.md)).
-- **Estado actual de Fase 13:** **Etapa 13.0 aprobada (`G11` en `PASS`, `ADR-024` aprobado; pendiente de implementación en Etapa 13.1)**. Ninguna decisión de `ADR-024` a `ADR-027` está implementada todavía y las compuertas `G12–G15` permanecen en `PENDIENTE`.
+- **Estado actual de Fase 13:** **Etapas 13.0 y 13.1 certificadas (`G11` y `G12` en `PASS`; `ADR-024` implementado y certificado)**. Las decisiones `ADR-025` a `ADR-027` permanecen en `Propuesto` (no implementadas) y las compuertas `G13–G15` permanecen en `PENDIENTE`.
 - **Frontera JARVIS Modular vs JARVIS Desktop:** todas las compuertas `G11–G15` certifican capacidades del núcleo **JARVIS Modular** (runtime local, transporte sync E2EE, cockpit web modular y daemon de autonomía). **JARVIS Desktop** permanece desacoplado como cliente externo consumidor de `/v1/intelligence/*` y del protocolo E2EE.
 - **Política sobre umbrales sin línea base:** las métricas deterministas de seguridad/integridad fijan umbrales estrictos (`0` fugas, `0` ciclos DAG, `0` mutaciones sin `ADR-002`). Las métricas de latencia real, throughput o carga en hardware real se registran explícitamente como **`Pendiente de medición`** junto con el benchmark requerido para establecer su línea base.
 
@@ -28,7 +28,7 @@
 | Compuerta | Etapa | Dominio / ADR Asociado | Estado Actual | Aprobador |
 | :--- | :--- | :--- | :---: | :--- |
 | **G11** | 13.0 | Diseño arquitectónico y contratos (`ADR-024..027`, `GATE-013`) | **PASS** | Arquitecto (Usuario) |
-| **G12** | 13.1 | Runtime local-first y modelos reales ([ADR-024](../02_ADR/ADR-024.MD)) | **PENDIENTE** | Arquitecto + CI / Host Local |
+| **G12** | 13.1 | Runtime local-first y modelos reales ([ADR-024](../02_ADR/ADR-024.MD)) | **PASS** | Arquitecto + CI / Host Local |
 | **G13** | 13.2 | Transporte Sync E2EE multi-dispositivo ([ADR-025](../02_ADR/ADR-025.MD)) | **PENDIENTE** | Arquitecto + CI |
 | **G14** | 13.3 | Cockpit visual oscuro, trazabilidad y aprobaciones ([ADR-026](../02_ADR/ADR-026.MD)) | **PENDIENTE** | Arquitecto + CI Frontend/API |
 | **G15** | 13.4 | Daemon persistente de autonomía y resiliencia ([ADR-027](../02_ADR/ADR-027.MD)) | **PENDIENTE** | Arquitecto + CI / Caos |
@@ -79,8 +79,13 @@
    - Fugas `LOCAL_ONLY` o llamadas externas silenciosas: **`0`** (`0.00%`).
    - Errores de fuga de memoria/sockets huérfanos tras cancelación de stream SSE: **`0`**.
    - Invariantes estructurales: `ConstitutionValidator` **`5/5 PASS`**, **`0` ciclos DAG Tarjan SCC**, cobertura Python **`>= 85%`** (línea base heredada de CI).
-   - `TTFT` (`FAST_DIRECT` y `DELIBERATIVE_7_PHASE`): **`Pendiente de medición`** — requiere ejecutar benchmark `bench_local_runtime_v1` sobre el hardware local de referencia con Ollama y `llama.cpp` cargados (mínimo 20 ejecuciones en caliente por perfil).
-   - Throughput (`tokens/s`) y latencia P95 E2E por ruta: **`Pendiente de medición`** — requiere ejecutar `bench_local_runtime_v1` registrando modelo exacto, cuantización, RAM/VRAM y CPU/GPU del host.
+   - `TTFT` calibrado en `bench_local_runtime_v1` (20 corridas en caliente por perfil sobre AMD Ryzen 7 7735HS / 13.69 GB RAM + 2 GB Radeon iGPU UMA, Ollama `0.24.0`, `OLLAMA_KEEP_ALIVE=30s`, `OLLAMA_MAX_LOADED_MODELS=1`):
+     - **`FAST_DIRECT` (`gemma3:4b-it-qat`, 4.3B `Q4_0`):** medido `P50 = 766.69 ms`, `P95 = 844.93 ms` → umbral calibrado **`TTFT P95 <= 1,200 ms`** (**PASS**).
+     - **`DELIBERATIVE_7_PHASE` (`qwen3:8b`, 8.2B `Q4_K_M`):** medido `P50 = 1,002.62 ms`, `P95 = 1,058.30 ms` → umbral calibrado **`TTFT P95 <= 1,500 ms`** (**PASS**).
+   - Throughput (`tokens/s`) y latencia E2E P95 calibrados en `bench_local_runtime_v1` (20 corridas en caliente por perfil):
+     - **`FAST_DIRECT` (`gemma3:4b-it-qat`, `avg_chunks = 13.0`):** medido `P50 = 12.06 tok/s` (`mín = 11.41 tok/s`), `E2E P50 = 1,951.49 ms`, `E2E P95 = 2,053.91 ms` → umbrales calibrados **`>= 9.0 tok/s`** y **`E2E P95 <= 3,000 ms`** (**PASS**).
+     - **`DELIBERATIVE_7_PHASE` (`qwen3:8b`, `avg_chunks = 46.0`):** medido `P50 = 8.03 tok/s` (`mín = 7.66 tok/s`), `E2E P50 = 6,809.97 ms`, `E2E P95 = 7,037.19 ms` → umbrales calibrados **`>= 6.0 tok/s`** y **`E2E P95 <= 9,500 ms`** (**PASS**).
+   - **Estado certificado `G12`:** **`PASS`** (cancelación SSE real verificada tras 2 deltas con 0 hilos huérfanos, `LocalModelRuntimeProvider` + `/v1/intelligence/chat/stream` validados en `tests/test_phase13_local_runtime.py` y `tests/benchmarks/test_benchmark_local_runtime_g12.py`).
 5. **Entorno de referencia:** Host local Windows/Linux con Ollama y/o `llama-server` en loopback + modelos ligeros y de razonamiento descargados; para CI sin GPU/modelos, suite determinista con `httpx.MockTransport` marcando explícitamente las pruebas de modelo real como **`BLOCKED`** (nunca `PASS`).
 6. **Procedimiento de prueba reproducible:**
    1. Ejecutar pruebas unitarias y de contrato (`httpx.MockTransport`) para descubrimiento, SSE, cancelación, backpressure, errores 429/5xx y guardia `LOCAL_ONLY`.
@@ -201,6 +206,7 @@
 | :--- | :--- | :--- | :--- |
 | 1.0.0 | Diciembre 2026 | Héctor Gómez Carranza | Definición inicial de la matriz de compuertas G11–G15 para Fase 13.0 (pendiente de revisión arquitectónica; 0/5 certificadas). |
 | 1.0.1 | Diciembre 2026 | Héctor Gómez Carranza | Aprobación formal de compuerta G11 (1/5 certificadas) y de ADR-024; G12–G15 permanecen en PENDIENTE. |
+| 1.0.2 | Diciembre 2026 | Héctor Gómez Carranza | Certificación formal de compuerta G12 en PASS (2/5 certificadas) con línea base real de 20 corridas en caliente (`bench_local_runtime_v1`) sobre `gemma3:4b-it-qat` y `qwen3:8b`. |
 
 ---
 
