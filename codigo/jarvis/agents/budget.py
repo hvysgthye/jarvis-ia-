@@ -63,6 +63,7 @@ class SharedMissionBudget:
         self._committed_tokens: int = 0
         self._committed_cost_usd: float = 0.0
         self._committed_steps: int = 0
+        self._committed_tool_calls: int = 0
         self._active_reservations: Dict[str, BudgetReservation] = {}
         self._settled_ids: set = set()
 
@@ -70,13 +71,15 @@ class SharedMissionBudget:
         tokens = 0
         cost = 0.0
         steps = 0
+        tool_calls = 0
         for res_id, res in self._active_reservations.items():
             if exclude_id is not None and res_id == exclude_id:
                 continue
             tokens += res.reserved_tokens
             cost += res.reserved_cost_usd
             steps += res.reserved_steps
-        return tokens, cost, steps
+            tool_calls += res.reserved_tool_calls
+        return tokens, cost, steps, tool_calls
 
     def _elapsed_wall_time(self) -> float:
         return max(0.0, float(self._clock()) - self._started_at)
@@ -88,13 +91,15 @@ class SharedMissionBudget:
         tokens: int = 0,
         cost_usd: float = 0.0,
         steps: int = 1,
+        tool_calls: int = 0,
     ) -> BudgetReservation:
-        """Reserva atómicamente tokens, coste USD y pasos validando también el tiempo transcurrido."""
+        """Reserva atómicamente tokens, coste USD, pasos y tool_calls validando el tiempo transcurrido."""
         req_tokens = int(tokens)
         req_cost = float(cost_usd)
         req_steps = int(steps)
-        if req_tokens < 0 or req_cost < 0.0 or req_steps < 0:
-            raise ValueError("tokens, cost_usd y steps deben ser >= 0.")
+        req_tool_calls = int(tool_calls)
+        if req_tokens < 0 or req_cost < 0.0 or req_steps < 0 or req_tool_calls < 0:
+            raise ValueError("tokens, cost_usd, steps y tool_calls deben ser >= 0.")
 
         with self._lock:
             elapsed = self._elapsed_wall_time()
@@ -105,7 +110,7 @@ class SharedMissionBudget:
                     details={"elapsed_wall_time_s": elapsed, "max_wall_time_s": self.spec.max_wall_time_s},
                 )
 
-            in_tokens, in_cost, in_steps = self._in_flight_totals()
+            in_tokens, in_cost, in_steps, in_tool_calls = self._in_flight_totals()
 
             if self._committed_tokens + in_tokens + req_tokens > self.spec.max_tokens:
                 raise BudgetExhaustedError(
@@ -140,6 +145,20 @@ class SharedMissionBudget:
                     },
                 )
 
+            if (
+                self.spec.max_tool_calls is not None
+                and self._committed_tool_calls + in_tool_calls + req_tool_calls > self.spec.max_tool_calls
+            ):
+                raise BudgetExhaustedError(
+                    "tool_calls",
+                    f"Cuota de tool_calls excedida (solicitado={req_tool_calls}, usado+reservado={self._committed_tool_calls + in_tool_calls}, max={self.spec.max_tool_calls}).",
+                    details={
+                        "requested_tool_calls": req_tool_calls,
+                        "used_and_reserved_tool_calls": self._committed_tool_calls + in_tool_calls,
+                        "max_tool_calls": self.spec.max_tool_calls,
+                    },
+                )
+
             reservation = BudgetReservation(
                 reservation_id=f"res_{uuid.uuid4().hex[:12]}",
                 mission_id=self.mission_id,
@@ -148,6 +167,7 @@ class SharedMissionBudget:
                 reserved_cost_usd=req_cost,
                 reserved_steps=req_steps,
                 created_at=time.time(),
+                reserved_tool_calls=req_tool_calls,
             )
             self._active_reservations[reservation.reservation_id] = reservation
             return reservation
@@ -159,6 +179,7 @@ class SharedMissionBudget:
         actual_cost_usd: float,
         *,
         actual_steps: Optional[int] = None,
+        actual_tool_calls: Optional[int] = None,
     ) -> BudgetSnapshot:
         """Liquida una reserva con el consumo real, devolviendo al pool cualquier saldo no utilizado."""
         act_tokens = int(actual_tokens)
@@ -167,6 +188,8 @@ class SharedMissionBudget:
             raise ValueError("actual_tokens y actual_cost_usd deben ser >= 0.")
         if actual_steps is not None and int(actual_steps) < 0:
             raise ValueError("actual_steps debe ser >= 0.")
+        if actual_tool_calls is not None and int(actual_tool_calls) < 0:
+            raise ValueError("actual_tool_calls debe ser >= 0.")
 
         with self._lock:
             res = self._active_reservations.get(reservation_id)
@@ -176,7 +199,12 @@ class SharedMissionBudget:
                 raise KeyError(f"Reserva desconocida: '{reservation_id}'.")
 
             eff_steps = res.reserved_steps if actual_steps is None else int(actual_steps)
-            other_tokens, other_cost, other_steps = self._in_flight_totals(exclude_id=reservation_id)
+            eff_tool_calls = (
+                res.reserved_tool_calls if actual_tool_calls is None else int(actual_tool_calls)
+            )
+            other_tokens, other_cost, other_steps, other_tool_calls = self._in_flight_totals(
+                exclude_id=reservation_id
+            )
 
             if self._committed_tokens + other_tokens + act_tokens > self.spec.max_tokens:
                 raise BudgetExhaustedError(
@@ -193,12 +221,21 @@ class SharedMissionBudget:
                     "steps",
                     f"Commit excede max_steps ({self._committed_steps + other_steps + eff_steps} > {self.spec.max_steps}).",
                 )
+            if (
+                self.spec.max_tool_calls is not None
+                and self._committed_tool_calls + other_tool_calls + eff_tool_calls > self.spec.max_tool_calls
+            ):
+                raise BudgetExhaustedError(
+                    "tool_calls",
+                    f"Commit excede max_tool_calls ({self._committed_tool_calls + other_tool_calls + eff_tool_calls} > {self.spec.max_tool_calls}).",
+                )
 
             del self._active_reservations[reservation_id]
             self._settled_ids.add(reservation_id)
             self._committed_tokens += act_tokens
             self._committed_cost_usd = round(self._committed_cost_usd + act_cost, 10)
             self._committed_steps += eff_steps
+            self._committed_tool_calls += eff_tool_calls
             return self.snapshot()
 
     def release(self, reservation_id: str) -> BudgetSnapshot:
@@ -215,19 +252,25 @@ class SharedMissionBudget:
     def snapshot(self) -> BudgetSnapshot:
         """Retorna una instantánea inmutable (`BudgetSnapshot`) del estado actual del presupuesto."""
         with self._lock:
-            in_tokens, in_cost, in_steps = self._in_flight_totals()
+            in_tokens, in_cost, in_steps, in_tool_calls = self._in_flight_totals()
             elapsed = self._elapsed_wall_time()
 
             rem_tokens = max(0, self.spec.max_tokens - (self._committed_tokens + in_tokens))
             rem_cost = max(0.0, round(self.spec.max_cost_usd - (self._committed_cost_usd + in_cost), 10))
             rem_steps = max(0, self.spec.max_steps - (self._committed_steps + in_steps))
             rem_time = max(0.0, round(self.spec.max_wall_time_s - elapsed, 6))
+            rem_tool_calls = (
+                max(0, self.spec.max_tool_calls - (self._committed_tool_calls + in_tool_calls))
+                if self.spec.max_tool_calls is not None
+                else None
+            )
 
             exhausted = (
                 rem_tokens <= 0
                 or rem_cost <= _FLOAT_EPSILON
                 or rem_steps <= 0
                 or rem_time <= _FLOAT_EPSILON
+                or (rem_tool_calls is not None and rem_tool_calls <= 0)
             )
 
             return BudgetSnapshot(
@@ -247,4 +290,7 @@ class SharedMissionBudget:
                 active_reservations=len(self._active_reservations),
                 exhausted=exhausted,
                 captured_at=time.time(),
+                committed_tool_calls=self._committed_tool_calls,
+                reserved_tool_calls=in_tool_calls,
+                remaining_tool_calls=rem_tool_calls,
             )

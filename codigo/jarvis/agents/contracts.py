@@ -13,7 +13,8 @@ Dependencias Prohibidas:
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple
+from types import MappingProxyType
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -113,12 +114,13 @@ class SwarmAgentRole(Enum):
 
 @dataclass(frozen=True)
 class MissionBudgetSpec:
-    """Cuotas máximas globales por misión compartidas por todo el enjambre (ADR-020)."""
+    """Cuotas máximas globales por misión compartidas por todo el enjambre (ADR-020 / ADR-031)."""
 
     max_tokens: int
     max_cost_usd: float
     max_steps: int
     max_wall_time_s: float
+    max_tool_calls: Optional[int] = None
 
     def __post_init__(self) -> None:
         if int(self.max_tokens) <= 0:
@@ -129,11 +131,13 @@ class MissionBudgetSpec:
             raise ValueError("max_steps debe ser > 0.")
         if float(self.max_wall_time_s) <= 0.0:
             raise ValueError("max_wall_time_s debe ser > 0.0.")
+        if self.max_tool_calls is not None and int(self.max_tool_calls) <= 0:
+            raise ValueError("max_tool_calls debe ser > 0 cuando se especifica.")
 
 
 @dataclass(frozen=True)
 class BudgetReservation:
-    """Reserva atómica previa a una llamada LLM o ejecución de paso en Swarm 2.0."""
+    """Reserva atómica previa a una llamada LLM o ejecución de herramienta en Swarm 2.0."""
 
     reservation_id: str
     mission_id: str
@@ -142,6 +146,7 @@ class BudgetReservation:
     reserved_cost_usd: float
     reserved_steps: int
     created_at: float
+    reserved_tool_calls: int = 0
 
 
 @dataclass(frozen=True)
@@ -164,6 +169,9 @@ class BudgetSnapshot:
     active_reservations: int
     exhausted: bool
     captured_at: float
+    committed_tool_calls: int = 0
+    reserved_tool_calls: int = 0
+    remaining_tool_calls: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -179,3 +187,128 @@ class DirectorArbitrationDecision:
     consolidated_summary: str = ""
     requires_user_confirmation: bool = False
     decided_at: float = 0.0
+
+
+class ToolEffectClass(str, Enum):
+    """Clasificación fail-closed de efectos secundarios de herramientas locales (ADR-031)."""
+
+    READ_ONLY = "read_only"
+    IS_MUTATING = "is_mutating"
+
+
+@dataclass(frozen=True)
+class GovernedToolDescriptor:
+    """Descriptor declarativo inmutable de una herramienta local gobernada (ADR-031)."""
+
+    tool_name: str
+    family: str
+    effect_class: ToolEffectClass
+    description: str
+    allowed_roles: Tuple[SwarmAgentRole, ...]
+    parameter_keys: Tuple[str, ...] = ()
+    timeout_s: float = 10.0
+    max_output_bytes: int = 65_536
+    requires_network: bool = False
+
+
+@dataclass(frozen=True)
+class ToolApprovalReceipt:
+    """Recibo inmutable de aprobación humana ADR-002 vinculado a args_digest exacto (ADR-031)."""
+
+    receipt_id: str
+    action_id: str
+    workspace_id: str
+    user_id: str
+    step_idempotency_key: str
+    args_digest: str
+    approved_by: str
+    approved_at: float
+    expires_at: float
+
+
+@dataclass(frozen=True)
+class ToolCallProposal:
+    """Propuesta tipada emitida por un worker al SwarmDirector para invocar una herramienta local."""
+
+    proposal_id: str
+    mission_id: str
+    branch_id: str
+    worker_id: str
+    agent_role: SwarmAgentRole
+    workspace_id: str
+    user_id: str
+    tool_name: str
+    arguments: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    privacy_scope: str = "PRIVATE"
+    step_idempotency_key: str = ""
+    action_id: Optional[str] = None
+    approval_receipt: Optional[Any] = None
+    proposed_at: float = 0.0
+
+    def __post_init__(self) -> None:
+        frozen_args = MappingProxyType(dict(self.arguments)) if self.arguments else MappingProxyType({})
+        object.__setattr__(self, "arguments", frozen_args)
+
+
+@dataclass(frozen=True)
+class SandboxExecutionRequest:
+    """Solicitud inmutable de ejecución acotada dentro de LocalToolSandbox (ADR-031)."""
+
+    request_id: str
+    workspace_id: str
+    user_id: str
+    tool_name: str
+    argv: Tuple[str, ...] = ()
+    target_path: Optional[str] = None
+    privacy_scope: str = "PRIVATE"
+    offline_mode: bool = False
+    timeout_s: float = 5.0
+    max_output_bytes: int = 32_768
+    max_memory_mb: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class SandboxExecutionResult:
+    """Resultado inmutable devuelto por LocalToolSandbox tras ejecución o bloqueo fail-closed."""
+
+    request_id: str
+    allowed: bool
+    verdict: str
+    exit_code: int
+    stdout: str
+    stderr: str
+    truncated: bool
+    timed_out: bool
+    duration_ms: float
+    resolved_path: Optional[str] = None
+    error: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class ToolExecutionTrace:
+    """Traza auditable inmutable y sanitizada de cada invocación de herramienta (ADR-031 / ADR-026)."""
+
+    tool_call_id: str
+    mission_id: str
+    worker_id: str
+    tool_name: str
+    effect_class: ToolEffectClass
+    workspace_id: str
+    user_id: str
+    sanitized_args: Mapping[str, Any]
+    args_digest: str
+    sandbox_verdict: str
+    approval_request_id: Optional[str]
+    exit_status: int
+    duration_ms: float
+    budget_delta_tool_calls: int = 0
+    source_ids: Tuple[str, ...] = ()
+    recorded_at: float = 0.0
+
+    def __post_init__(self) -> None:
+        frozen_args = (
+            MappingProxyType(dict(self.sanitized_args))
+            if self.sanitized_args
+            else MappingProxyType({})
+        )
+        object.__setattr__(self, "sanitized_args", frozen_args)
