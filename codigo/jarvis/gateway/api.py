@@ -28,6 +28,12 @@ from jarvis.adapters.openai_compatible import (
     is_loopback_base_url,
 )
 from jarvis.agents.contracts import AgentTaskRequest, ExecutionContext
+from jarvis.gateway.cockpit_service import (
+    ApprovalConflictError,
+    ApprovalNotFoundError,
+    CockpitSecurityError,
+    CockpitTelemetryService,
+)
 from jarvis.gateway.intelligence_gateway import (
     GatewayRoutingViolationError,
     IntelligenceGateway,
@@ -68,7 +74,22 @@ class ContainerResolver(Protocol):
 _container_factory: Optional[Callable[[], Any]] = None
 _runtime_factory: Optional[Callable[[Any], Any]] = None
 _intelligence_gateway_override: Optional[IntelligenceGateway] = None
+_cockpit_service_override: Optional[CockpitTelemetryService] = None
+_default_cockpit_service = CockpitTelemetryService()
 _sync_endpoints_registry: dict[str, SyncNodeEndpoint] = {}
+
+
+def register_cockpit_service(service: Optional[CockpitTelemetryService]) -> None:
+    """Registra (o limpia con None) una instancia explícita de `CockpitTelemetryService`."""
+    global _cockpit_service_override
+    _cockpit_service_override = service
+
+
+def get_cockpit_service() -> CockpitTelemetryService:
+    """Retorna el `CockpitTelemetryService` activo para endpoints del Cockpit."""
+    if _cockpit_service_override is not None:
+        return _cockpit_service_override
+    return _default_cockpit_service
 
 
 def register_sync_endpoint(workspace_id: str, endpoint: Optional[SyncNodeEndpoint]) -> None:
@@ -248,7 +269,7 @@ app.add_middleware(
     allow_origins=_cors_origins,
     allow_credentials=False,
     allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-Workspace-ID", "X-Idempotency-Key"],
+    allow_headers=["Authorization", "Content-Type", "X-Workspace-ID", "X-User-ID", "X-Idempotency-Key"],
 )
 
 
@@ -2563,4 +2584,270 @@ def sync_crl(
         "workspace_id": crl.workspace_id,
         "epoch": crl.epoch,
         "revoked_device_ids": list(crl.revoked_device_ids),
+    }
+
+
+class CockpitApprovalResolvePayload(BaseModel):
+    approved: bool
+    reason: Optional[str] = Field(default="", max_length=1000)
+    user_id: Optional[str] = Field(default=None, max_length=128)
+
+
+def _authorize_cockpit_request(
+    *,
+    x_workspace_id: str,
+    x_user_id: Optional[str],
+    authorization: Optional[str],
+    required_permission: str,
+    container: Any,
+    rate_bucket: str,
+    body_user_id: Optional[str] = None,
+) -> tuple[str, str, str]:
+    """Valida fail-closed ADR-012 (Bearer + RBAC + workspace + anti-suplantación user_id + RateLimiter)."""
+    ws_id = x_workspace_id.strip()
+    identity = _authenticate_http_request(authorization, ws_id, required_permission, container)
+
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    # RateLimiter fail-closed por workspace y grupo de endpoint
+    rate_limiter = get_rate_limiter()
+    try:
+        rate_limiter.acquire(f"cockpit:{rate_bucket}:{ws_id}")
+    except Exception as exc:
+        if isinstance(exc, RateLimiterExceededException) or type(exc).__name__ == "RateLimiterExceededException":
+            raise HTTPException(status_code=429, detail=f"Rate limit exceeded for workspace '{ws_id}'") from exc
+        raise
+
+    header_uid = x_user_id.strip() if isinstance(x_user_id, str) and x_user_id.strip() else None
+    payload_uid = body_user_id.strip() if isinstance(body_user_id, str) and body_user_id.strip() else None
+
+    if header_uid and payload_uid and header_uid != payload_uid:
+        raise HTTPException(status_code=403, detail="Cross-user mismatch between X-User-ID and payload user_id")
+
+    resolved_uid = header_uid or payload_uid or (identity.user_id if identity is not None else "")
+    if not resolved_uid:
+        raise HTTPException(status_code=403, detail="X-User-ID or authenticated user identity is required")
+    if identity is not None and resolved_uid != identity.user_id:
+        raise HTTPException(status_code=403, detail="Cross-user access denied for authenticated token")
+
+    actor_label = identity.username if identity is not None else resolved_uid
+    return ws_id, resolved_uid, actor_label
+
+
+@app.get("/v1/intelligence/budget")
+def intelligence_budget(
+    mission_id: Optional[str] = Query(default=None, max_length=128),
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+    cockpit: CockpitTelemetryService = Depends(get_cockpit_service),
+):
+    """Consulta `BudgetSnapshot` por misión activa aislada por `(workspace_id, user_id)` (ADR-026)."""
+    ws_id, uid, _actor = _authorize_cockpit_request(
+        x_workspace_id=x_workspace_id,
+        x_user_id=x_user_id,
+        authorization=authorization,
+        required_permission="read",
+        container=container,
+        rate_bucket="budget",
+    )
+    items = cockpit.list_budgets(workspace_id=ws_id, user_id=uid, mission_id=mission_id)
+    return {
+        "workspace_id": ws_id,
+        "user_id": uid,
+        "budgets": [
+            {
+                "mission_id": b.mission_id,
+                "tokens": {
+                    "max": b.max_tokens,
+                    "committed": b.committed_tokens,
+                    "reserved": b.reserved_tokens,
+                    "remaining": b.remaining_tokens,
+                },
+                "cost_usd": {
+                    "max": b.max_cost_usd,
+                    "committed": b.committed_cost_usd,
+                    "reserved": b.reserved_cost_usd,
+                    "remaining": b.remaining_cost_usd,
+                },
+                "steps": {
+                    "max": b.max_steps,
+                    "committed": b.committed_steps,
+                    "reserved": b.reserved_steps,
+                    "remaining": b.remaining_steps,
+                },
+                "wall_time_s": {
+                    "max": b.max_wall_time_s,
+                    "elapsed": b.elapsed_wall_time_s,
+                    "remaining": b.remaining_wall_time_s,
+                },
+                "active_reservations": b.active_reservations,
+                "aborted_branches": list(b.aborted_branches),
+                "exhausted": b.exhausted,
+                "captured_at": b.captured_at,
+            }
+            for b in items
+        ],
+    }
+
+
+@app.get("/v1/intelligence/approvals")
+def intelligence_list_approvals(
+    include_resolved: bool = Query(default=True),
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+    cockpit: CockpitTelemetryService = Depends(get_cockpit_service),
+):
+    """Lista aprobaciones humanas ADR-002 y su historial de auditoría para `(workspace_id, user_id)`."""
+    ws_id, uid, _actor = _authorize_cockpit_request(
+        x_workspace_id=x_workspace_id,
+        x_user_id=x_user_id,
+        authorization=authorization,
+        required_permission="read",
+        container=container,
+        rate_bucket="approvals_read",
+    )
+    entries, audits = cockpit.list_approvals(
+        workspace_id=ws_id,
+        user_id=uid,
+        include_resolved=include_resolved,
+    )
+    return {
+        "workspace_id": ws_id,
+        "user_id": uid,
+        "approvals": [
+            {
+                "action_id": e.action_id,
+                "workspace_id": e.workspace_id,
+                "user_id": e.user_id,
+                "action_type": e.action_type,
+                "description": e.description,
+                "step_idempotency_key": e.step_idempotency_key,
+                "created_at": e.created_at,
+                "expires_at": e.expires_at,
+                "status": e.status.value,
+            }
+            for e in entries
+        ],
+        "audit_log": [
+            {
+                "audit_id": a.audit_id,
+                "action_id": a.action_id,
+                "workspace_id": a.workspace_id,
+                "user_id": a.user_id,
+                "approved_by": a.approved_by,
+                "decision": a.decision.value,
+                "reason": a.reason,
+                "idempotency_key": a.idempotency_key,
+                "execution_outcome": a.execution_outcome,
+                "decided_at": a.decided_at,
+            }
+            for a in audits
+        ],
+    }
+
+
+@app.post("/v1/intelligence/approvals/{action_id}/resolve")
+def intelligence_resolve_approval(
+    action_id: str,
+    payload: CockpitApprovalResolvePayload,
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
+    x_idempotency_key: Optional[str] = Header(None, alias="X-Idempotency-Key"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+    cockpit: CockpitTelemetryService = Depends(get_cockpit_service),
+):
+    """Resuelve aprobación humana ADR-002 exigiendo RBAC `approve`, `X-Idempotency-Key` y alcance exacto."""
+    ws_id, uid, actor_label = _authorize_cockpit_request(
+        x_workspace_id=x_workspace_id,
+        x_user_id=x_user_id,
+        authorization=authorization,
+        required_permission="approve",
+        container=container,
+        rate_bucket="approvals_resolve",
+        body_user_id=payload.user_id,
+    )
+    if not x_idempotency_key or not x_idempotency_key.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="X-Idempotency-Key header is required for ADR-002 approval resolution",
+        )
+
+    try:
+        audit = cockpit.resolve_approval(
+            action_id=action_id,
+            workspace_id=ws_id,
+            user_id=uid,
+            approved_by=actor_label,
+            approved=payload.approved,
+            idempotency_key=x_idempotency_key.strip(),
+            reason=payload.reason or "",
+        )
+    except CockpitSecurityError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ApprovalNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ApprovalConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return {
+        "audit_id": audit.audit_id,
+        "action_id": audit.action_id,
+        "workspace_id": audit.workspace_id,
+        "user_id": audit.user_id,
+        "approved_by": audit.approved_by,
+        "decision": audit.decision.value,
+        "reason": audit.reason,
+        "idempotency_key": audit.idempotency_key,
+        "execution_outcome": audit.execution_outcome,
+        "decided_at": audit.decided_at,
+        "deduplicated": audit.deduplicated,
+    }
+
+
+@app.get("/v1/intelligence/deletions")
+def intelligence_list_deletions(
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+    cockpit: CockpitTelemetryService = Depends(get_cockpit_service),
+):
+    """Lista auditoría de borrado físico (`DeletionVerificationReport`) con RBAC `audit` y 0 contenido/PII."""
+    ws_id, uid, _actor = _authorize_cockpit_request(
+        x_workspace_id=x_workspace_id,
+        x_user_id=x_user_id,
+        authorization=authorization,
+        required_permission="audit",
+        container=container,
+        rate_bucket="deletions_audit",
+    )
+    entries = cockpit.list_deletion_reports(workspace_id=ws_id, user_id=uid)
+    return {
+        "workspace_id": ws_id,
+        "user_id": uid,
+        "deletions": [
+            {
+                "audit_id": d.audit_id,
+                "memory_id": d.memory_id,
+                "workspace_id": d.workspace_id,
+                "dek_rotated_or_destroyed": d.dek_rotated_or_destroyed,
+                "secure_delete_enabled": d.secure_delete_enabled,
+                "fts5_purged": d.fts5_purged,
+                "wal_checkpoint_truncated": d.wal_checkpoint_truncated,
+                "tombstone_emitted": d.tombstone_emitted,
+                "tombstone_epoch": d.tombstone_epoch,
+                "deleted_at": d.deleted_at,
+                "verified_clean": d.verified_clean,
+                "recorded_at": d.recorded_at,
+            }
+            for d in entries
+        ],
     }

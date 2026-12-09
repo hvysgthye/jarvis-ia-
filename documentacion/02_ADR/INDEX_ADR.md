@@ -57,7 +57,7 @@ ADR-008	Construcción Incremental del Sistema	✅ Aprobado	Desarrollo y Evoluci�
 ADR-009	Consejo de Arquitectura y Revisión Técnica	✅ Aprobado	Gobernanza Arquitectónica
 ADR-010	Persistencia de Eventos mediante SQLite y Vectores	✅ Aprobado	Infraestructura y Persistencia
 ADR-011	Arquitectura de Empaquetado y Namespace	✅ Aprobado	Foundation y Packaging
-ADR-012	Autenticación Bearer en capa de transporte HTTP/WS	⏳ Pendiente de Decisión Arquitectónica (No Aprobado)	Seguridad y Gobernanza
+ADR-012	Autenticación Bearer en capa de transporte HTTP/WS	✅ Aprobado	Seguridad y Gobernanza
 ADR-013	Persistencia Relacional Duradera (SQLite Embebido)	✅ Aprobado	Infraestructura y Persistencia
 ADR-014	Durable Task Checkpointing	✅ Aprobado	Infraestructura y Persistencia
 ADR-015	Memoria 2.0 y Privacidad Local-First	✅ Aprobado	Memoria y Privacidad (Fase 12)
@@ -71,7 +71,7 @@ ADR-022	Intelligence Gateway HTTP Puro y Guardia LOCAL_ONLY	✅ Aprobado	Gateway
 ADR-023	Migraciones SQLite v1->v2 con Rollback y Replay Post-Restore de Tombstones	✅ Aprobado	Infraestructura y Persistencia (Fase 12)
 ADR-024	Runtime Local-First con Modelos Reales (Ollama y llama.cpp)	✅ Aprobado	Runtime e Inferencia Local (Fase 13)
 ADR-025	Transporte Sync E2EE Multi-Dispositivo	✅ Aprobado	Seguridad y Sincronización (Fase 13)
-ADR-026	Cockpit Visual Oscuro y Trazabilidad	📝 Propuesto (Fase 13.0)	Interfaz y Gobernanza (Fase 13)
+ADR-026	Cockpit Visual Oscuro y Trazabilidad	✅ Aprobado	Interfaz y Gobernanza (Fase 13)
 ADR-027	Daemon Persistente de Autonomía	📝 Propuesto (Fase 13.0)	Autonomía y Resiliencia (Fase 13)
 5. Relación entre los ADR
 
