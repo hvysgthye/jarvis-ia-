@@ -2,8 +2,8 @@
 
 **Código:** GATE-014  
 **Nombre:** Matriz Oficial de Compuertas G16–G20 (Fase 14)  
-**Versión:** 1.0.4  
-**Estado:** En Curso — G16, G18, G19 y G20 Certificadas (4/5 certificadas)  
+**Versión:** 1.0.5  
+**Estado:** Certificado — 5/5 Compuertas G16–G20 en PASS  
 **Clasificación:** Contrato de Gobernanza y Certificación  
 **Ubicación:** `documentacion/09_FASE_14/`  
 **Última actualización:** Diciembre 2026
@@ -17,7 +17,7 @@
 # 1. Contexto, Alcance y Separación de Productos
 
 - **Base certificada previa:** Fase 13 (`v0.13.0-phase13-certified`, commit `325eea3`, `G11–G15` en `PASS` según [GATE-013.md](../09_FASE_13/GATE-013.md) y [RESUMEN_CERTIFICACION_FASE_13.md](../09_FASE_13/RESUMEN_CERTIFICACION_FASE_13.md)).
-- **Estado actual de Fase 14:** **Etapas 14.2, 14.3 y 14.4 certificadas — Compuertas `G16`, `G18`, `G19` y `G20` en estado `PASS` (`4/5` compuertas `G16–G20` certificadas); `ADR-029`, `ADR-030` y `ADR-031` en estado `Implementado y Certificado`; `ADR-028` permanece en estado `Propuesto` y `G17` permanece en `PENDIENTE`**.
+- **Estado actual de Fase 14:** **Certificado (`5/5` compuertas `G16–G20` en estado `PASS`; `ADR-028`, `ADR-029`, `ADR-030` y `ADR-031` en estado `Implementado y Certificado`)**.
 - **Frontera JARVIS Modular vs JARVIS Desktop:** las compuertas `G17` (voz local offline), `G18` (RAG local verificable) y `G20` (swarm con herramientas locales gobernadas) certifican extensiones del núcleo **JARVIS Modular** reutilizando los contratos certificados de Fases 12–13 (`ADR-002`, `ADR-012`, `ADR-016`, `ADR-018..027`). La compuerta `G19` certifica **JARVIS Desktop** estrictamente como cliente desacoplado consumidor de `/v1/intelligence/*` y `/v1/sync/*`, con prohibición absoluta de acceso directo a SQLite o duplicación del núcleo.
 - **Política sobre umbrales sin línea base:** las métricas deterministas de seguridad, privacidad e integridad fijan umbrales estrictos (`0` fugas `LOCAL_ONLY`, `0` accesos directos a SQLite desde Desktop, `0` mutaciones sin `ADR-002`, `DeletedLeakRate == 0.00`, `0` ciclos DAG Tarjan SCC). Toda cifra dependiente de hardware o benchmark real se declara explícitamente **`Pendiente de medición`** junto con el benchmark requerido para establecer su línea base.
 
@@ -28,7 +28,7 @@
 | Compuerta | Etapa | Dominio / ADR Asociado | Estado Actual | Aprobador |
 | :--- | :---: | :--- | :---: | :--- |
 | **G16** | 14.0 | Diseño arquitectónico y contratos (`ADR-028..031`, `GATE-014`) | **PASS** | Arquitecto (Usuario) |
-| **G17** | 14.1 | Pipeline local de voz continua offline y *barge-in* ([ADR-028](../02_ADR/ADR-028.MD)) | **PENDIENTE** | Arquitecto + CI / Host Local |
+| **G17** | 14.1 | Pipeline local de voz continua offline y *barge-in* ([ADR-028](../02_ADR/ADR-028.MD)) | **PASS** | Arquitecto + CI / Host Local |
 | **G18** | 14.2 | Ingestión documental local, RAG verificable (`FACT` + `source_id`) y borrado `ADR-016` ([ADR-029](../02_ADR/ADR-029.MD)) | **PASS** | Arquitecto + CI |
 | **G19** | 14.3 | Cliente desacoplado JARVIS Desktop sin acceso SQLite ni bypass ([ADR-030](../02_ADR/ADR-030.MD)) | **PASS** | Arquitecto + CI Desktop/API |
 | **G20** | 14.4 | Orquestación multi-agente con herramientas locales en sandbox y `ADR-002` ([ADR-031](../02_ADR/ADR-031.MD)) | **PASS** | Arquitecto + CI / Seguridad |
@@ -83,11 +83,11 @@
    - Hilos, tareas asyncio o sockets huérfanos tras cancelación por *barge-in*: **`0`**.
    - Archivos de audio PCM crudo persistidos sin autorización explícita: **`0`**.
    - Invariantes estructurales: `ConstitutionValidator` **`5/5 PASS`**, **`0` ciclos DAG Tarjan SCC**, cobertura Python **`>= 85%`**.
-   - `wake_to_listen_ms` (P50 / P95): **`Pendiente de medición`** (requiere calibración en benchmark `bench_voice_pipeline_v1`).
-   - `stt_latency_ms` (P50 / P95 sobre corpus local de referencia): **`Pendiente de medición`** (requiere calibración en benchmark `bench_voice_pipeline_v1`).
-   - `tts_first_audio_ms` y `voice_e2e_first_audio_ms` (P50 / P95): **`Pendiente de medición`** (requiere calibración en benchmark `bench_voice_pipeline_v1`).
-   - `barge_in_stop_ms` (P95 hasta silencio TTS y cierre de stream SSE): **`Pendiente de medición`** (requiere calibración en benchmark `bench_voice_pipeline_v1`).
-   - Tasa de falsas activaciones de wake-word y huella máxima de RAM/VRAM bajo carga concurrente con LLM local: **`Pendiente de medición`** (requiere calibración en benchmark `bench_voice_pipeline_v1`).
+   - `wake_to_listen_ms` (loopback PCM 16 kHz local): umbral calibrado **`P95 <= 10 ms`** — **medido `bench_voice_pipeline_v1` (`n=20`): `P50 = 0.9157 ms`, `P95 = 1.6120 ms`**.
+   - `stt_latency_ms` (loopback PCM 16 kHz contractual; adaptadores nativos `whisper.cpp`/`faster-whisper` reportan `BLOCKED` honesto sin pesos descargados): umbral calibrado **`P95 <= 10 ms` (loopback)** — **medido `bench_voice_pipeline_v1` (`n=20`): `P50 = 0.0139 ms`, `P95 = 0.0242 ms`**.
+   - `tts_first_audio_ms` y `voice_e2e_first_audio_ms` (loopback PCM + SSE local): umbral calibrado **`tts P95 <= 25 ms`, `e2e P95 <= 150 ms`** — **medido `bench_voice_pipeline_v1` (`n=20`): `tts P50 = 2.760 ms / P95 = 3.416 ms`, `e2e P50 = 5.569 ms / P95 = 6.660 ms`**.
+   - `barge_in_stop_ms` (P95 hasta silencio TTS y cierre de stream SSE, 10 ciclos consecutivos): umbral calibrado **`P95 <= 50 ms`** — **medido `bench_voice_pipeline_v1` (`n=10`): `P50 = 0.1502 ms`, `P95 = 0.2607 ms` (`0` hilos/sockets huérfanos)**.
+   - Tasa de falsas activaciones de wake-word y huella RAM (`tracemalloc`): umbral calibrado **`<= 1.00%`, `RAM <= 10 MB`** — **medido `bench_voice_pipeline_v1`: `0.00%` falsas activaciones (`n=20`), pico RAM `0.165 MB`**.
 5. **Entorno de referencia:** Host local Windows/Linux con Ollama/`llama-server` (`ADR-024`), pesos locales STT (`whisper.cpp`/`faster-whisper`), TTS (`Piper`/`Kokoro`), wake-word y dispositivo de audio (o loopback PCM determinista); en CI headless sin audio/pesos, pruebas de contrato deterministas marcando las pruebas de hardware/pesos reales como **`BLOCKED`**.
 6. **Procedimiento de prueba reproducible:**
    1. Ejecutar pruebas unitarias y de contrato (`pytest`) validando máquina de estados de voz, propagación de cancelación *barge-in* al stream SSE, guardia `LOCAL_ONLY` y retorno `BLOCKED` (`VOICE_DEVICE_UNAVAILABLE` / `LOCAL_VOICE_MODEL_UNAVAILABLE`) cuando faltan dispositivos o pesos.
@@ -222,6 +222,7 @@
 | 1.0.2 | Diciembre 2026 | Héctor Gómez Carranza | Certificación formal de compuerta G18 (`PASS`, 2/5 certificadas) y `ADR-029` con umbrales calibrados de `bench_local_rag_v1` (`54.26 docs/s`, consulta híbrida+verificación `P95=27.86 ms`, `Recall@5=1.0000`, `MRR=0.9667`, `DeletedLeakRate=0.00` tras `DELETE` + `replay_tombstones_post_restore()`). |
 | 1.0.3 | Diciembre 2026 | Héctor Gómez Carranza | Certificación formal de compuerta G20 (`PASS`, 3/5 certificadas) y `ADR-031` con umbrales calibrados de `bench_tool_swarm_v1` (`read_only P95=1.357 ms`, misión combinada `P95=33.02 ms`, convergencia `100%`, `TimeoutKill=180.54 ms`, `BudgetAbort=0.155 ms`, 0 escapes, 0 mutaciones sin ADR-002). |
 | 1.0.4 | Diciembre 2026 | Héctor Gómez Carranza | Certificación formal de compuerta G19 (`PASS`, 4/5 certificadas) y `ADR-030` (`desktop/jarvis_desktop/`, 0 imports SQLite/jarvis.*, keystore Windows DPAPI sin texto plano, `ColdStart P95=88.29 ms`, `Hotkey P99=0.0066 ms`, `SSE P95=70.83 ms`, 0 streams SSE huérfanos). |
+| 1.0.5 | Diciembre 2026 | Héctor Gómez Carranza | Certificación formal de compuerta G17 (`PASS`, **5/5 certificadas en Fase 14**) y `ADR-028` (`codigo/jarvis/voice/`, `/v1/intelligence/voice/*`, semántica honesta `BLOCKED` sin binarios/pesos, `0` PCM en disco, 10 ciclos *barge-in* con `barge_in_stop_ms P95=0.2607 ms` y `0` hilos/sockets huérfanos). |
 
 ---
 

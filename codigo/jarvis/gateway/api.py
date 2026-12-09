@@ -66,6 +66,14 @@ from jarvis.rag import (
 )
 from jarvis.resilience.rate_limiter import RateLimiter, RateLimiterExceededException
 from jarvis.security.contracts import UserIdentity
+from jarvis.voice import (
+    LocalVoicePipeline,
+    PCMFrame,
+    PiperTTSProvider,
+    VoicePrivacyViolationError,
+    VoiceUnavailableError,
+    WhisperCppSTTProvider,
+)
 
 _logger = logging.getLogger(__name__)
 _RESERVED_WORKSPACES = frozenset({"system", "system_security"})
@@ -84,9 +92,26 @@ _cockpit_service_override: Optional[CockpitTelemetryService] = None
 _default_cockpit_service = CockpitTelemetryService()
 _rag_store_override: Optional[LocalRAGStore] = None
 _default_rag_store: Optional[LocalRAGStore] = None
+_voice_pipeline_override: Optional[LocalVoicePipeline] = None
 _rag_delete_lock = threading.RLock()
 _rag_delete_idempotency: dict[tuple[str, str, str], tuple[str, dict[str, Any]]] = {}
 _sync_endpoints_registry: dict[str, SyncNodeEndpoint] = {}
+
+
+def register_voice_pipeline(pipeline: Optional[LocalVoicePipeline]) -> None:
+    """Registra (o limpia con None) una instancia explícita de `LocalVoicePipeline`."""
+    global _voice_pipeline_override
+    _voice_pipeline_override = pipeline
+
+
+def get_voice_pipeline() -> LocalVoicePipeline:
+    """Retorna el `LocalVoicePipeline` activo (por defecto evalúa binarios/pesos reales sin mocks)."""
+    if _voice_pipeline_override is not None:
+        return _voice_pipeline_override
+    return LocalVoicePipeline(
+        stt_provider=WhisperCppSTTProvider(),
+        tts_provider=PiperTTSProvider(),
+    )
 
 
 def register_rag_store(store: Optional[LocalRAGStore]) -> None:
@@ -3155,4 +3180,196 @@ def intelligence_list_tool_traces(
             }
             for t in traces
         ],
+    }
+
+
+class VoiceTurnPayload(BaseModel):
+    pcm_base64: str = Field(..., min_length=1)
+    sample_rate_hz: int = Field(default=16_000, ge=8_000, le=48_000)
+    wake_hint: Optional[str] = Field(default=None, max_length=64)
+    transcript_hint: Optional[str] = Field(default=None, max_length=2000)
+    privacy_scope: str = Field(default="LOCAL_ONLY", max_length=32)
+    route_name: str = Field(default="FAST_DIRECT", max_length=64)
+    offline_mode: bool = Field(default=True)
+    require_wake_word: bool = Field(default=True)
+    push_to_talk: bool = Field(default=False)
+    language: str = Field(default="es", max_length=16)
+    user_id: Optional[str] = Field(default=None, max_length=128)
+
+
+class VoiceBargeInPayload(BaseModel):
+    turn_id: Optional[str] = Field(default=None, max_length=128)
+    user_id: Optional[str] = Field(default=None, max_length=128)
+
+
+@app.get("/v1/intelligence/voice/status")
+def intelligence_voice_status(
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+    voice_pipeline: LocalVoicePipeline = Depends(get_voice_pipeline),
+):
+    """Consulta disponibilidad real (PASS/FAIL/BLOCKED) y estado del pipeline local de voz (ADR-028)."""
+    ws_id, uid, _actor = _authorize_cockpit_request(
+        x_workspace_id=x_workspace_id,
+        x_user_id=x_user_id,
+        authorization=authorization,
+        required_permission="read",
+        container=container,
+        rate_bucket="voice_status",
+    )
+    snap = voice_pipeline.status()
+    return {
+        "workspace_id": ws_id,
+        "user_id": uid,
+        "state": snap.state.value,
+        "availability": snap.availability.value,
+        "stt": {
+            "status": snap.stt_report.status.value,
+            "provider_name": snap.stt_report.provider_name,
+            "reason_code": snap.stt_report.reason_code,
+            "detail": snap.stt_report.detail,
+            "binary_found": snap.stt_report.binary_found,
+            "model_found": snap.stt_report.model_found,
+        },
+        "tts": {
+            "status": snap.tts_report.status.value,
+            "provider_name": snap.tts_report.provider_name,
+            "reason_code": snap.tts_report.reason_code,
+            "detail": snap.tts_report.detail,
+            "binary_found": snap.tts_report.binary_found,
+            "model_found": snap.tts_report.model_found,
+        },
+        "active_turn_id": snap.active_turn_id,
+        "active_turns_count": snap.active_turns_count,
+        "local_only_guard_active": snap.local_only_guard_active,
+        "volatile_ram_buffer_bytes": snap.volatile_ram_buffer_bytes,
+        "captured_at": snap.captured_at,
+    }
+
+
+@app.post("/v1/intelligence/voice/turn")
+def intelligence_voice_turn(
+    payload: VoiceTurnPayload,
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+    gateway: IntelligenceGateway = Depends(get_intelligence_gateway),
+    voice_pipeline: LocalVoicePipeline = Depends(get_voice_pipeline),
+):
+    """Ejecuta un turno de voz offline (ADR-028): mapea BLOCKED->503 y violaciones LOCAL_ONLY->403."""
+    import base64 as _b64
+
+    ws_id, uid, _actor = _authorize_cockpit_request(
+        x_workspace_id=x_workspace_id,
+        x_user_id=x_user_id,
+        authorization=authorization,
+        required_permission="execute",
+        container=container,
+        rate_bucket="voice_turn",
+        body_user_id=payload.user_id,
+    )
+    try:
+        pcm_bytes = _b64.b64decode(payload.pcm_base64.encode("ascii"))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail="Invalid base64 in pcm_base64") from exc
+
+    frame = PCMFrame(
+        samples_bytes=pcm_bytes,
+        sample_rate_hz=payload.sample_rate_hz,
+        wake_hint=payload.wake_hint,
+        transcript_hint=payload.transcript_hint,
+    )
+    try:
+        telemetry = voice_pipeline.run_turn(
+            workspace_id=ws_id,
+            user_id=uid,
+            pcm_frames=(frame,),
+            gateway=gateway,
+            privacy_scope=payload.privacy_scope,
+            route_name=payload.route_name,
+            offline_mode=payload.offline_mode,
+            require_wake_word=payload.require_wake_word,
+            push_to_talk=payload.push_to_talk,
+            language=payload.language,
+        )
+    except VoiceUnavailableError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "state": "BLOCKED",
+                "reason_code": exc.reason_code,
+                "detail": str(exc),
+            },
+        ) from exc
+    except LocalModelUnavailableError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "state": "BLOCKED",
+                "reason_code": exc.reason_code,
+                "detail": str(exc),
+            },
+        ) from exc
+    except (VoicePrivacyViolationError, GatewayRoutingViolationError) as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return {
+        "turn_id": telemetry.turn_id,
+        "workspace_id": telemetry.workspace_id,
+        "user_id": telemetry.user_id,
+        "final_state": telemetry.final_state.value,
+        "availability_status": telemetry.availability_status.value,
+        "wake_word_detected": telemetry.wake_word_detected,
+        "interrupted_by_barge_in": telemetry.interrupted_by_barge_in,
+        "routed_local": telemetry.routed_local,
+        "privacy_scope": telemetry.privacy_scope,
+        "route_name": telemetry.route_name,
+        "transcript": telemetry.transcript,
+        "response_text": telemetry.response_text,
+        "clauses_synthesized": telemetry.clauses_synthesized,
+        "pcm_bytes_emitted": telemetry.pcm_bytes_emitted,
+        "metrics": {
+            "wake_to_listen_ms": telemetry.wake_to_listen_ms,
+            "vad_endpoint_ms": telemetry.vad_endpoint_ms,
+            "stt_latency_ms": telemetry.stt_latency_ms,
+            "llm_ttft_ms": telemetry.llm_ttft_ms,
+            "tts_first_audio_ms": telemetry.tts_first_audio_ms,
+            "voice_e2e_first_audio_ms": telemetry.voice_e2e_first_audio_ms,
+            "barge_in_stop_ms": telemetry.barge_in_stop_ms,
+        },
+        "reason_code": telemetry.reason_code,
+    }
+
+
+@app.post("/v1/intelligence/voice/barge-in")
+def intelligence_voice_barge_in(
+    payload: VoiceBargeInPayload,
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+    voice_pipeline: LocalVoicePipeline = Depends(get_voice_pipeline),
+):
+    """Dispara cancelación inmediata por barge-in propagada al stream SSE activo (ADR-028)."""
+    ws_id, uid, _actor = _authorize_cockpit_request(
+        x_workspace_id=x_workspace_id,
+        x_user_id=x_user_id,
+        authorization=authorization,
+        required_permission="execute",
+        container=container,
+        rate_bucket="voice_barge_in",
+        body_user_id=payload.user_id,
+    )
+    cancelled, stop_ms = voice_pipeline.trigger_barge_in(turn_id=payload.turn_id)
+    return {
+        "workspace_id": ws_id,
+        "user_id": uid,
+        "cancelled_turns": cancelled,
+        "barge_in_stop_ms": stop_ms,
+        "state": voice_pipeline.state.value,
     }
