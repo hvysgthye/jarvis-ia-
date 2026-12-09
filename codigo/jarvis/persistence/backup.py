@@ -9,6 +9,7 @@ import threading
 import time
 import uuid
 from typing import Any, Dict, List, Optional
+from jarvis.memory.governance import MemoryGovernanceController
 from .contracts import BackupMetadata, SnapshotData
 from .snapshot import SnapshotEngine
 
@@ -106,8 +107,13 @@ class BackupManager:
             self._last_error = None
         return dest_path
 
-    def restore_sqlite(self, backup_file_path: str, target_db_path: str) -> None:
-        """Restaura una base SQLite verificando integridad previa mediante sqlite3.backup() atómico."""
+    def restore_sqlite(
+        self,
+        backup_file_path: str,
+        target_db_path: str,
+        tombstone_journal_path: Optional[str] = None,
+    ) -> None:
+        """Restaura una base SQLite verificando integridad previa y re-aplicando tombstones (ADR-023)."""
         if not os.path.exists(backup_file_path):
             raise FileNotFoundError(f"Backup file not found: {backup_file_path}")
         if not self.verify_sqlite_integrity(backup_file_path):
@@ -142,6 +148,12 @@ class BackupManager:
                 except OSError:
                     pass
         os.replace(tmp_target, target_db_path)
+
+        governance = MemoryGovernanceController(
+            db_path=target_db_path,
+            tombstone_journal_path=tombstone_journal_path,
+        )
+        governance.replay_tombstones_post_restore()
 
     @staticmethod
     def _prune_old_backups(backup_dir: str, base_name: str, max_backups: int) -> None:
