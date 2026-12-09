@@ -24,6 +24,27 @@ class EvaluationVerdict(Enum):
     STORE_TEMPORAL = "STORE_TEMPORAL"
     PROPOSE_PERMANENT = "PROPOSE_PERMANENT"
 
+
+class MemoryProvenance(Enum):
+    USER_EXPLICIT = "USER_EXPLICIT"
+    CONVERSATION_INFERRED = "CONVERSATION_INFERRED"
+    SYSTEM_OBSERVED = "SYSTEM_OBSERVED"
+    EXTERNAL_IMPORTED = "EXTERNAL_IMPORTED"
+    SYNC_REPLICA = "SYNC_REPLICA"
+
+
+class PrivacyClassification(Enum):
+    LOCAL_ONLY = "LOCAL_ONLY"
+    PRIVATE = "PRIVATE"
+    WORKSPACE = "WORKSPACE"
+
+
+class ValidationStatus(Enum):
+    VERIFIED = "VERIFIED"
+    PROVISIONAL = "PROVISIONAL"
+    CONTESTED = "CONTESTED"
+    SUPERSEDED = "SUPERSEDED"
+
 @dataclass(frozen=True)
 class MemoryItem:
     memory_id: str
@@ -67,32 +88,15 @@ class MemoryQuery:
     memory_types: Optional[Tuple[MemoryType, ...]] = None
     tags: Optional[Tuple[str, ...]] = None
     limit: int = 10
+    user_id: Optional[str] = None
+    allowed_privacy: Optional[Tuple[PrivacyClassification, ...]] = None
+    exclude_statuses: Tuple[ValidationStatus, ...] = (ValidationStatus.SUPERSEDED,)
+    include_local_only: bool = True
 
 @dataclass(frozen=True)
 class MemoryQueryResult:
     query_id: str
     items: Tuple[MemoryItem, ...]
-
-
-class MemoryProvenance(Enum):
-    USER_EXPLICIT = "USER_EXPLICIT"
-    CONVERSATION_INFERRED = "CONVERSATION_INFERRED"
-    SYSTEM_OBSERVED = "SYSTEM_OBSERVED"
-    EXTERNAL_IMPORTED = "EXTERNAL_IMPORTED"
-    SYNC_REPLICA = "SYNC_REPLICA"
-
-
-class PrivacyClassification(Enum):
-    LOCAL_ONLY = "LOCAL_ONLY"
-    PRIVATE = "PRIVATE"
-    WORKSPACE = "WORKSPACE"
-
-
-class ValidationStatus(Enum):
-    VERIFIED = "VERIFIED"
-    PROVISIONAL = "PROVISIONAL"
-    CONTESTED = "CONTESTED"
-    SUPERSEDED = "SUPERSEDED"
 
 
 @dataclass(frozen=True)

@@ -2,8 +2,9 @@ import json
 import sqlite3
 import uuid
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from jarvis.events import SystemEvent, SystemEventBus
+from .consolidator import MemoryConsolidator
 from .contracts import (
     EvaluationVerdict,
     LifecycleState,
@@ -12,6 +13,8 @@ from .contracts import (
     MemoryQueryResult,
     MemoryType,
     PolicyEvaluationResult,
+    PrivacyClassification,
+    ValidationStatus,
 )
 from .policy_engine import MemoryPolicyEngine
 from .provider import BaseStorageProvider
@@ -23,18 +26,29 @@ from .models import CognitiveMemory, Lifecycle, MemoryType as CognitiveMemoryTyp
 from .store import IMemoryStore
 
 class MemoryEngine:
-    def __init__(self, provider: Optional[BaseStorageProvider] = None, event_bus: Optional[SystemEventBus] = None):
+    def __init__(
+        self,
+        provider: Optional[BaseStorageProvider] = None,
+        event_bus: Optional[SystemEventBus] = None,
+        consolidator: Optional[MemoryConsolidator] = None,
+    ):
         if provider is None:
             provider = VectorStorageProvider(DeterministicEmbeddingProvider())
         self._provider = provider
         self._policy_engine = MemoryPolicyEngine()
-        self._retriever = ContextRetriever(self._provider)
+        provider_db_path = getattr(self._provider, "db_path", None)
+        self._consolidator = consolidator or MemoryConsolidator(db_path=provider_db_path)
+        self._retriever = ContextRetriever(self._provider, consolidator=self._consolidator)
         self._graph = KnowledgeGraphManager()
         self._event_bus = event_bus
 
     @property
     def graph(self):
         return self._graph
+
+    @property
+    def consolidator(self) -> MemoryConsolidator:
+        return self._consolidator
 
     def close(self) -> None:
         """Cierra de forma ordenada las conexiones del provider subyacente (p.ej. PersistentVectorProvider)."""
@@ -79,17 +93,33 @@ class MemoryEngine:
     def save_confirmed_item(self, item: MemoryItem) -> None:
         self._provider.save(item)
 
-    def query_context(self, query: MemoryQuery) -> MemoryQueryResult:
-        res = self._retriever.retrieve(query)
-        self._publish_event("MemoryRead", correlation_id=query.query_text, causation_id=query.causation_id, payload={"query": query.query_text, "results_count": len(res.items)}, workspace_id=query.workspace_id)
+    def query_context(
+        self,
+        query: MemoryQuery,
+        *,
+        user_id: Optional[str] = None,
+        allowed_privacy: Optional[Tuple[PrivacyClassification, ...]] = None,
+        exclude_statuses: Optional[Tuple[ValidationStatus, ...]] = None,
+        include_local_only: Optional[bool] = None,
+    ) -> MemoryQueryResult:
+        res = self._retriever.retrieve(
+            query,
+            user_id=user_id,
+            allowed_privacy=allowed_privacy,
+            exclude_statuses=exclude_statuses,
+            include_local_only=include_local_only,
+        )
+        self._publish_event(
+            "MemoryRead",
+            correlation_id=query.query_text,
+            causation_id=query.causation_id,
+            payload={"query": query.query_text, "results_count": len(res.items)},
+            workspace_id=query.workspace_id,
+        )
         return res
 
     def forget(self, workspace_id: str, memory_id: str) -> None:
         self._provider.update_lifecycle(workspace_id, memory_id, LifecycleState.DELETED)
-
-    def close(self) -> None:
-        if hasattr(self._provider, "close") and callable(self._provider.close):
-            self._provider.close()
 
 
 # --- ARB-19 COGNITIVE MEMORY ENGINE ---
