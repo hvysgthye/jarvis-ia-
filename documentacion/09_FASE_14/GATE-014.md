@@ -2,8 +2,8 @@
 
 **Código:** GATE-014  
 **Nombre:** Matriz Oficial de Compuertas G16–G20 (Fase 14)  
-**Versión:** 1.0.3  
-**Estado:** En Curso — G16, G18 y G20 Certificadas (3/5 certificadas)  
+**Versión:** 1.0.4  
+**Estado:** En Curso — G16, G18, G19 y G20 Certificadas (4/5 certificadas)  
 **Clasificación:** Contrato de Gobernanza y Certificación  
 **Ubicación:** `documentacion/09_FASE_14/`  
 **Última actualización:** Diciembre 2026
@@ -17,7 +17,7 @@
 # 1. Contexto, Alcance y Separación de Productos
 
 - **Base certificada previa:** Fase 13 (`v0.13.0-phase13-certified`, commit `325eea3`, `G11–G15` en `PASS` según [GATE-013.md](../09_FASE_13/GATE-013.md) y [RESUMEN_CERTIFICACION_FASE_13.md](../09_FASE_13/RESUMEN_CERTIFICACION_FASE_13.md)).
-- **Estado actual de Fase 14:** **Etapas 14.2 y 14.4 certificadas — Compuertas `G16`, `G18` y `G20` en estado `PASS` (`3/5` compuertas `G16–G20` certificadas); `ADR-029` y `ADR-031` en estado `Implementado y Certificado`; `ADR-028` y `ADR-030` permanecen en estado `Propuesto` y `G17`, `G19` permanecen en `PENDIENTE`**.
+- **Estado actual de Fase 14:** **Etapas 14.2, 14.3 y 14.4 certificadas — Compuertas `G16`, `G18`, `G19` y `G20` en estado `PASS` (`4/5` compuertas `G16–G20` certificadas); `ADR-029`, `ADR-030` y `ADR-031` en estado `Implementado y Certificado`; `ADR-028` permanece en estado `Propuesto` y `G17` permanece en `PENDIENTE`**.
 - **Frontera JARVIS Modular vs JARVIS Desktop:** las compuertas `G17` (voz local offline), `G18` (RAG local verificable) y `G20` (swarm con herramientas locales gobernadas) certifican extensiones del núcleo **JARVIS Modular** reutilizando los contratos certificados de Fases 12–13 (`ADR-002`, `ADR-012`, `ADR-016`, `ADR-018..027`). La compuerta `G19` certifica **JARVIS Desktop** estrictamente como cliente desacoplado consumidor de `/v1/intelligence/*` y `/v1/sync/*`, con prohibición absoluta de acceso directo a SQLite o duplicación del núcleo.
 - **Política sobre umbrales sin línea base:** las métricas deterministas de seguridad, privacidad e integridad fijan umbrales estrictos (`0` fugas `LOCAL_ONLY`, `0` accesos directos a SQLite desde Desktop, `0` mutaciones sin `ADR-002`, `DeletedLeakRate == 0.00`, `0` ciclos DAG Tarjan SCC). Toda cifra dependiente de hardware o benchmark real se declara explícitamente **`Pendiente de medición`** junto con el benchmark requerido para establecer su línea base.
 
@@ -30,7 +30,7 @@
 | **G16** | 14.0 | Diseño arquitectónico y contratos (`ADR-028..031`, `GATE-014`) | **PASS** | Arquitecto (Usuario) |
 | **G17** | 14.1 | Pipeline local de voz continua offline y *barge-in* ([ADR-028](../02_ADR/ADR-028.MD)) | **PENDIENTE** | Arquitecto + CI / Host Local |
 | **G18** | 14.2 | Ingestión documental local, RAG verificable (`FACT` + `source_id`) y borrado `ADR-016` ([ADR-029](../02_ADR/ADR-029.MD)) | **PASS** | Arquitecto + CI |
-| **G19** | 14.3 | Cliente desacoplado JARVIS Desktop sin acceso SQLite ni bypass ([ADR-030](../02_ADR/ADR-030.MD)) | **PENDIENTE** | Arquitecto + CI Desktop/API |
+| **G19** | 14.3 | Cliente desacoplado JARVIS Desktop sin acceso SQLite ni bypass ([ADR-030](../02_ADR/ADR-030.MD)) | **PASS** | Arquitecto + CI Desktop/API |
 | **G20** | 14.4 | Orquestación multi-agente con herramientas locales en sandbox y `ADR-002` ([ADR-031](../02_ADR/ADR-031.MD)) | **PASS** | Arquitecto + CI / Seguridad |
 
 ---
@@ -150,9 +150,9 @@
    - Secretos/tokens almacenados en texto plano en `localStorage`, configuración o logs del cliente: **`0`**.
    - Streams SSE huérfanos en el Gateway tras cerrar o desconectar JARVIS Desktop: **`0`**.
    - Errores de compilación/typecheck/build del paquete Desktop: **`0`**.
-   - Tiempo de arranque en frío (*cold start* a UI lista): **`Pendiente de medición`** (requiere calibración en benchmark `bench_desktop_client_v1`).
-   - Huella de memoria RAM en reposo (system tray) y activa (Cockpit + overlay de voz): **`Pendiente de medición`** (requiere calibración en benchmark `bench_desktop_client_v1`).
-   - Latencia de activación por hotkey global y overhead de cliente sobre SSE (`/v1/intelligence/chat/stream`): **`Pendiente de medición`** (requiere calibración en benchmark `bench_desktop_client_v1`).
+   - Tiempo de arranque en frío (*cold start* a UI/tray listo): umbral calibrado **`P95 <= 250 ms`** — **medido `bench_desktop_client_v1` (`n=10`): `P50 = 78.51 ms`, `P95 = 88.29 ms`**.
+   - Huella de memoria RAM del cliente Python (`tracemalloc`) en reposo (system tray) y activa (Cockpit + streaming SSE): umbral calibrado **`Tray <= 10 MB`, `ActivePeak <= 25 MB`** — **medido `bench_desktop_client_v1`: `Tray = 0.116 MB`, `ActivePeak = 0.501 MB`**.
+   - Latencia de activación por hotkey global y overhead de cliente sobre SSE (`/v1/intelligence/chat/stream`): umbral calibrado **`Hotkey P99 <= 5 ms`, `SSE round-trip P95 <= 150 ms`** — **medido `bench_desktop_client_v1`: `Hotkey P50 = 0.0047 ms / P95 = 0.0050 ms / P99 = 0.0066 ms`, `SSE P50 = 66.13 ms / P95 = 70.83 ms`**.
 5. **Entorno de referencia:** Host Windows/Linux de escritorio con **JARVIS Modular** en ejecución (`JARVIS_AUTH_ENABLED=true`) y build de producción del cliente **JARVIS Desktop**; en CI sin entorno gráfico, pruebas de build, análisis estático de frontera, integración HTTP/SSE contra Gateway y pruebas de keystore simulado/servicio marcado con semántica clara si el display no está disponible.
 6. **Procedimiento de prueba reproducible:**
    1. Ejecutar análisis estático sobre el árbol del cliente Desktop verificando `0` referencias a drivers SQLite, `0` rutas `.db`/WAL y `0` imports del núcleo interno de Python fuera de contratos HTTP/SSE.
@@ -221,6 +221,7 @@
 | 1.0.1 | Diciembre 2026 | Héctor Gómez Carranza | Aprobación formal de compuerta G16 (1/5 certificadas) y de ADR-029 para iniciar Etapa 14.2; ADR-028, ADR-030 y ADR-031 se mantienen en Propuesto y G17–G20 en PENDIENTE. |
 | 1.0.2 | Diciembre 2026 | Héctor Gómez Carranza | Certificación formal de compuerta G18 (`PASS`, 2/5 certificadas) y `ADR-029` con umbrales calibrados de `bench_local_rag_v1` (`54.26 docs/s`, consulta híbrida+verificación `P95=27.86 ms`, `Recall@5=1.0000`, `MRR=0.9667`, `DeletedLeakRate=0.00` tras `DELETE` + `replay_tombstones_post_restore()`). |
 | 1.0.3 | Diciembre 2026 | Héctor Gómez Carranza | Certificación formal de compuerta G20 (`PASS`, 3/5 certificadas) y `ADR-031` con umbrales calibrados de `bench_tool_swarm_v1` (`read_only P95=1.357 ms`, misión combinada `P95=33.02 ms`, convergencia `100%`, `TimeoutKill=180.54 ms`, `BudgetAbort=0.155 ms`, 0 escapes, 0 mutaciones sin ADR-002). |
+| 1.0.4 | Diciembre 2026 | Héctor Gómez Carranza | Certificación formal de compuerta G19 (`PASS`, 4/5 certificadas) y `ADR-030` (`desktop/jarvis_desktop/`, 0 imports SQLite/jarvis.*, keystore Windows DPAPI sin texto plano, `ColdStart P95=88.29 ms`, `Hotkey P99=0.0066 ms`, `SSE P95=70.83 ms`, 0 streams SSE huérfanos). |
 
 ---
 
