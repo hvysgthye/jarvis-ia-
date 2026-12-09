@@ -3,7 +3,7 @@
 **Código:** GATE-013  
 **Nombre:** Matriz Oficial de Compuertas G11–G15 (Fase 13)  
 **Versión:** 1.0.0  
-**Estado:** En Curso — G11, G12, G13 y G14 Certificadas (`4/5` certificadas)  
+**Estado:** Certificada — G11, G12, G13, G14 y G15 en PASS (`5/5` certificadas)  
 **Clasificación:** Contrato de Gobernanza y Certificación  
 **Ubicación:** `documentacion/09_FASE_13/`  
 **Última actualización:** Diciembre 2026
@@ -17,7 +17,7 @@
 # 1. Contexto, Alcance y Separación de Productos
 
 - **Base certificada previa:** Fase 12 (`v0.12.0-phase12-certified`, commit `35b0fed`, `G01–G10` en `PASS` según [GATE-012.md](../08_FASE_12/GATE-012.md)).
-- **Estado actual de Fase 13:** **Etapas 13.0, 13.1, 13.2 y 13.3 certificadas (`G11`, `G12`, `G13` y `G14` en `PASS`; `ADR-012`, `ADR-024`, `ADR-025` y `ADR-026` implementados y certificados)**. La decisión `ADR-027` permanece en `Propuesto` (no implementada) y la compuerta `G15` permanece en `PENDIENTE`.
+- **Estado actual de Fase 13:** **Fase 13 completamente certificada (`5/5` compuertas `G11–G15` en `PASS`; `ADR-012`, `ADR-024`, `ADR-025`, `ADR-026` y `ADR-027` implementados y certificados)**.
 - **Frontera JARVIS Modular vs JARVIS Desktop:** todas las compuertas `G11–G15` certifican capacidades del núcleo **JARVIS Modular** (runtime local, transporte sync E2EE, cockpit web modular y daemon de autonomía). **JARVIS Desktop** permanece desacoplado como cliente externo consumidor de `/v1/intelligence/*` y del protocolo E2EE.
 - **Política sobre umbrales sin línea base:** las métricas deterministas de seguridad/integridad fijan umbrales estrictos (`0` fugas, `0` ciclos DAG, `0` mutaciones sin `ADR-002`). Las métricas de latencia real, throughput o carga en hardware real se registran explícitamente como **`Pendiente de medición`** junto con el benchmark requerido para establecer su línea base.
 
@@ -31,7 +31,7 @@
 | **G12** | 13.1 | Runtime local-first y modelos reales ([ADR-024](../02_ADR/ADR-024.MD)) | **PASS** | Arquitecto + CI / Host Local |
 | **G13** | 13.2 | Transporte Sync E2EE multi-dispositivo ([ADR-025](../02_ADR/ADR-025.MD)) | **PASS** | Arquitecto + CI |
 | **G14** | 13.3 | Cockpit visual oscuro, trazabilidad y aprobaciones ([ADR-026](../02_ADR/ADR-026.MD)) | **PASS** | Arquitecto + CI Frontend/API |
-| **G15** | 13.4 | Daemon persistente de autonomía y resiliencia ([ADR-027](../02_ADR/ADR-027.MD)) | **PENDIENTE** | Arquitecto + CI / Caos |
+| **G15** | 13.4 | Daemon persistente de autonomía y resiliencia ([ADR-027](../02_ADR/ADR-027.MD)) | **PASS** | Arquitecto + CI / Caos |
 
 ---
 
@@ -181,7 +181,11 @@
    - Ejecuciones duplicadas bajo tormenta de ticks o reinicios en ventana de 24h: **`0`**.
    - Tareas mutantes interrumpidas re-ejecutadas sin revisión humana: **`0`**.
    - Integridad SQLite tras cada prueba de caos (`PRAGMA integrity_check`): **`100% ok`**.
-   - Latencia real de tick (`tick_duration_ms` P50/P95/P99), tiempo de recuperación (`recovery_duration_ms`) y tiempo de drenaje (`drain_duration_ms`): **`Pendiente de medición`** — requiere ejecutar benchmark `bench_autonomy_daemon_v1` (ciclo sostenido + 5 escenarios de caos sobre SQLite WAL real en disco).
+   - Latencia real de tick, recuperación y drenaje calibradas en `bench_autonomy_daemon_v1` (sobre SQLite WAL real en disco + los 5 escenarios de caos, incluyendo `proc.kill()` real durante tick mutante):
+     - **`tick_duration_ms` (30 corridas sostenidas):** medido `P50 = 34.15 ms`, `P95 = 36.03 ms`, `P99 = 37.67 ms` → umbral calibrado **`P99 <= 100 ms`** (**PASS**).
+     - **`recovery_duration_ms` (10 ciclos `BOOTSTRAP_RECOVERY`):** medido `P50 = 25.96 ms`, `P95 = 27.50 ms` → umbral calibrado **`P95 <= 100 ms`** (**PASS**).
+     - **`drain_duration_ms` (10 ciclos `DRAINING -> STOPPED`):** medido `P50 = 16.29 ms`, `P95 = 18.22 ms` → umbral calibrado **`P95 <= 100 ms`** (**PASS**).
+   - **Estado certificado `G15`:** **`PASS`** (validado en `tests/test_phase13_autonomy_daemon.py` y `tests/benchmarks/test_benchmark_autonomy_daemon_g15.py`; `PRAGMA integrity_check == ok` 100%, `ConstitutionValidator` 5/5 PASS y 0 ciclos DAG).
 5. **Entorno de referencia:** Proceso Python dedicado en Windows/Linux con SQLite WAL en disco local, reloj controlable para pruebas de cadencia/caos y entorno de red simulable/aislable.
 6. **Procedimiento de prueba reproducible:**
    1. Arrancar `AutonomyDaemonRunner` en modo N2/N3, encolar acciones no mutantes y mutantes (sin recibo `ADR-002`) y verificar bloqueo durable en `autonomy_pending_approvals`.
@@ -217,6 +221,7 @@
 | 1.0.2 | Diciembre 2026 | Héctor Gómez Carranza | Certificación formal de compuerta G12 en PASS (2/5 certificadas) con línea base real de 20 corridas en caliente (`bench_local_runtime_v1`) sobre `gemma3:4b-it-qat` y `qwen3:8b`. |
 | 1.0.3 | Diciembre 2026 | Héctor Gómez Carranza | Certificación formal de compuerta G13 en PASS (3/5 certificadas) con línea base calibrada de `bench_e2ee_sync_v1` (LAN/WS/HTTP, 10/100/1,000 deltas); G14–G15 permanecen en PENDIENTE. |
 | 1.0.4 | Diciembre 2026 | Héctor Gómez Carranza | Certificación formal de compuerta G14 en PASS (4/5 certificadas) tras formalizar ADR-012, construir los 5 módulos WCAG AA del Cockpit (`next build` 0 errores) y ejecutar `bench_cockpit_ui_v1`; G15 permanece en PENDIENTE. |
+| 1.0.5 | Diciembre 2026 | Héctor Gómez Carranza | Certificación formal de compuerta G15 en PASS (`5/5` certificadas — Fase 13 completa) tras superar los 5 escenarios de caos (incluido `proc.kill()` real) y calibrar `bench_autonomy_daemon_v1`. |
 
 ---
 
