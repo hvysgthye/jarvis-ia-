@@ -40,6 +40,18 @@ from jarvis.events.exceptions import SecurityPolicyException, WorkspaceAccessDen
 from jarvis.events.subscribers import EventSubscriber, SubscriberPool
 from jarvis.events.workspace_registry import WorkspaceRegistry
 from jarvis.memory.contracts import EvaluationVerdict, MemoryQuery, MemoryType
+from jarvis.memory.device_keys import DeviceKeySecurityError
+from jarvis.memory.encrypted_sync import SyncSecurityError
+from jarvis.memory.sync_network import (
+    SyncChannelKind,
+    SyncNodeEndpoint,
+    deserialize_crl,
+    deserialize_envelope,
+    serialize_crl,
+    serialize_enrollment_token,
+    serialize_envelope,
+    serialize_wrapped_epoch_key,
+)
 from jarvis.resilience.rate_limiter import RateLimiter, RateLimiterExceededException
 from jarvis.security.contracts import UserIdentity
 
@@ -56,6 +68,27 @@ class ContainerResolver(Protocol):
 _container_factory: Optional[Callable[[], Any]] = None
 _runtime_factory: Optional[Callable[[Any], Any]] = None
 _intelligence_gateway_override: Optional[IntelligenceGateway] = None
+_sync_endpoints_registry: dict[str, SyncNodeEndpoint] = {}
+
+
+def register_sync_endpoint(workspace_id: str, endpoint: Optional[SyncNodeEndpoint]) -> None:
+    """Registra (o limpia con None) un `SyncNodeEndpoint` E2EE para un workspace."""
+    ws = workspace_id.strip()
+    if endpoint is None:
+        _sync_endpoints_registry.pop(ws, None)
+    else:
+        _sync_endpoints_registry[ws] = endpoint
+
+
+def get_sync_endpoint(workspace_id: str) -> SyncNodeEndpoint:
+    """Obtiene el `SyncNodeEndpoint` registrado para el workspace o rechaza con 503."""
+    ep = _sync_endpoints_registry.get(workspace_id.strip())
+    if ep is None:
+        raise HTTPException(
+            status_code=503,
+            detail=f"E2EE Sync endpoint not configured for workspace '{workspace_id}'",
+        )
+    return ep
 
 
 def register_intelligence_gateway(gateway: Optional[IntelligenceGateway]) -> None:
@@ -2287,3 +2320,247 @@ async def intelligence_chat_stream(
         media_type="text/event-stream",
         headers={"X-Accel-Buffering": "no"},
     )
+
+
+class SyncPairChallengePayload(BaseModel):
+    ttl_seconds: float = Field(default=300.0, gt=0.0, le=900.0)
+
+
+class SyncPairConfirmPayload(BaseModel):
+    token_id: str = Field(..., min_length=1, max_length=128)
+    peer_device_id: str = Field(..., min_length=1, max_length=128)
+    peer_user_id: Optional[str] = Field(default=None, max_length=128)
+    peer_ed25519_public_key_b64: str = Field(..., min_length=1, max_length=512)
+    peer_x25519_public_key_b64: str = Field(..., min_length=1, max_length=512)
+    human_confirmed_sas: str = Field(..., min_length=1, max_length=64)
+
+
+class SyncPushPayload(BaseModel):
+    envelope: dict[str, Any]
+    crl: Optional[dict[str, Any]] = None
+
+
+class SyncCrlPayload(BaseModel):
+    crl: dict[str, Any]
+
+
+def _authorize_sync_scope(
+    *,
+    x_workspace_id: str,
+    x_user_id: Optional[str],
+    authorization: Optional[str],
+    permission: str,
+    container: Any,
+    body_user_id: Optional[str] = None,
+) -> tuple[str, str, SyncNodeEndpoint]:
+    ws_id = x_workspace_id.strip()
+    identity = _authenticate_http_request(authorization, ws_id, permission, container)
+
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    header_uid = x_user_id.strip() if isinstance(x_user_id, str) and x_user_id.strip() else None
+    payload_uid = body_user_id.strip() if isinstance(body_user_id, str) and body_user_id.strip() else None
+
+    if header_uid and payload_uid and header_uid != payload_uid:
+        raise HTTPException(status_code=403, detail="Cross-user mismatch between X-User-ID and payload user_id")
+
+    resolved_uid = header_uid or payload_uid or (identity.user_id if identity is not None else "")
+    if not resolved_uid:
+        raise HTTPException(status_code=403, detail="X-User-ID or authenticated user identity is required")
+    if identity is not None and resolved_uid != identity.user_id:
+        raise HTTPException(status_code=403, detail="Cross-user access denied for authenticated token")
+
+    endpoint = get_sync_endpoint(ws_id)
+    if endpoint.workspace_id != ws_id:
+        raise HTTPException(status_code=403, detail="Cross-workspace sync access denied")
+    return ws_id, resolved_uid, endpoint
+
+
+@app.post("/v1/sync/pair/challenge")
+def sync_pair_challenge(
+    payload: SyncPairChallengePayload,
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Emite un EnrollmentToken efímero (TTL <= 300s, single-use) para vinculación SAS (ADR-025)."""
+    ws_id, _uid, endpoint = _authorize_sync_scope(
+        x_workspace_id=x_workspace_id,
+        x_user_id=x_user_id,
+        authorization=authorization,
+        permission="execute",
+        container=container,
+    )
+    try:
+        challenge = endpoint.pairing.create_challenge(ttl_seconds=payload.ttl_seconds)
+    except (DeviceKeySecurityError, SyncSecurityError) as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return {
+        "workspace_id": ws_id,
+        "coordinator_device_id": challenge.coordinator_device_id,
+        "created_at_utc": challenge.created_at_utc,
+        "token": serialize_enrollment_token(challenge.token),
+    }
+
+
+@app.post("/v1/sync/pair/confirm")
+def sync_pair_confirm(
+    payload: SyncPairConfirmPayload,
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Confirma SAS verificado por humano, inscribe dispositivo y retorna WrappedEpochKey (ADR-025)."""
+    import base64 as _b64
+
+    _ws_id, uid, endpoint = _authorize_sync_scope(
+        x_workspace_id=x_workspace_id,
+        x_user_id=x_user_id,
+        authorization=authorization,
+        permission="execute",
+        container=container,
+        body_user_id=payload.peer_user_id,
+    )
+    try:
+        ed_pub = _b64.b64decode(payload.peer_ed25519_public_key_b64.encode("ascii"))
+        x_pub = _b64.b64decode(payload.peer_x25519_public_key_b64.encode("ascii"))
+        receipt = endpoint.pairing.confirm_pairing(
+            token_id=payload.token_id,
+            peer_device_id=payload.peer_device_id,
+            peer_user_id=uid,
+            peer_ed25519_public_key=ed_pub,
+            peer_x25519_public_key=x_pub,
+            human_confirmed_sas=payload.human_confirmed_sas,
+        )
+    except (DeviceKeySecurityError, SyncSecurityError) as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return {
+        "workspace_id": receipt.registration.workspace_id,
+        "device_id": receipt.registration.device_id,
+        "user_id": receipt.registration.user_id,
+        "sas_code": receipt.sas_code,
+        "sas_verified": receipt.sas_verified,
+        "epoch": receipt.epoch,
+        "wrapped_epoch_key": serialize_wrapped_epoch_key(receipt.wrapped_epoch_key),
+    }
+
+
+@app.post("/v1/sync/push")
+def sync_push(
+    payload: SyncPushPayload,
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Recibe y verifica un SyncEnvelopeBatch cifrado E2EE (fail-closed 403 ante tampering/replay/CRL)."""
+    ws_id, _uid, endpoint = _authorize_sync_scope(
+        x_workspace_id=x_workspace_id,
+        x_user_id=x_user_id,
+        authorization=authorization,
+        permission="execute",
+        container=container,
+    )
+    try:
+        envelope = deserialize_envelope(payload.envelope)
+        if envelope.workspace_id != ws_id:
+            raise SyncSecurityError("Cross-workspace SyncEnvelopeBatch rechazado.")
+        crl = deserialize_crl(payload.crl) if payload.crl is not None else None
+        res, _ = endpoint.accept_envelope(
+            envelope,
+            channel=SyncChannelKind.PRIVATE_HTTP,
+            crl=crl,
+        )
+    except (DeviceKeySecurityError, SyncSecurityError) as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return {
+        "accepted": res.accepted,
+        "batch_id": res.batch_id,
+        "workspace_id": res.workspace_id,
+        "sender_device_id": res.sender_device_id,
+        "epoch": res.epoch,
+        "seq_end": res.seq_end,
+        "records_applied": res.records_applied,
+        "tombstones_applied": res.tombstones_applied,
+        "channel": res.channel.value,
+        "detail": res.detail,
+    }
+
+
+@app.get("/v1/sync/pull")
+def sync_pull(
+    peer_device_id: str = Query(..., min_length=1, max_length=128),
+    after_seq: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, ge=1, le=500),
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Entrega sobres E2EE paginados por cursor `(peer_device_id, after_seq)` junto con `SignedCRL`."""
+    _ws_id, _uid, endpoint = _authorize_sync_scope(
+        x_workspace_id=x_workspace_id,
+        x_user_id=x_user_id,
+        authorization=authorization,
+        permission="read",
+        container=container,
+    )
+    try:
+        page = endpoint.get_pull_page(
+            peer_device_id=peer_device_id,
+            after_seq=after_seq,
+            limit=limit,
+        )
+    except (DeviceKeySecurityError, SyncSecurityError) as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    return {
+        "workspace_id": page.workspace_id,
+        "peer_device_id": page.peer_device_id,
+        "after_seq": page.after_seq,
+        "next_seq": page.next_seq,
+        "has_more": page.has_more,
+        "envelopes": [serialize_envelope(env) for env in page.envelopes],
+        "latest_crl": serialize_crl(page.latest_crl) if page.latest_crl is not None else None,
+    }
+
+
+@app.post("/v1/sync/crl")
+def sync_crl(
+    payload: SyncCrlPayload,
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Recibe, verifica firma Ed25519 y aplica una `SignedCRL` de revocación de dispositivos."""
+    ws_id, _uid, endpoint = _authorize_sync_scope(
+        x_workspace_id=x_workspace_id,
+        x_user_id=x_user_id,
+        authorization=authorization,
+        permission="execute",
+        container=container,
+    )
+    try:
+        crl = deserialize_crl(payload.crl)
+        if crl.workspace_id != ws_id:
+            raise DeviceKeySecurityError("Cross-workspace SignedCRL rechazada.")
+        endpoint.accept_crl(crl)
+    except (DeviceKeySecurityError, SyncSecurityError) as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    return {
+        "accepted": True,
+        "workspace_id": crl.workspace_id,
+        "epoch": crl.epoch,
+        "revoked_device_ids": list(crl.revoked_device_ids),
+    }

@@ -3,7 +3,7 @@
 **Código:** GATE-013  
 **Nombre:** Matriz Oficial de Compuertas G11–G15 (Fase 13)  
 **Versión:** 1.0.0  
-**Estado:** En Curso — G11 y G12 Certificadas (`2/5` certificadas)  
+**Estado:** En Curso — G11, G12 y G13 Certificadas (`3/5` certificadas)  
 **Clasificación:** Contrato de Gobernanza y Certificación  
 **Ubicación:** `documentacion/09_FASE_13/`  
 **Última actualización:** Diciembre 2026
@@ -17,7 +17,7 @@
 # 1. Contexto, Alcance y Separación de Productos
 
 - **Base certificada previa:** Fase 12 (`v0.12.0-phase12-certified`, commit `35b0fed`, `G01–G10` en `PASS` según [GATE-012.md](../08_FASE_12/GATE-012.md)).
-- **Estado actual de Fase 13:** **Etapas 13.0 y 13.1 certificadas (`G11` y `G12` en `PASS`; `ADR-024` implementado y certificado)**. Las decisiones `ADR-025` a `ADR-027` permanecen en `Propuesto` (no implementadas) y las compuertas `G13–G15` permanecen en `PENDIENTE`.
+- **Estado actual de Fase 13:** **Etapas 13.0, 13.1 y 13.2 certificadas (`G11`, `G12` y `G13` en `PASS`; `ADR-024` y `ADR-025` implementados y certificados)**. Las decisiones `ADR-026` y `ADR-027` permanecen en `Propuesto` (no implementadas) y las compuertas `G14–G15` permanecen en `PENDIENTE`.
 - **Frontera JARVIS Modular vs JARVIS Desktop:** todas las compuertas `G11–G15` certifican capacidades del núcleo **JARVIS Modular** (runtime local, transporte sync E2EE, cockpit web modular y daemon de autonomía). **JARVIS Desktop** permanece desacoplado como cliente externo consumidor de `/v1/intelligence/*` y del protocolo E2EE.
 - **Política sobre umbrales sin línea base:** las métricas deterministas de seguridad/integridad fijan umbrales estrictos (`0` fugas, `0` ciclos DAG, `0` mutaciones sin `ADR-002`). Las métricas de latencia real, throughput o carga en hardware real se registran explícitamente como **`Pendiente de medición`** junto con el benchmark requerido para establecer su línea base.
 
@@ -29,7 +29,7 @@
 | :--- | :--- | :--- | :---: | :--- |
 | **G11** | 13.0 | Diseño arquitectónico y contratos (`ADR-024..027`, `GATE-013`) | **PASS** | Arquitecto (Usuario) |
 | **G12** | 13.1 | Runtime local-first y modelos reales ([ADR-024](../02_ADR/ADR-024.MD)) | **PASS** | Arquitecto + CI / Host Local |
-| **G13** | 13.2 | Transporte Sync E2EE multi-dispositivo ([ADR-025](../02_ADR/ADR-025.MD)) | **PENDIENTE** | Arquitecto + CI |
+| **G13** | 13.2 | Transporte Sync E2EE multi-dispositivo ([ADR-025](../02_ADR/ADR-025.MD)) | **PASS** | Arquitecto + CI |
 | **G14** | 13.3 | Cockpit visual oscuro, trazabilidad y aprobaciones ([ADR-026](../02_ADR/ADR-026.MD)) | **PENDIENTE** | Arquitecto + CI Frontend/API |
 | **G15** | 13.4 | Daemon persistente de autonomía y resiliencia ([ADR-027](../02_ADR/ADR-027.MD)) | **PENDIENTE** | Arquitecto + CI / Caos |
 
@@ -113,7 +113,11 @@
    - Tasa de aceptación de sobres alterados, repetidos o de dispositivos revocados (`SignedCRL`): **`0.00%`**.
    - `DeletedLeakRate` tras sincronización de tombstones y reconexión offline: **`0.00`** (heredado de `BENCH-012`).
    - Convergencia determinista entre nodos en pruebas multi-nodo con HLC: **`100%`**.
-   - Latencia de sincronización delta E2E en LAN / WebSocket / HTTP privado y throughput de lotes: **`Pendiente de medición`** — requiere ejecutar benchmark `bench_e2ee_sync_v1` entre >= 2 nodos reales en LAN/loopback con lotes de 10, 100 y 1,000 deltas.
+   - Latencia de sincronización delta E2E y throughput calibrados en `bench_e2ee_sync_v1` (lotes de 10, 100 y 1,000 deltas con Ed25519 + X25519/HKDF + AES-256-GCM + AAD canónico, 0/0 fugas de texto claro/`LOCAL_ONLY`):
+     - **`LAN_DIRECT` (1,000 deltas):** medido `E2E = 15.42 ms`, `64,832.8 deltas/s` (`10` deltas: `0.72 ms`; `100` deltas: `2.48 ms`) → umbrales calibrados **`1,000 deltas E2E <= 50 ms`** y **`>= 10,000 deltas/s`** (**PASS**).
+     - **`PRIVATE_WEBSOCKET` (1,000 deltas):** medido `E2E = 15.52 ms`, `64,450.4 deltas/s` (`10` deltas: `0.62 ms`; `100` deltas: `1.81 ms`) → umbrales calibrados **`1,000 deltas E2E <= 50 ms`** y **`>= 10,000 deltas/s`** (**PASS**).
+     - **`PRIVATE_HTTP` (`/v1/sync/push`, 1,000 deltas):** medido `E2E = 25.33 ms`, `39,482.9 deltas/s` (`10` deltas: `9.26 ms`; `100` deltas: `8.97 ms`) → umbrales calibrados **`1,000 deltas E2E <= 100 ms`** y **`>= 10,000 deltas/s`** (**PASS**).
+   - **Estado certificado `G13`:** **`PASS`** (validado en `tests/test_phase13_hlc_reconciliation.py` y `tests/benchmarks/test_benchmark_e2ee_sync_g13.py`; `ConstitutionValidator` 5/5 PASS y 0 ciclos DAG).
 5. **Entorno de referencia:** Dos o más instancias aisladas de JARVIS Modular en puertos loopback distintos (CI) y en dos nodos físicos en LAN privada (certificación multi-dispositivo).
 6. **Procedimiento de prueba reproducible:**
    1. Ejecutar emparejamiento interactivo con `EnrollmentToken` (TTL 300s) + verificación SAS (caso válido, SAS incorrecto y token expirado).
@@ -207,6 +211,7 @@
 | 1.0.0 | Diciembre 2026 | Héctor Gómez Carranza | Definición inicial de la matriz de compuertas G11–G15 para Fase 13.0 (pendiente de revisión arquitectónica; 0/5 certificadas). |
 | 1.0.1 | Diciembre 2026 | Héctor Gómez Carranza | Aprobación formal de compuerta G11 (1/5 certificadas) y de ADR-024; G12–G15 permanecen en PENDIENTE. |
 | 1.0.2 | Diciembre 2026 | Héctor Gómez Carranza | Certificación formal de compuerta G12 en PASS (2/5 certificadas) con línea base real de 20 corridas en caliente (`bench_local_runtime_v1`) sobre `gemma3:4b-it-qat` y `qwen3:8b`. |
+| 1.0.3 | Diciembre 2026 | Héctor Gómez Carranza | Certificación formal de compuerta G13 en PASS (3/5 certificadas) con línea base calibrada de `bench_e2ee_sync_v1` (LAN/WS/HTTP, 10/100/1,000 deltas); G14–G15 permanecen en PENDIENTE. |
 
 ---
 
