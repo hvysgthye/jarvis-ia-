@@ -2,6 +2,7 @@ export interface JarvisConnectionConfig {
   apiUrl: string;
   workspaceId: string;
   bearerToken: string;
+  userId?: string;
 }
 
 export interface ReadinessResponse {
@@ -320,6 +321,10 @@ function buildHeaders(cfg: JarvisConnectionConfig, extra?: Record<string, string
     "X-Workspace-ID": cfg.workspaceId.trim(),
     ...extra,
   };
+  const uid = cfg.userId?.trim();
+  if (uid && !headers["X-User-ID"]) {
+    headers["X-User-ID"] = uid;
+  }
   const token = cfg.bearerToken.trim();
   if (token) {
     headers["Authorization"] = `Bearer ${token}`;
@@ -760,4 +765,267 @@ export function openMissionWebSocket(
     onError("Error de conexión WebSocket con el stream de misión");
   };
   return socket;
+}
+
+/* ============================================================================
+ * Fase 13.3 — Contratos del Cockpit Visual Oscuro (/v1/intelligence/*)
+ * ============================================================================ */
+
+export type CognitiveRouteName = "FAST_DIRECT" | "DELIBERATIVE_7_PHASE";
+
+export interface DeliberationPhaseRecord {
+  phase_number: number;
+  phase_name: string;
+  summary: string;
+  passed: boolean;
+  duration_ms: number;
+}
+
+export type EpistemicClaimType = "FACT" | "INFERENCE" | "PROPOSAL" | "CHALLENGE";
+
+export interface EpistemicClaimBlock {
+  id: string;
+  claim_type: EpistemicClaimType;
+  statement: string;
+  source_id?: string | null;
+  confidence?: number;
+  status?: string;
+}
+
+export interface IntelligenceStreamRequest {
+  messages: Array<{ role: "user" | "assistant" | "system"; content: string }>;
+  privacy_scope?: "LOCAL_ONLY" | "PRIVATE" | "WORKSPACE";
+  route_name?: CognitiveRouteName;
+  model?: string;
+  temperature?: number;
+  max_tokens?: number;
+  offline_mode?: boolean;
+  prefer_local?: boolean;
+}
+
+export interface IntelligenceStreamEvent {
+  event: "meta" | "delta" | "error" | "done";
+  data: Record<string, unknown>;
+}
+
+export interface BudgetDimension {
+  max: number;
+  committed: number;
+  reserved: number;
+  remaining: number;
+}
+
+export interface WallTimeDimension {
+  max: number;
+  elapsed: number;
+  remaining: number;
+}
+
+export interface IntelligenceBudgetItem {
+  mission_id: string;
+  tokens: BudgetDimension;
+  cost_usd: BudgetDimension;
+  steps: BudgetDimension;
+  wall_time_s: WallTimeDimension;
+  active_reservations: number;
+  aborted_branches: string[];
+  exhausted: boolean;
+  captured_at: number;
+}
+
+export interface IntelligenceBudgetResponse {
+  workspace_id: string;
+  user_id: string;
+  budgets: IntelligenceBudgetItem[];
+}
+
+export type CockpitApprovalStatus = "PENDING" | "APPROVED" | "REJECTED" | "EXPIRED";
+
+export interface CockpitApprovalItem {
+  action_id: string;
+  workspace_id: string;
+  user_id: string;
+  action_type: string;
+  description: string;
+  step_idempotency_key: string;
+  created_at: number;
+  expires_at: number;
+  status: CockpitApprovalStatus;
+}
+
+export interface CockpitApprovalAuditRecord {
+  audit_id: string;
+  action_id: string;
+  workspace_id: string;
+  user_id: string;
+  approved_by: string;
+  decision: CockpitApprovalStatus;
+  reason: string;
+  idempotency_key: string;
+  execution_outcome: string;
+  decided_at: number;
+  deduplicated?: boolean;
+}
+
+export interface IntelligenceApprovalsResponse {
+  workspace_id: string;
+  user_id: string;
+  approvals: CockpitApprovalItem[];
+  audit_log: CockpitApprovalAuditRecord[];
+}
+
+export interface DeletionAuditReportItem {
+  audit_id: string;
+  memory_id: string;
+  workspace_id: string;
+  dek_rotated_or_destroyed: boolean;
+  secure_delete_enabled: boolean;
+  fts5_purged: boolean;
+  wal_checkpoint_truncated: boolean;
+  tombstone_emitted: boolean;
+  tombstone_epoch: number;
+  deleted_at: number;
+  verified_clean: boolean;
+  recorded_at: number;
+}
+
+export interface IntelligenceDeletionsResponse {
+  workspace_id: string;
+  user_id: string;
+  deletions: DeletionAuditReportItem[];
+}
+
+export function generateIdempotencyKey(prefix = "cockpit"): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `${prefix}_${crypto.randomUUID()}`;
+  }
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export async function streamIntelligenceChat(
+  cfg: JarvisConnectionConfig,
+  payload: IntelligenceStreamRequest,
+  onEvent: (ev: IntelligenceStreamEvent) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/v1/intelligence/chat/stream`, {
+    method: "POST",
+    headers: buildHeaders(cfg, { Accept: "text/event-stream" }),
+    body: JSON.stringify({
+      ...payload,
+      user_id: cfg.userId?.trim() || undefined,
+    }),
+    signal,
+  });
+
+  if (!resp.ok) {
+    const errBody = await resp.json().catch(() => ({}));
+    const detail = (errBody as { detail?: unknown }).detail;
+    const msg = typeof detail === "string" ? detail : JSON.stringify(detail ?? `HTTP ${resp.status}`);
+    throw new Error(msg);
+  }
+
+  const reader = resp.body?.getReader();
+  if (!reader) {
+    throw new Error("El navegador no expone ReadableStream para SSE.");
+  }
+
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split("\n\n");
+      buffer = blocks.pop() ?? "";
+      for (const block of blocks) {
+        const lines = block.split("\n");
+        let evName: IntelligenceStreamEvent["event"] = "delta";
+        let dataRaw = "";
+        for (const line of lines) {
+          if (line.startsWith("event:")) {
+            const parsed = line.slice(6).trim();
+            if (parsed === "meta" || parsed === "delta" || parsed === "error" || parsed === "done") {
+              evName = parsed;
+            }
+          } else if (line.startsWith("data:")) {
+            dataRaw += line.slice(5).trim();
+          }
+        }
+        if (dataRaw) {
+          try {
+            const parsedData = JSON.parse(dataRaw) as Record<string, unknown>;
+            onEvent({ event: evName, data: parsedData });
+          } catch {
+            onEvent({
+              event: "error",
+              data: { reason_code: "SSE_MALFORMED_JSON", detail: "Evento SSE JSON inválido" },
+            });
+          }
+        }
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export async function fetchIntelligenceBudgets(
+  cfg: JarvisConnectionConfig,
+  missionId?: string
+): Promise<IntelligenceBudgetResponse> {
+  const qs = missionId?.trim() ? `?mission_id=${encodeURIComponent(missionId.trim())}` : "";
+  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/v1/intelligence/budget${qs}`, {
+    headers: buildHeaders(cfg),
+    cache: "no-store",
+  });
+  return readJsonOrThrow<IntelligenceBudgetResponse>(resp);
+}
+
+export async function fetchIntelligenceApprovals(
+  cfg: JarvisConnectionConfig,
+  includeResolved = true
+): Promise<IntelligenceApprovalsResponse> {
+  const resp = await fetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/v1/intelligence/approvals?include_resolved=${includeResolved ? "true" : "false"}`,
+    {
+      headers: buildHeaders(cfg),
+      cache: "no-store",
+    }
+  );
+  return readJsonOrThrow<IntelligenceApprovalsResponse>(resp);
+}
+
+export async function resolveIntelligenceApproval(
+  cfg: JarvisConnectionConfig,
+  actionId: string,
+  approved: boolean,
+  reason = "",
+  idempotencyKey?: string
+): Promise<CockpitApprovalAuditRecord> {
+  const key = idempotencyKey?.trim() || generateIdempotencyKey("adr002");
+  const resp = await fetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/v1/intelligence/approvals/${encodeURIComponent(actionId)}/resolve`,
+    {
+      method: "POST",
+      headers: buildHeaders(cfg, { "X-Idempotency-Key": key }),
+      body: JSON.stringify({
+        approved,
+        reason,
+        user_id: cfg.userId?.trim() || undefined,
+      }),
+    }
+  );
+  return readJsonOrThrow<CockpitApprovalAuditRecord>(resp);
+}
+
+export async function fetchIntelligenceDeletions(
+  cfg: JarvisConnectionConfig
+): Promise<IntelligenceDeletionsResponse> {
+  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/v1/intelligence/deletions`, {
+    headers: buildHeaders(cfg),
+    cache: "no-store",
+  });
+  return readJsonOrThrow<IntelligenceDeletionsResponse>(resp);
 }

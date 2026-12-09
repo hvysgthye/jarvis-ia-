@@ -222,7 +222,7 @@ class OpenAICompatibleAdapter:
                     choices = data.get("choices") or []
                     first_choice = choices[0] if choices else {}
                     msg = first_choice.get("message") or {}
-                    content = str(msg.get("content") or "")
+                    content = str(msg.get("content") or msg.get("reasoning") or msg.get("reasoning_content") or "")
                     finish_reason = str(first_choice.get("finish_reason") or "stop")
                     usage = data.get("usage") or {}
                     prompt_tokens = int(usage.get("prompt_tokens") or 0)
@@ -301,7 +301,7 @@ class OpenAICompatibleAdapter:
                             if not choices:
                                 continue
                             delta = choices[0].get("delta") or {}
-                            piece = delta.get("content")
+                            piece = delta.get("content") or delta.get("reasoning") or delta.get("reasoning_content")
                             if isinstance(piece, str) and piece:
                                 emitted_any = True
                                 yield piece

@@ -5,17 +5,22 @@ import html
 import json
 import logging
 import os
+import threading
 import time
 from typing import Any, Callable, Optional, Protocol, Set
 import uuid
 import anyio
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
 import httpx
 from pydantic import BaseModel, Field, field_validator
 from starlette import status
 
+from jarvis.adapters.local_runtime import (
+    LocalModelUnavailableError,
+    LocalRuntimeContractError,
+)
 from jarvis.adapters.openai_compatible import (
     ChatCompletionMessage,
     OpenAICompatibleAdapter,
@@ -23,6 +28,12 @@ from jarvis.adapters.openai_compatible import (
     is_loopback_base_url,
 )
 from jarvis.agents.contracts import AgentTaskRequest, ExecutionContext
+from jarvis.gateway.cockpit_service import (
+    ApprovalConflictError,
+    ApprovalNotFoundError,
+    CockpitSecurityError,
+    CockpitTelemetryService,
+)
 from jarvis.gateway.intelligence_gateway import (
     GatewayRoutingViolationError,
     IntelligenceGateway,
@@ -35,6 +46,18 @@ from jarvis.events.exceptions import SecurityPolicyException, WorkspaceAccessDen
 from jarvis.events.subscribers import EventSubscriber, SubscriberPool
 from jarvis.events.workspace_registry import WorkspaceRegistry
 from jarvis.memory.contracts import EvaluationVerdict, MemoryQuery, MemoryType
+from jarvis.memory.device_keys import DeviceKeySecurityError
+from jarvis.memory.encrypted_sync import SyncSecurityError
+from jarvis.memory.sync_network import (
+    SyncChannelKind,
+    SyncNodeEndpoint,
+    deserialize_crl,
+    deserialize_envelope,
+    serialize_crl,
+    serialize_enrollment_token,
+    serialize_envelope,
+    serialize_wrapped_epoch_key,
+)
 from jarvis.resilience.rate_limiter import RateLimiter, RateLimiterExceededException
 from jarvis.security.contracts import UserIdentity
 
@@ -51,6 +74,42 @@ class ContainerResolver(Protocol):
 _container_factory: Optional[Callable[[], Any]] = None
 _runtime_factory: Optional[Callable[[Any], Any]] = None
 _intelligence_gateway_override: Optional[IntelligenceGateway] = None
+_cockpit_service_override: Optional[CockpitTelemetryService] = None
+_default_cockpit_service = CockpitTelemetryService()
+_sync_endpoints_registry: dict[str, SyncNodeEndpoint] = {}
+
+
+def register_cockpit_service(service: Optional[CockpitTelemetryService]) -> None:
+    """Registra (o limpia con None) una instancia explícita de `CockpitTelemetryService`."""
+    global _cockpit_service_override
+    _cockpit_service_override = service
+
+
+def get_cockpit_service() -> CockpitTelemetryService:
+    """Retorna el `CockpitTelemetryService` activo para endpoints del Cockpit."""
+    if _cockpit_service_override is not None:
+        return _cockpit_service_override
+    return _default_cockpit_service
+
+
+def register_sync_endpoint(workspace_id: str, endpoint: Optional[SyncNodeEndpoint]) -> None:
+    """Registra (o limpia con None) un `SyncNodeEndpoint` E2EE para un workspace."""
+    ws = workspace_id.strip()
+    if endpoint is None:
+        _sync_endpoints_registry.pop(ws, None)
+    else:
+        _sync_endpoints_registry[ws] = endpoint
+
+
+def get_sync_endpoint(workspace_id: str) -> SyncNodeEndpoint:
+    """Obtiene el `SyncNodeEndpoint` registrado para el workspace o rechaza con 503."""
+    ep = _sync_endpoints_registry.get(workspace_id.strip())
+    if ep is None:
+        raise HTTPException(
+            status_code=503,
+            detail=f"E2EE Sync endpoint not configured for workspace '{workspace_id}'",
+        )
+    return ep
 
 
 def register_intelligence_gateway(gateway: Optional[IntelligenceGateway]) -> None:
@@ -210,7 +269,7 @@ app.add_middleware(
     allow_origins=_cors_origins,
     allow_credentials=False,
     allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-Workspace-ID", "X-Idempotency-Key"],
+    allow_headers=["Authorization", "Content-Type", "X-Workspace-ID", "X-User-ID", "X-Idempotency-Key"],
 )
 
 
@@ -2074,6 +2133,45 @@ class IntelligenceChatPayload(BaseModel):
     max_tokens: Optional[int] = Field(default=None, ge=1, le=32768)
     offline_mode: bool = Field(default=False)
     prefer_local: bool = Field(default=True)
+    route_name: Optional[str] = Field(default=None, max_length=64)
+
+
+def _resolve_intelligence_gateway_request(
+    payload: IntelligenceChatPayload,
+    x_workspace_id: str,
+    x_user_id: Optional[str],
+    authorization: Optional[str],
+    container: Any,
+) -> IntelligenceGatewayRequest:
+    ws_id = x_workspace_id.strip()
+    identity = _authenticate_http_request(authorization, ws_id, "execute", container)
+
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    # Resolución fail-closed de user_id evitando suplantación entre sesiones
+    header_uid = x_user_id.strip() if isinstance(x_user_id, str) and x_user_id.strip() else None
+    body_uid = payload.user_id.strip() if isinstance(payload.user_id, str) and payload.user_id.strip() else None
+
+    if header_uid and body_uid and header_uid != body_uid:
+        raise HTTPException(status_code=403, detail="Cross-user mismatch between X-User-ID and payload user_id")
+
+    resolved_uid = header_uid or body_uid or (identity.user_id if identity is not None else "")
+    if identity is not None and resolved_uid != identity.user_id:
+        raise HTTPException(status_code=403, detail="Cross-user access denied for authenticated token")
+
+    return IntelligenceGatewayRequest(
+        workspace_id=ws_id,
+        user_id=resolved_uid,
+        messages=tuple(ChatCompletionMessage(role=m.role, content=m.content) for m in payload.messages),
+        privacy_scope=payload.privacy_scope,
+        model=payload.model,
+        temperature=payload.temperature,
+        max_tokens=payload.max_tokens,
+        offline_mode=payload.offline_mode,
+        prefer_local=payload.prefer_local,
+        route_name=payload.route_name,
+    )
 
 
 @app.get("/v1/intelligence/health")
@@ -2101,38 +2199,35 @@ def intelligence_chat(
     container: Any = Depends(get_container),
     gateway: IntelligenceGateway = Depends(get_intelligence_gateway),
 ):
-    ws_id = x_workspace_id.strip()
-    identity = _authenticate_http_request(authorization, ws_id, "execute", container)
-
-    if not WorkspaceRegistry.is_authorized(ws_id):
-        raise HTTPException(status_code=403, detail="Workspace not authorized")
-
-    # Resolución fail-closed de user_id evitando suplantación entre sesiones
-    header_uid = x_user_id.strip() if isinstance(x_user_id, str) and x_user_id.strip() else None
-    body_uid = payload.user_id.strip() if isinstance(payload.user_id, str) and payload.user_id.strip() else None
-
-    if header_uid and body_uid and header_uid != body_uid:
-        raise HTTPException(status_code=403, detail="Cross-user mismatch between X-User-ID and payload user_id")
-
-    resolved_uid = header_uid or body_uid or (identity.user_id if identity is not None else "")
-    if identity is not None and resolved_uid != identity.user_id:
-        raise HTTPException(status_code=403, detail="Cross-user access denied for authenticated token")
-
-    req = IntelligenceGatewayRequest(
-        workspace_id=ws_id,
-        user_id=resolved_uid,
-        messages=tuple(ChatCompletionMessage(role=m.role, content=m.content) for m in payload.messages),
-        privacy_scope=payload.privacy_scope,
-        model=payload.model,
-        temperature=payload.temperature,
-        max_tokens=payload.max_tokens,
-        offline_mode=payload.offline_mode,
-        prefer_local=payload.prefer_local,
+    req = _resolve_intelligence_gateway_request(
+        payload=payload,
+        x_workspace_id=x_workspace_id,
+        x_user_id=x_user_id,
+        authorization=authorization,
+        container=container,
     )
     try:
         resp = gateway.chat(req)
     except GatewayRoutingViolationError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except LocalModelUnavailableError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "state": "BLOCKED",
+                "reason_code": exc.reason_code,
+                "detail": str(exc),
+            },
+        ) from exc
+    except LocalRuntimeContractError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "state": "FAIL",
+                "reason_code": exc.reason_code,
+                "detail": str(exc),
+            },
+        ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -2152,5 +2247,607 @@ def intelligence_chat(
             "total_tokens": resp.total_tokens,
         },
         "latency_ms": resp.latency_ms,
+        "ttft_ms": resp.ttft_ms,
+        "tokens_per_s": resp.tokens_per_s,
         "routed_local": resp.routed_local,
+        "degraded_model": resp.degraded_model,
+        "availability_state": resp.availability_state,
+        "route_name": resp.route_name,
+    }
+
+
+@app.post("/v1/intelligence/chat/stream")
+async def intelligence_chat_stream(
+    http_request: Request,
+    payload: IntelligenceChatPayload,
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+    gateway: IntelligenceGateway = Depends(get_intelligence_gateway),
+):
+    """Streaming SSE extremo a extremo (ADR-024 / G12) con cancelación y backpressure acotado."""
+    req = _resolve_intelligence_gateway_request(
+        payload=payload,
+        x_workspace_id=x_workspace_id,
+        x_user_id=x_user_id,
+        authorization=authorization,
+        container=container,
+    )
+
+    cancel_event = threading.Event()
+    try:
+        event_iter = gateway.stream_chat(req, cancel_event=cancel_event)
+    except GatewayRoutingViolationError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except LocalModelUnavailableError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "state": "BLOCKED",
+                "reason_code": exc.reason_code,
+                "detail": str(exc),
+            },
+        ) from exc
+    except LocalRuntimeContractError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "state": "FAIL",
+                "reason_code": exc.reason_code,
+                "detail": str(exc),
+            },
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    _sentinel = object()
+
+    def _pull_next() -> Any:
+        try:
+            return next(event_iter)
+        except StopIteration:
+            return _sentinel
+
+    def _close_stream() -> None:
+        cancel_event.set()
+        close_fn = getattr(event_iter, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def _sse_generator():
+        try:
+            while True:
+                if await http_request.is_disconnected():
+                    cancel_event.set()
+                    break
+                item = await anyio.to_thread.run_sync(_pull_next)
+                if item is _sentinel:
+                    break
+                if await http_request.is_disconnected():
+                    cancel_event.set()
+                    break
+                yield item.to_sse()
+        finally:
+            await anyio.to_thread.run_sync(_close_stream)
+
+    return StreamingResponse(
+        _sse_generator(),
+        media_type="text/event-stream",
+        headers={"X-Accel-Buffering": "no"},
+    )
+
+
+class SyncPairChallengePayload(BaseModel):
+    ttl_seconds: float = Field(default=300.0, gt=0.0, le=900.0)
+
+
+class SyncPairConfirmPayload(BaseModel):
+    token_id: str = Field(..., min_length=1, max_length=128)
+    peer_device_id: str = Field(..., min_length=1, max_length=128)
+    peer_user_id: Optional[str] = Field(default=None, max_length=128)
+    peer_ed25519_public_key_b64: str = Field(..., min_length=1, max_length=512)
+    peer_x25519_public_key_b64: str = Field(..., min_length=1, max_length=512)
+    human_confirmed_sas: str = Field(..., min_length=1, max_length=64)
+
+
+class SyncPushPayload(BaseModel):
+    envelope: dict[str, Any]
+    crl: Optional[dict[str, Any]] = None
+
+
+class SyncCrlPayload(BaseModel):
+    crl: dict[str, Any]
+
+
+def _authorize_sync_scope(
+    *,
+    x_workspace_id: str,
+    x_user_id: Optional[str],
+    authorization: Optional[str],
+    permission: str,
+    container: Any,
+    body_user_id: Optional[str] = None,
+) -> tuple[str, str, SyncNodeEndpoint]:
+    ws_id = x_workspace_id.strip()
+    identity = _authenticate_http_request(authorization, ws_id, permission, container)
+
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    header_uid = x_user_id.strip() if isinstance(x_user_id, str) and x_user_id.strip() else None
+    payload_uid = body_user_id.strip() if isinstance(body_user_id, str) and body_user_id.strip() else None
+
+    if header_uid and payload_uid and header_uid != payload_uid:
+        raise HTTPException(status_code=403, detail="Cross-user mismatch between X-User-ID and payload user_id")
+
+    resolved_uid = header_uid or payload_uid or (identity.user_id if identity is not None else "")
+    if not resolved_uid:
+        raise HTTPException(status_code=403, detail="X-User-ID or authenticated user identity is required")
+    if identity is not None and resolved_uid != identity.user_id:
+        raise HTTPException(status_code=403, detail="Cross-user access denied for authenticated token")
+
+    endpoint = get_sync_endpoint(ws_id)
+    if endpoint.workspace_id != ws_id:
+        raise HTTPException(status_code=403, detail="Cross-workspace sync access denied")
+    return ws_id, resolved_uid, endpoint
+
+
+@app.post("/v1/sync/pair/challenge")
+def sync_pair_challenge(
+    payload: SyncPairChallengePayload,
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Emite un EnrollmentToken efímero (TTL <= 300s, single-use) para vinculación SAS (ADR-025)."""
+    ws_id, _uid, endpoint = _authorize_sync_scope(
+        x_workspace_id=x_workspace_id,
+        x_user_id=x_user_id,
+        authorization=authorization,
+        permission="execute",
+        container=container,
+    )
+    try:
+        challenge = endpoint.pairing.create_challenge(ttl_seconds=payload.ttl_seconds)
+    except (DeviceKeySecurityError, SyncSecurityError) as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return {
+        "workspace_id": ws_id,
+        "coordinator_device_id": challenge.coordinator_device_id,
+        "created_at_utc": challenge.created_at_utc,
+        "token": serialize_enrollment_token(challenge.token),
+    }
+
+
+@app.post("/v1/sync/pair/confirm")
+def sync_pair_confirm(
+    payload: SyncPairConfirmPayload,
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Confirma SAS verificado por humano, inscribe dispositivo y retorna WrappedEpochKey (ADR-025)."""
+    import base64 as _b64
+
+    _ws_id, uid, endpoint = _authorize_sync_scope(
+        x_workspace_id=x_workspace_id,
+        x_user_id=x_user_id,
+        authorization=authorization,
+        permission="execute",
+        container=container,
+        body_user_id=payload.peer_user_id,
+    )
+    try:
+        ed_pub = _b64.b64decode(payload.peer_ed25519_public_key_b64.encode("ascii"))
+        x_pub = _b64.b64decode(payload.peer_x25519_public_key_b64.encode("ascii"))
+        receipt = endpoint.pairing.confirm_pairing(
+            token_id=payload.token_id,
+            peer_device_id=payload.peer_device_id,
+            peer_user_id=uid,
+            peer_ed25519_public_key=ed_pub,
+            peer_x25519_public_key=x_pub,
+            human_confirmed_sas=payload.human_confirmed_sas,
+        )
+    except (DeviceKeySecurityError, SyncSecurityError) as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return {
+        "workspace_id": receipt.registration.workspace_id,
+        "device_id": receipt.registration.device_id,
+        "user_id": receipt.registration.user_id,
+        "sas_code": receipt.sas_code,
+        "sas_verified": receipt.sas_verified,
+        "epoch": receipt.epoch,
+        "wrapped_epoch_key": serialize_wrapped_epoch_key(receipt.wrapped_epoch_key),
+    }
+
+
+@app.post("/v1/sync/push")
+def sync_push(
+    payload: SyncPushPayload,
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Recibe y verifica un SyncEnvelopeBatch cifrado E2EE (fail-closed 403 ante tampering/replay/CRL)."""
+    ws_id, _uid, endpoint = _authorize_sync_scope(
+        x_workspace_id=x_workspace_id,
+        x_user_id=x_user_id,
+        authorization=authorization,
+        permission="execute",
+        container=container,
+    )
+    try:
+        envelope = deserialize_envelope(payload.envelope)
+        if envelope.workspace_id != ws_id:
+            raise SyncSecurityError("Cross-workspace SyncEnvelopeBatch rechazado.")
+        crl = deserialize_crl(payload.crl) if payload.crl is not None else None
+        res, _ = endpoint.accept_envelope(
+            envelope,
+            channel=SyncChannelKind.PRIVATE_HTTP,
+            crl=crl,
+        )
+    except (DeviceKeySecurityError, SyncSecurityError) as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return {
+        "accepted": res.accepted,
+        "batch_id": res.batch_id,
+        "workspace_id": res.workspace_id,
+        "sender_device_id": res.sender_device_id,
+        "epoch": res.epoch,
+        "seq_end": res.seq_end,
+        "records_applied": res.records_applied,
+        "tombstones_applied": res.tombstones_applied,
+        "channel": res.channel.value,
+        "detail": res.detail,
+    }
+
+
+@app.get("/v1/sync/pull")
+def sync_pull(
+    peer_device_id: str = Query(..., min_length=1, max_length=128),
+    after_seq: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, ge=1, le=500),
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Entrega sobres E2EE paginados por cursor `(peer_device_id, after_seq)` junto con `SignedCRL`."""
+    _ws_id, _uid, endpoint = _authorize_sync_scope(
+        x_workspace_id=x_workspace_id,
+        x_user_id=x_user_id,
+        authorization=authorization,
+        permission="read",
+        container=container,
+    )
+    try:
+        page = endpoint.get_pull_page(
+            peer_device_id=peer_device_id,
+            after_seq=after_seq,
+            limit=limit,
+        )
+    except (DeviceKeySecurityError, SyncSecurityError) as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    return {
+        "workspace_id": page.workspace_id,
+        "peer_device_id": page.peer_device_id,
+        "after_seq": page.after_seq,
+        "next_seq": page.next_seq,
+        "has_more": page.has_more,
+        "envelopes": [serialize_envelope(env) for env in page.envelopes],
+        "latest_crl": serialize_crl(page.latest_crl) if page.latest_crl is not None else None,
+    }
+
+
+@app.post("/v1/sync/crl")
+def sync_crl(
+    payload: SyncCrlPayload,
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Recibe, verifica firma Ed25519 y aplica una `SignedCRL` de revocación de dispositivos."""
+    ws_id, _uid, endpoint = _authorize_sync_scope(
+        x_workspace_id=x_workspace_id,
+        x_user_id=x_user_id,
+        authorization=authorization,
+        permission="execute",
+        container=container,
+    )
+    try:
+        crl = deserialize_crl(payload.crl)
+        if crl.workspace_id != ws_id:
+            raise DeviceKeySecurityError("Cross-workspace SignedCRL rechazada.")
+        endpoint.accept_crl(crl)
+    except (DeviceKeySecurityError, SyncSecurityError) as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    return {
+        "accepted": True,
+        "workspace_id": crl.workspace_id,
+        "epoch": crl.epoch,
+        "revoked_device_ids": list(crl.revoked_device_ids),
+    }
+
+
+class CockpitApprovalResolvePayload(BaseModel):
+    approved: bool
+    reason: Optional[str] = Field(default="", max_length=1000)
+    user_id: Optional[str] = Field(default=None, max_length=128)
+
+
+def _authorize_cockpit_request(
+    *,
+    x_workspace_id: str,
+    x_user_id: Optional[str],
+    authorization: Optional[str],
+    required_permission: str,
+    container: Any,
+    rate_bucket: str,
+    body_user_id: Optional[str] = None,
+) -> tuple[str, str, str]:
+    """Valida fail-closed ADR-012 (Bearer + RBAC + workspace + anti-suplantación user_id + RateLimiter)."""
+    ws_id = x_workspace_id.strip()
+    identity = _authenticate_http_request(authorization, ws_id, required_permission, container)
+
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    # RateLimiter fail-closed por workspace y grupo de endpoint
+    rate_limiter = get_rate_limiter()
+    try:
+        rate_limiter.acquire(f"cockpit:{rate_bucket}:{ws_id}")
+    except Exception as exc:
+        if isinstance(exc, RateLimiterExceededException) or type(exc).__name__ == "RateLimiterExceededException":
+            raise HTTPException(status_code=429, detail=f"Rate limit exceeded for workspace '{ws_id}'") from exc
+        raise
+
+    header_uid = x_user_id.strip() if isinstance(x_user_id, str) and x_user_id.strip() else None
+    payload_uid = body_user_id.strip() if isinstance(body_user_id, str) and body_user_id.strip() else None
+
+    if header_uid and payload_uid and header_uid != payload_uid:
+        raise HTTPException(status_code=403, detail="Cross-user mismatch between X-User-ID and payload user_id")
+
+    resolved_uid = header_uid or payload_uid or (identity.user_id if identity is not None else "")
+    if not resolved_uid:
+        raise HTTPException(status_code=403, detail="X-User-ID or authenticated user identity is required")
+    if identity is not None and resolved_uid != identity.user_id:
+        raise HTTPException(status_code=403, detail="Cross-user access denied for authenticated token")
+
+    actor_label = identity.username if identity is not None else resolved_uid
+    return ws_id, resolved_uid, actor_label
+
+
+@app.get("/v1/intelligence/budget")
+def intelligence_budget(
+    mission_id: Optional[str] = Query(default=None, max_length=128),
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+    cockpit: CockpitTelemetryService = Depends(get_cockpit_service),
+):
+    """Consulta `BudgetSnapshot` por misión activa aislada por `(workspace_id, user_id)` (ADR-026)."""
+    ws_id, uid, _actor = _authorize_cockpit_request(
+        x_workspace_id=x_workspace_id,
+        x_user_id=x_user_id,
+        authorization=authorization,
+        required_permission="read",
+        container=container,
+        rate_bucket="budget",
+    )
+    items = cockpit.list_budgets(workspace_id=ws_id, user_id=uid, mission_id=mission_id)
+    return {
+        "workspace_id": ws_id,
+        "user_id": uid,
+        "budgets": [
+            {
+                "mission_id": b.mission_id,
+                "tokens": {
+                    "max": b.max_tokens,
+                    "committed": b.committed_tokens,
+                    "reserved": b.reserved_tokens,
+                    "remaining": b.remaining_tokens,
+                },
+                "cost_usd": {
+                    "max": b.max_cost_usd,
+                    "committed": b.committed_cost_usd,
+                    "reserved": b.reserved_cost_usd,
+                    "remaining": b.remaining_cost_usd,
+                },
+                "steps": {
+                    "max": b.max_steps,
+                    "committed": b.committed_steps,
+                    "reserved": b.reserved_steps,
+                    "remaining": b.remaining_steps,
+                },
+                "wall_time_s": {
+                    "max": b.max_wall_time_s,
+                    "elapsed": b.elapsed_wall_time_s,
+                    "remaining": b.remaining_wall_time_s,
+                },
+                "active_reservations": b.active_reservations,
+                "aborted_branches": list(b.aborted_branches),
+                "exhausted": b.exhausted,
+                "captured_at": b.captured_at,
+            }
+            for b in items
+        ],
+    }
+
+
+@app.get("/v1/intelligence/approvals")
+def intelligence_list_approvals(
+    include_resolved: bool = Query(default=True),
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+    cockpit: CockpitTelemetryService = Depends(get_cockpit_service),
+):
+    """Lista aprobaciones humanas ADR-002 y su historial de auditoría para `(workspace_id, user_id)`."""
+    ws_id, uid, _actor = _authorize_cockpit_request(
+        x_workspace_id=x_workspace_id,
+        x_user_id=x_user_id,
+        authorization=authorization,
+        required_permission="read",
+        container=container,
+        rate_bucket="approvals_read",
+    )
+    entries, audits = cockpit.list_approvals(
+        workspace_id=ws_id,
+        user_id=uid,
+        include_resolved=include_resolved,
+    )
+    return {
+        "workspace_id": ws_id,
+        "user_id": uid,
+        "approvals": [
+            {
+                "action_id": e.action_id,
+                "workspace_id": e.workspace_id,
+                "user_id": e.user_id,
+                "action_type": e.action_type,
+                "description": e.description,
+                "step_idempotency_key": e.step_idempotency_key,
+                "created_at": e.created_at,
+                "expires_at": e.expires_at,
+                "status": e.status.value,
+            }
+            for e in entries
+        ],
+        "audit_log": [
+            {
+                "audit_id": a.audit_id,
+                "action_id": a.action_id,
+                "workspace_id": a.workspace_id,
+                "user_id": a.user_id,
+                "approved_by": a.approved_by,
+                "decision": a.decision.value,
+                "reason": a.reason,
+                "idempotency_key": a.idempotency_key,
+                "execution_outcome": a.execution_outcome,
+                "decided_at": a.decided_at,
+            }
+            for a in audits
+        ],
+    }
+
+
+@app.post("/v1/intelligence/approvals/{action_id}/resolve")
+def intelligence_resolve_approval(
+    action_id: str,
+    payload: CockpitApprovalResolvePayload,
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
+    x_idempotency_key: Optional[str] = Header(None, alias="X-Idempotency-Key"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+    cockpit: CockpitTelemetryService = Depends(get_cockpit_service),
+):
+    """Resuelve aprobación humana ADR-002 exigiendo RBAC `approve`, `X-Idempotency-Key` y alcance exacto."""
+    ws_id, uid, actor_label = _authorize_cockpit_request(
+        x_workspace_id=x_workspace_id,
+        x_user_id=x_user_id,
+        authorization=authorization,
+        required_permission="approve",
+        container=container,
+        rate_bucket="approvals_resolve",
+        body_user_id=payload.user_id,
+    )
+    if not x_idempotency_key or not x_idempotency_key.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="X-Idempotency-Key header is required for ADR-002 approval resolution",
+        )
+
+    try:
+        audit = cockpit.resolve_approval(
+            action_id=action_id,
+            workspace_id=ws_id,
+            user_id=uid,
+            approved_by=actor_label,
+            approved=payload.approved,
+            idempotency_key=x_idempotency_key.strip(),
+            reason=payload.reason or "",
+        )
+    except CockpitSecurityError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ApprovalNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ApprovalConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return {
+        "audit_id": audit.audit_id,
+        "action_id": audit.action_id,
+        "workspace_id": audit.workspace_id,
+        "user_id": audit.user_id,
+        "approved_by": audit.approved_by,
+        "decision": audit.decision.value,
+        "reason": audit.reason,
+        "idempotency_key": audit.idempotency_key,
+        "execution_outcome": audit.execution_outcome,
+        "decided_at": audit.decided_at,
+        "deduplicated": audit.deduplicated,
+    }
+
+
+@app.get("/v1/intelligence/deletions")
+def intelligence_list_deletions(
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+    cockpit: CockpitTelemetryService = Depends(get_cockpit_service),
+):
+    """Lista auditoría de borrado físico (`DeletionVerificationReport`) con RBAC `audit` y 0 contenido/PII."""
+    ws_id, uid, _actor = _authorize_cockpit_request(
+        x_workspace_id=x_workspace_id,
+        x_user_id=x_user_id,
+        authorization=authorization,
+        required_permission="audit",
+        container=container,
+        rate_bucket="deletions_audit",
+    )
+    entries = cockpit.list_deletion_reports(workspace_id=ws_id, user_id=uid)
+    return {
+        "workspace_id": ws_id,
+        "user_id": uid,
+        "deletions": [
+            {
+                "audit_id": d.audit_id,
+                "memory_id": d.memory_id,
+                "workspace_id": d.workspace_id,
+                "dek_rotated_or_destroyed": d.dek_rotated_or_destroyed,
+                "secure_delete_enabled": d.secure_delete_enabled,
+                "fts5_purged": d.fts5_purged,
+                "wal_checkpoint_truncated": d.wal_checkpoint_truncated,
+                "tombstone_emitted": d.tombstone_emitted,
+                "tombstone_epoch": d.tombstone_epoch,
+                "deleted_at": d.deleted_at,
+                "verified_clean": d.verified_clean,
+                "recorded_at": d.recorded_at,
+            }
+            for d in entries
+        ],
     }

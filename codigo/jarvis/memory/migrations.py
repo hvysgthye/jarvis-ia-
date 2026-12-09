@@ -137,12 +137,47 @@ _V2_CHECKSUM = hashlib.sha256(
     "\n".join(stmt for _, stmt in _V2_DDL_STATEMENTS).encode("utf-8")
 ).hexdigest()
 
+_V3_HLC_COLUMNS: Tuple[Tuple[str, str], ...] = (
+    ("hlc_physical_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("hlc_logical", "INTEGER NOT NULL DEFAULT 0"),
+    ("hlc_device_id", "TEXT NOT NULL DEFAULT ''"),
+)
+
+_V3_OUTBOX_DDL = """
+CREATE TABLE IF NOT EXISTS sync_outbox_queue (
+    outbox_id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    target_peer_id TEXT NOT NULL DEFAULT '*',
+    envelope_type TEXT NOT NULL DEFAULT 'delta',
+    envelope_json TEXT NOT NULL,
+    hlc_physical_ms INTEGER NOT NULL DEFAULT 0,
+    hlc_logical INTEGER NOT NULL DEFAULT 0,
+    hlc_device_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'PENDING',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+)
+"""
+
+_V3_INDEX_STATEMENTS: Tuple[str, ...] = (
+    "CREATE INDEX IF NOT EXISTS idx_sync_outbox_ws_status ON sync_outbox_queue(workspace_id, status, hlc_physical_ms, hlc_logical)",
+    "CREATE INDEX IF NOT EXISTS idx_mem_keys_hlc ON memory_record_keys(workspace_id, hlc_physical_ms, hlc_logical)",
+)
+
+_V3_CHECKSUM = hashlib.sha256(
+    (_V3_OUTBOX_DDL + "\n" + "\n".join(f"{c}:{t}" for c, t in _V3_HLC_COLUMNS)).encode("utf-8")
+).hexdigest()
+
 
 class MemorySchemaMigrator:
-    """Migrador determinista SQLite v1 -> v2 con backup previo, integrity_check y rollback."""
+    """Migrador determinista SQLite v1 -> v2 -> v3 con backup previo, integrity_check y rollback."""
 
     TARGET_VERSION: int = 2
+    V3_VERSION: int = 3
     PHASE12_TABLES: Tuple[str, ...] = tuple(name for name, _ in _V2_DDL_STATEMENTS)
+    PHASE13_TABLES: Tuple[str, ...] = ("sync_outbox_queue",)
+    HLC_TARGET_TABLES: Tuple[str, ...] = ("memory_record_keys", "memory_tombstones")
 
     def __init__(self, db_path: str, backup_dir: Optional[str] = None):
         if not db_path or db_path == ":memory:" or str(db_path).startswith("file:"):
@@ -192,6 +227,120 @@ class MemorySchemaMigrator:
             return 1 if "vector_memory" in tables else 0
         finally:
             conn.close()
+
+    def _table_columns(self, conn: sqlite3.Connection, table_name: str) -> set:
+        rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+        return {str(row[1]).lower() for row in rows}
+
+    def _has_all_v3_columns(self) -> bool:
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
+        try:
+            existing_tables = {
+                row[0]
+                for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "sync_outbox_queue" not in existing_tables:
+                return False
+            for tbl in self.HLC_TARGET_TABLES:
+                if tbl not in existing_tables:
+                    return False
+                cols = self._table_columns(conn, tbl)
+                for col_name, _ in _V3_HLC_COLUMNS:
+                    if col_name not in cols:
+                        return False
+            return True
+        finally:
+            conn.close()
+
+    def migrate_v2_to_v3(
+        self,
+        *,
+        inject_failure_hook: Optional[Callable[[sqlite3.Connection], None]] = None,
+    ) -> MigrationReport:
+        """Ejecuta migración idempotente v2 -> v3 (columnas HLC + `sync_outbox_queue`) con backup y rollback."""
+        if not os.path.exists(self.db_path):
+            raise FileNotFoundError(f"SQLite database not found: {self.db_path}")
+
+        current_ver = self.get_current_version()
+        if current_ver < self.TARGET_VERSION:
+            self.migrate()
+            current_ver = self.get_current_version()
+
+        if current_ver >= self.V3_VERSION and self._has_all_v3_columns():
+            if not self.verify_integrity(self.db_path):
+                raise MigrationError("Database failed PRAGMA integrity_check on v3 verification.")
+            return MigrationReport(
+                db_path=self.db_path,
+                from_version=current_ver,
+                to_version=self.V3_VERSION,
+                backup_path=None,
+                applied_tables=(),
+                integrity_ok=True,
+                already_applied=True,
+            )
+
+        backup_path = self.create_backup()
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = sqlite3.connect(self.db_path, timeout=10.0)
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA secure_delete = ON")
+
+            with conn:
+                for tbl in self.HLC_TARGET_TABLES:
+                    cols = self._table_columns(conn, tbl)
+                    for col_name, col_def in _V3_HLC_COLUMNS:
+                        if col_name not in cols:
+                            conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col_name} {col_def}")
+
+                conn.execute(_V3_OUTBOX_DDL)
+                for idx_ddl in _V3_INDEX_STATEMENTS:
+                    conn.execute(idx_ddl)
+
+                if inject_failure_hook is not None:
+                    inject_failure_hook(conn)
+
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO memory_schema_migrations
+                        (version, applied_at, checksum, status)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (self.V3_VERSION, time.time(), _V3_CHECKSUM, "APPLIED"),
+                )
+                conn.execute(f"PRAGMA user_version = {self.V3_VERSION}")
+
+            conn.close()
+            conn = None
+
+            if not self.verify_integrity(self.db_path):
+                raise RuntimeError("PRAGMA integrity_check failed after v2 -> v3 migration.")
+
+            return MigrationReport(
+                db_path=self.db_path,
+                from_version=current_ver,
+                to_version=self.V3_VERSION,
+                backup_path=backup_path,
+                applied_tables=self.PHASE13_TABLES,
+                integrity_ok=True,
+                already_applied=False,
+            )
+        except Exception as exc:
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+            rolled_back = self.rollback_to_backup(backup_path)
+            raise MigrationError(
+                f"Migration v{current_ver} -> v{self.V3_VERSION} failed and rolled back: {exc}",
+                backup_path=backup_path,
+                rolled_back=rolled_back,
+            ) from exc
 
     def _existing_tables(self) -> Tuple[str, ...]:
         conn = sqlite3.connect(self.db_path, timeout=5.0)

@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChatThreadView } from "@/components/ChatThreadView";
+import { CockpitWorkspaceView } from "@/components/cockpit/CockpitWorkspaceView";
 import { KnowledgeSreExplorer } from "@/components/KnowledgeSreExplorer";
 import { OmnichannelCenter } from "@/components/OmnichannelCenter";
 import { ReactorState, StarkArcReactor } from "@/components/StarkArcReactor";
@@ -31,7 +32,7 @@ import {
 
 const DEFAULT_API_URL = process.env.NEXT_PUBLIC_JARVIS_API_URL || "http://127.0.0.1:8000";
 
-type ConsoleTab = "chat" | "hud" | "omnichannel" | "explorer" | "auth";
+type ConsoleTab = "cockpit" | "chat" | "hud" | "omnichannel" | "explorer" | "auth";
 type ThemeMode = "mission" | "hud";
 
 function badgeClass(status: string): string {
@@ -52,6 +53,7 @@ export default function JarvisConsolePage() {
     apiUrl: DEFAULT_API_URL,
     workspaceId: "default_workspace",
     bearerToken: "",
+    userId: "hector",
   });
   const [sessionId, setSessionId] = useState<string>("web_session_1");
   const [intent, setIntent] = useState<string>("");
@@ -499,6 +501,14 @@ export default function JarvisConsolePage() {
               />
             </div>
             <div className="field">
+              <label htmlFor="user-id">X-User-ID</label>
+              <input
+                id="user-id"
+                value={config.userId ?? ""}
+                onChange={(e) => setConfig((c) => ({ ...c, userId: e.target.value }))}
+              />
+            </div>
+            <div className="field">
               <label htmlFor="session-id">Session ID (Multi-Turno)</label>
               <input
                 id="session-id"
@@ -520,6 +530,13 @@ export default function JarvisConsolePage() {
         )}
 
         <nav className="nav-tabs" aria-label="Navegación principal">
+          <button
+            type="button"
+            className={`nav-tab ${activeTab === "cockpit" ? "active" : ""}`}
+            onClick={() => setActiveTab("cockpit")}
+          >
+            Cockpit Cognitivo
+          </button>
           <button
             type="button"
             className={`nav-tab ${activeTab === "chat" ? "active" : ""}`}
@@ -579,6 +596,8 @@ export default function JarvisConsolePage() {
             compact={activeTab === "chat"}
           />
         </div>
+
+        {activeTab === "cockpit" && <CockpitWorkspaceView config={config} />}
 
         {activeTab === "chat" && (
           <ChatThreadView
