@@ -45,7 +45,7 @@ from jarvis.events.contracts import SystemEvent
 from jarvis.events.exceptions import SecurityPolicyException, WorkspaceAccessDeniedException
 from jarvis.events.subscribers import EventSubscriber, SubscriberPool
 from jarvis.events.workspace_registry import WorkspaceRegistry
-from jarvis.memory.contracts import EvaluationVerdict, MemoryQuery, MemoryType
+from jarvis.memory.contracts import EvaluationVerdict, MemoryQuery, MemoryType, PrivacyClassification
 from jarvis.memory.device_keys import DeviceKeySecurityError
 from jarvis.memory.encrypted_sync import SyncSecurityError
 from jarvis.memory.sync_network import (
@@ -57,6 +57,12 @@ from jarvis.memory.sync_network import (
     serialize_enrollment_token,
     serialize_envelope,
     serialize_wrapped_epoch_key,
+)
+from jarvis.rag import (
+    DocumentFormat,
+    LocalRAGStore,
+    RAGScopeViolationError,
+    UnextractableDocumentError,
 )
 from jarvis.resilience.rate_limiter import RateLimiter, RateLimiterExceededException
 from jarvis.security.contracts import UserIdentity
@@ -76,7 +82,32 @@ _runtime_factory: Optional[Callable[[Any], Any]] = None
 _intelligence_gateway_override: Optional[IntelligenceGateway] = None
 _cockpit_service_override: Optional[CockpitTelemetryService] = None
 _default_cockpit_service = CockpitTelemetryService()
+_rag_store_override: Optional[LocalRAGStore] = None
+_default_rag_store: Optional[LocalRAGStore] = None
+_rag_delete_lock = threading.RLock()
+_rag_delete_idempotency: dict[tuple[str, str, str], tuple[str, dict[str, Any]]] = {}
 _sync_endpoints_registry: dict[str, SyncNodeEndpoint] = {}
+
+
+def register_rag_store(store: Optional[LocalRAGStore]) -> None:
+    """Registra (o limpia con None) una instancia explícita de `LocalRAGStore`."""
+    global _rag_store_override
+    _rag_store_override = store
+    with _rag_delete_lock:
+        _rag_delete_idempotency.clear()
+
+
+def get_rag_store() -> LocalRAGStore:
+    """Retorna el `LocalRAGStore` activo para endpoints documentales ADR-029."""
+    global _default_rag_store
+    if _rag_store_override is not None:
+        return _rag_store_override
+    if _intelligence_gateway_override is not None and _intelligence_gateway_override.rag_store is not None:
+        return _intelligence_gateway_override.rag_store
+    if _default_rag_store is None:
+        db_path = os.environ.get("JARVIS_RAG_DB_PATH", os.path.join("data", "rag_local.db")).strip()
+        _default_rag_store = LocalRAGStore(db_path)
+    return _default_rag_store
 
 
 def register_cockpit_service(service: Optional[CockpitTelemetryService]) -> None:
@@ -2134,6 +2165,9 @@ class IntelligenceChatPayload(BaseModel):
     offline_mode: bool = Field(default=False)
     prefer_local: bool = Field(default=True)
     route_name: Optional[str] = Field(default=None, max_length=64)
+    use_rag: bool = Field(default=False)
+    rag_top_k: int = Field(default=4, ge=1, le=20)
+    rag_query: Optional[str] = Field(default=None, max_length=2000)
 
 
 def _resolve_intelligence_gateway_request(
@@ -2171,6 +2205,9 @@ def _resolve_intelligence_gateway_request(
         offline_mode=payload.offline_mode,
         prefer_local=payload.prefer_local,
         route_name=payload.route_name,
+        use_rag=payload.use_rag,
+        rag_top_k=payload.rag_top_k,
+        rag_query=payload.rag_query,
     )
 
 
@@ -2253,6 +2290,10 @@ def intelligence_chat(
         "degraded_model": resp.degraded_model,
         "availability_state": resp.availability_state,
         "route_name": resp.route_name,
+        "rag_source_ids": list(resp.rag_source_ids),
+        "rag_injection_alerts": list(resp.rag_injection_alerts),
+        "verified_fact_sources": list(resp.verified_fact_sources),
+        "rejected_fact_sources": list(resp.rejected_fact_sources),
     }
 
 
@@ -2851,3 +2892,215 @@ def intelligence_list_deletions(
             for d in entries
         ],
     }
+
+
+class RAGDocumentIngestPayload(BaseModel):
+    relative_path: str = Field(..., min_length=1, max_length=512)
+    doc_format: str = Field(default="markdown", max_length=32)
+    content: Optional[str] = Field(default=None)
+    content_base64: Optional[str] = Field(default=None)
+    privacy_classification: str = Field(default="PRIVATE", max_length=32)
+    dek_epoch: int = Field(default=1, ge=1)
+    user_id: Optional[str] = Field(default=None, max_length=128)
+
+
+@app.post("/v1/intelligence/documents", status_code=201)
+def intelligence_ingest_document(
+    payload: RAGDocumentIngestPayload,
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+    rag_store: LocalRAGStore = Depends(get_rag_store),
+):
+    """Ingesta determinista de Markdown, código o PDF aislada por `(workspace_id, user_id)` (ADR-029)."""
+    import base64 as _b64
+
+    ws_id, uid, _actor = _authorize_cockpit_request(
+        x_workspace_id=x_workspace_id,
+        x_user_id=x_user_id,
+        authorization=authorization,
+        required_permission="execute",
+        container=container,
+        rate_bucket="rag_ingest",
+        body_user_id=payload.user_id,
+    )
+
+    try:
+        doc_fmt = DocumentFormat(payload.doc_format.strip().lower())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Unsupported doc_format: {payload.doc_format}") from exc
+
+    try:
+        privacy = PrivacyClassification(payload.privacy_classification.strip().upper())
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported privacy_classification: {payload.privacy_classification}",
+        ) from exc
+
+    raw_payload: Any
+    if payload.content_base64 is not None:
+        try:
+            raw_payload = _b64.b64decode(payload.content_base64.encode("ascii"))
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail="Invalid base64 in content_base64") from exc
+    elif payload.content is not None:
+        raw_payload = payload.content.encode("latin-1") if doc_fmt == DocumentFormat.PDF else payload.content
+    else:
+        raise HTTPException(status_code=400, detail="Either content or content_base64 is required")
+
+    try:
+        ingested = rag_store.ingest_document(
+            workspace_id=ws_id,
+            user_id=uid,
+            relative_path=payload.relative_path,
+            content=raw_payload,
+            doc_format=doc_fmt,
+            privacy_classification=privacy,
+            dek_epoch=payload.dek_epoch,
+        )
+    except UnextractableDocumentError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"reason_code": exc.reason_code, "detail": str(exc)},
+        ) from exc
+    except RAGScopeViolationError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return {
+        "document_id": ingested.document_id,
+        "workspace_id": ingested.workspace_id,
+        "user_id": ingested.user_id,
+        "relative_path": ingested.relative_path,
+        "doc_format": ingested.doc_format.value,
+        "doc_sha256": ingested.doc_sha256,
+        "chunker_version": ingested.chunker_version,
+        "privacy_classification": ingested.privacy_classification.value,
+        "chunk_count": ingested.chunk_count,
+        "source_ids": list(ingested.source_ids),
+        "injection_alerts": list(ingested.injection_alerts),
+        "created_at": ingested.created_at,
+    }
+
+
+@app.get("/v1/intelligence/sources/{source_id:path}")
+def intelligence_resolve_source(
+    source_id: str,
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+    rag_store: LocalRAGStore = Depends(get_rag_store),
+):
+    """Resolución verificable de `source_id` para `EpistemicInspector` (retorna 404 si no existe/borrado/otro alcance)."""
+    ws_id, uid, _actor = _authorize_cockpit_request(
+        x_workspace_id=x_workspace_id,
+        x_user_id=x_user_id,
+        authorization=authorization,
+        required_permission="read",
+        container=container,
+        rate_bucket="rag_sources",
+    )
+
+    ver = rag_store.verify_source_citation(source_id, ws_id, uid)
+    if not ver.valid:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "valid": False,
+                "source_id": ver.source_id,
+                "reason": ver.reason,
+            },
+        )
+
+    return {
+        "valid": True,
+        "source_id": ver.source_id,
+        "workspace_id": ver.workspace_id,
+        "user_id": ver.user_id,
+        "document_id": ver.document_id,
+        "relative_path": ver.relative_path,
+        "chunk_sha256": ver.chunk_sha256,
+        "line_start": ver.line_start,
+        "line_end": ver.line_end,
+        "page_start": ver.page_start,
+        "page_end": ver.page_end,
+        "excerpt": ver.excerpt,
+        "reason": ver.reason,
+    }
+
+
+@app.delete("/v1/intelligence/documents/{document_id}")
+def intelligence_delete_document(
+    document_id: str,
+    epoch: Optional[int] = Query(default=None, ge=1),
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
+    x_idempotency_key: Optional[str] = Header(None, alias="X-Idempotency-Key"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+    rag_store: LocalRAGStore = Depends(get_rag_store),
+    cockpit: CockpitTelemetryService = Depends(get_cockpit_service),
+):
+    """Borrado físico verificable ADR-016 exigiendo RBAC `approve`, `X-Idempotency-Key` y auditoría Cockpit."""
+    ws_id, uid, _actor = _authorize_cockpit_request(
+        x_workspace_id=x_workspace_id,
+        x_user_id=x_user_id,
+        authorization=authorization,
+        required_permission="approve",
+        container=container,
+        rate_bucket="rag_delete",
+    )
+
+    if not x_idempotency_key or not x_idempotency_key.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="X-Idempotency-Key header is required for ADR-016 document deletion",
+        )
+    idem_key = x_idempotency_key.strip()
+    idem_scope = (ws_id, uid, idem_key)
+
+    with _rag_delete_lock:
+        existing = _rag_delete_idempotency.get(idem_scope)
+        if existing is not None:
+            prev_doc_id, prev_response = existing
+            if prev_doc_id != document_id:
+                raise HTTPException(
+                    status_code=409,
+                    detail="X-Idempotency-Key already used for a different document_id",
+                )
+            return {**prev_response, "deduplicated": True}
+
+    try:
+        report = rag_store.hard_delete_document(
+            workspace_id=ws_id,
+            user_id=uid,
+            document_id=document_id,
+            epoch=epoch,
+        )
+    except RAGScopeViolationError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    audit = cockpit.record_deletion_report(report=report, user_id=uid)
+    response_body = {
+        "audit_id": audit.audit_id,
+        "document_id": report.memory_id,
+        "workspace_id": report.workspace_id,
+        "dek_rotated_or_destroyed": report.dek_rotated_or_destroyed,
+        "secure_delete_enabled": report.secure_delete_enabled,
+        "fts5_purged": report.fts5_purged,
+        "wal_checkpoint_truncated": report.wal_checkpoint_truncated,
+        "tombstone_emitted": report.tombstone_emitted,
+        "tombstone_epoch": report.tombstone_epoch,
+        "deleted_at": report.deleted_at,
+        "verified_clean": report.verified_clean,
+        "deduplicated": False,
+    }
+    with _rag_delete_lock:
+        _rag_delete_idempotency[idem_scope] = (document_id, response_body)
+    return response_body
