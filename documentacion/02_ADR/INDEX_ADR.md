@@ -73,6 +73,10 @@ ADR-024	Runtime Local-First con Modelos Reales (Ollama y llama.cpp)	✅ Implemen
 ADR-025	Transporte Sync E2EE Multi-Dispositivo	✅ Implementado y Certificado (Fase 13)	Seguridad y Sincronización (Fase 13)
 ADR-026	Cockpit Visual Oscuro y Trazabilidad	✅ Implementado y Certificado (Fase 13)	Interfaz y Gobernanza (Fase 13)
 ADR-027	Daemon Persistente de Autonomía	✅ Implementado y Certificado (Fase 13)	Autonomía y Resiliencia (Fase 13)
+ADR-028	Pipeline Local de Voz Continua Offline (Wake-Word, STT y TTS Local)	📝 Propuesto (Fase 14.0)	Voz Local y Multimodalidad (Fase 14)
+ADR-029	Ingestión Documental Local y RAG Verificable (FACT con source_id Criptográfico)	📝 Propuesto (Fase 14.0)	Memoria Documental y RAG (Fase 14)
+ADR-030	Cliente Desacoplado JARVIS Desktop	📝 Propuesto (Fase 14.0)	Cliente de Escritorio y Frontera API (Fase 14)
+ADR-031	Orquestación Multi-Agente con Herramientas Locales Gobernadas (ADR-002)	📝 Propuesto (Fase 14.0)	Orquestación y Herramientas Locales (Fase 14)
 5. Relación entre los ADR
 
 Las decisiones actuales pueden agruparse conceptualmente de la siguiente manera:
