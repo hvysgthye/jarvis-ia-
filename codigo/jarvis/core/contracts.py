@@ -46,12 +46,17 @@ class EnrichedContext:
     user_id: str
     active_memory_snippets: Tuple[str, ...] = field(default_factory=tuple)
     session_metadata: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    identity_envelope: Optional[Any] = None
+    governed_memory_ids: Tuple[str, ...] = field(default_factory=tuple)
+    privacy_scope: str = "LOCAL_ONLY"
 
     def __post_init__(self) -> None:
         snippets = tuple(self.active_memory_snippets) if self.active_memory_snippets else ()
         meta = MappingProxyType(dict(self.session_metadata)) if self.session_metadata else MappingProxyType({})
+        mem_ids = tuple(self.governed_memory_ids) if self.governed_memory_ids else ()
         object.__setattr__(self, "active_memory_snippets", snippets)
         object.__setattr__(self, "session_metadata", meta)
+        object.__setattr__(self, "governed_memory_ids", mem_ids)
 
     def with_metadata(self, **updates: Any) -> "EnrichedContext":
         merged = dict(self.session_metadata)
@@ -61,6 +66,9 @@ class EnrichedContext:
             user_id=self.user_id,
             active_memory_snippets=self.active_memory_snippets,
             session_metadata=merged,
+            identity_envelope=self.identity_envelope,
+            governed_memory_ids=self.governed_memory_ids,
+            privacy_scope=self.privacy_scope,
         )
 
 @dataclass(frozen=True)

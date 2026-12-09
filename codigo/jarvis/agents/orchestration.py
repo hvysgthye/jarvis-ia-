@@ -3,8 +3,17 @@ import time
 import uuid
 import threading
 import logging
-from typing import Any, Mapping, Optional, Protocol, TYPE_CHECKING
-from jarvis.agents.contracts import AgentTaskRequest, ExecutionContext, AgentTaskResult, ExecutionReport
+from typing import Any, Mapping, Optional, Protocol, Sequence, TYPE_CHECKING
+from jarvis.agents.budget import BudgetExhaustedError, SharedMissionBudget
+from jarvis.agents.contracts import (
+    AgentTaskRequest,
+    AgentTaskResult,
+    DirectorArbitrationDecision,
+    ExecutionContext,
+    ExecutionReport,
+    SwarmAgentRole,
+)
+from jarvis.agents.director import SwarmDirector, WorkerFinding, WorkerSubPlan
 from jarvis.events.contracts import SystemEvent
 from jarvis.events.event_bus import SystemEventBus
 from jarvis.events.subscribers import EventSubscriber, SubscriberPool
@@ -34,17 +43,49 @@ class SwarmContextView(Protocol):
 
 
 class SwarmOrchestrator(EventSubscriber):
-    """Orquestador de enjambre cognitivo con Consenso (ARB-17)."""
-    def __init__(self, event_bus: SystemEventBus, cognitive_engine: CognitiveEngine):
+    """Orquestador de enjambre cognitivo con Consenso (ARB-17) y soporte opcional Swarm 2.0 (ADR-020)."""
+
+    def __init__(
+        self,
+        event_bus: SystemEventBus,
+        cognitive_engine: CognitiveEngine,
+        *,
+        director: Optional[SwarmDirector] = None,
+        mission_budget: Optional[SharedMissionBudget] = None,
+    ):
         self.event_bus = event_bus
         self.cognitive = cognitive_engine
         self.consensus_manager = ConsensusManager()
+        self.director = director
+        self.mission_budget = mission_budget or (director.budget if director is not None else None)
         self._results_lock = threading.Lock()
         self._pending_missions = {}
         self.event_bus.subscribe("AgentTaskCompleted", self)
         self.event_bus.subscribe("AgentTaskFailed", self)
         self.event_bus.subscribe("AgentProposed", self)
         self.event_bus.subscribe("AgentVoted", self)
+
+    @staticmethod
+    def _map_agent_type_to_role(agent_type: str) -> SwarmAgentRole:
+        lower = (agent_type or "").strip().lower()
+        if "critic" in lower:
+            return SwarmAgentRole.CRITIC
+        if "coder" in lower or "code" in lower:
+            return SwarmAgentRole.CODER
+        if "os" in lower or "exec" in lower:
+            return SwarmAgentRole.EXECUTOR
+        return SwarmAgentRole.RESEARCHER
+
+    def consolidate_with_director(
+        self,
+        findings: Sequence[WorkerFinding],
+        *,
+        caller_role: SwarmAgentRole = SwarmAgentRole.DIRECTOR,
+    ) -> DirectorArbitrationDecision:
+        """Delega la consolidación epistémica final al SwarmDirector configurado (ADR-020)."""
+        if self.director is None:
+            raise RuntimeError("SwarmOrchestrator no tiene un SwarmDirector configurado.")
+        return self.director.consolidate_findings(findings, caller_role=caller_role)
         
     @property
     def pool_type(self) -> SubscriberPool:
@@ -210,9 +251,70 @@ class SwarmOrchestrator(EventSubscriber):
                     workspace_id=context.workspace_id
                 ))
             
-                # Dispatch reactivo
+                # Dispatch reactivo (con reserva previa del Director si Swarm 2.0 está activo)
+                dispatched_count = 0
                 for i, atype in enumerate(agent_types):
                     cause_id = f"{base_cause_id}_branch{i}"
+                    if self.director is not None:
+                        subplan = WorkerSubPlan(
+                            branch_id=cause_id,
+                            agent_role=self._map_agent_type_to_role(atype),
+                            objective=reasoning_plan.selected_hypothesis.description,
+                            requested_capabilities=(),
+                            estimated_tokens=int(context.session_metadata.get("branch_estimated_tokens", 100)),
+                            estimated_cost_usd=float(context.session_metadata.get("branch_estimated_cost_usd", 0.01)),
+                            estimated_steps=1,
+                        )
+                        try:
+                            self.director.approve_and_reserve_subplan(
+                                subplan, caller_role=SwarmAgentRole.DIRECTOR
+                            )
+                        except BudgetExhaustedError as exc:
+                            _logger.warning("Swarm 2.0 cutoff por presupuesto en %s: %s", cause_id, exc)
+                            if dispatched_count == 0:
+                                return AgentTaskResult(
+                                    task_id=base_cause_id,
+                                    mission_id=corr_id,
+                                    success=False,
+                                    status_name="BUDGET_EXHAUSTED",
+                                    execution_report=ExecutionReport(
+                                        report_id="rep",
+                                        task_id=base_cause_id,
+                                        mission_id=corr_id,
+                                        agent_type="swarm",
+                                        total_steps_executed=0,
+                                    ),
+                                    summary=f"Corte controlado por presupuesto agotado: {exc}",
+                                    error_message=str(exc),
+                                )
+                            break
+                    elif self.mission_budget is not None:
+                        try:
+                            self.mission_budget.reserve(
+                                agent_role=self._map_agent_type_to_role(atype),
+                                tokens=int(context.session_metadata.get("branch_estimated_tokens", 100)),
+                                cost_usd=float(context.session_metadata.get("branch_estimated_cost_usd", 0.01)),
+                                steps=1,
+                            )
+                        except BudgetExhaustedError as exc:
+                            if dispatched_count == 0:
+                                return AgentTaskResult(
+                                    task_id=base_cause_id,
+                                    mission_id=corr_id,
+                                    success=False,
+                                    status_name="BUDGET_EXHAUSTED",
+                                    execution_report=ExecutionReport(
+                                        report_id="rep",
+                                        task_id=base_cause_id,
+                                        mission_id=corr_id,
+                                        agent_type="swarm",
+                                        total_steps_executed=0,
+                                    ),
+                                    summary=f"Corte controlado por presupuesto agotado: {exc}",
+                                    error_message=str(exc),
+                                )
+                            break
+
                     dispatch_evt = SystemEvent(
                         event_id=f"evt_{uuid.uuid4().hex[:8]}",
                         timestamp=time.time(),
@@ -234,6 +336,7 @@ class SwarmOrchestrator(EventSubscriber):
                         workspace_id=context.workspace_id
                     )
                     self.event_bus.publish(dispatch_evt)
+                    dispatched_count += 1
             else:
                 # RECOVERY MODE!
                 mission = self._pending_missions[corr_id]

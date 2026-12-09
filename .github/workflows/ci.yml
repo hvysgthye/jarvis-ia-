@@ -2,9 +2,16 @@ name: JARVIS IA - CI
 
 on:
   push:
-    branches: ["main", "master", "develop", "feature/**"]
+    branches: ["main", "master", "develop", "feature/**", "phase-12-development"]
   pull_request:
-    branches: ["main", "master", "develop"]
+    branches: ["main", "master", "develop", "phase-12-development"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:

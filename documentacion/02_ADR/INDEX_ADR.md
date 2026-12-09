@@ -58,6 +58,17 @@ ADR-009	Consejo de Arquitectura y Revisión Técnica	✅ Aprobado	Gobernanza Arq
 ADR-010	Persistencia de Eventos mediante SQLite y Vectores	✅ Aprobado	Infraestructura y Persistencia
 ADR-011	Arquitectura de Empaquetado y Namespace	✅ Aprobado	Foundation y Packaging
 ADR-012	Autenticación Bearer en capa de transporte HTTP/WS	⏳ Pendiente de Decisión Arquitectónica (No Aprobado)	Seguridad y Gobernanza
+ADR-013	Persistencia Relacional Duradera (SQLite Embebido)	✅ Aprobado	Infraestructura y Persistencia
+ADR-014	Durable Task Checkpointing	✅ Aprobado	Infraestructura y Persistencia
+ADR-015	Memoria 2.0 y Privacidad Local-First	✅ Aprobado	Memoria y Privacidad (Fase 12)
+ADR-016	Borrado Físico Verificable (DEK, secure_delete, FTS5, WAL y Tombstones)	✅ Aprobado	Seguridad y Privacidad (Fase 12)
+ADR-017	Sincronización E2EE (Ed25519/X25519/HKDF/AES-GCM) y Offline Recovery Kit	✅ Aprobado	Seguridad y Sincronización (Fase 12)
+ADR-018	Identity & Context Aislado por Workspace y Usuario	✅ Aprobado	Identidad y Gobernanza (Fase 12)
+ADR-019	Enrutamiento Cognitivo Adaptativo (FAST_DIRECT vs 7 Fases bajo ADR-010)	✅ Aprobado	Cognición y Rendimiento (Fase 12)
+ADR-020	Swarm 2.0 con SharedMissionBudget y Arbitraje Exclusivo del Director	✅ Aprobado	Orquestación y Agentes (Fase 12)
+ADR-021	Autonomy Engine Conservador (5m N2 / 15-30m N3 e Idempotencia)	✅ Aprobado	Autonomía y Gobernanza (Fase 12)
+ADR-022	Intelligence Gateway HTTP Puro y Guardia LOCAL_ONLY	✅ Aprobado	Gateway y Privacidad (Fase 12)
+ADR-023	Migraciones SQLite v1->v2 con Rollback y Replay Post-Restore de Tombstones	✅ Aprobado	Infraestructura y Persistencia (Fase 12)
 5. Relación entre los ADR
 
 Las decisiones actuales pueden agruparse conceptualmente de la siguiente manera:

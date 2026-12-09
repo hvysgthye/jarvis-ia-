@@ -16,7 +16,18 @@ import httpx
 from pydantic import BaseModel, Field, field_validator
 from starlette import status
 
+from jarvis.adapters.openai_compatible import (
+    ChatCompletionMessage,
+    OpenAICompatibleAdapter,
+    OpenAICompatibleConfig,
+    is_loopback_base_url,
+)
 from jarvis.agents.contracts import AgentTaskRequest, ExecutionContext
+from jarvis.gateway.intelligence_gateway import (
+    GatewayRoutingViolationError,
+    IntelligenceGateway,
+    IntelligenceGatewayRequest,
+)
 from jarvis.core.exceptions import CoreException
 from jarvis.core.lifecycle import CoreState
 from jarvis.events.contracts import SystemEvent
@@ -39,6 +50,36 @@ class ContainerResolver(Protocol):
 
 _container_factory: Optional[Callable[[], Any]] = None
 _runtime_factory: Optional[Callable[[Any], Any]] = None
+_intelligence_gateway_override: Optional[IntelligenceGateway] = None
+
+
+def register_intelligence_gateway(gateway: Optional[IntelligenceGateway]) -> None:
+    """Registra (o limpia con None) una instancia explícita de IntelligenceGateway para FastAPI."""
+    global _intelligence_gateway_override
+    _intelligence_gateway_override = gateway
+
+
+def get_intelligence_gateway() -> IntelligenceGateway:
+    """Obtiene el IntelligenceGateway activo (o construye uno local-first por entorno)."""
+    if _intelligence_gateway_override is not None:
+        return _intelligence_gateway_override
+
+    offline_raw = os.environ.get("JARVIS_OFFLINE_MODE", "false").strip().lower()
+    offline_mode = offline_raw in ("true", "1", "yes", "on")
+    local_url = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip()
+    local_model = os.environ.get("OLLAMA_MODEL", "llama3").strip() or "llama3"
+    local_adapter = (
+        OpenAICompatibleAdapter(
+            OpenAICompatibleConfig(
+                base_url=local_url,
+                model=local_model,
+                offline_mode=offline_mode,
+            )
+        )
+        if is_loopback_base_url(local_url)
+        else None
+    )
+    return IntelligenceGateway(local_adapter=local_adapter, remote_adapter=None, offline_mode=offline_mode)
 
 
 def register_container_factory(factory: Callable[[], Any]) -> None:
@@ -2016,4 +2057,100 @@ async def get_deep_system_health(
         "status": overall,
         "checked_at": time.time(),
         "probes": probes,
+    }
+
+
+class IntelligenceChatMessagePayload(BaseModel):
+    role: str = Field(..., min_length=1, max_length=32)
+    content: str = Field(..., min_length=1, max_length=32768)
+
+
+class IntelligenceChatPayload(BaseModel):
+    messages: list[IntelligenceChatMessagePayload] = Field(..., min_length=1, max_length=64)
+    user_id: Optional[str] = Field(default=None, max_length=128)
+    privacy_scope: str = Field(default="PRIVATE", max_length=32)
+    model: Optional[str] = Field(default=None, max_length=128)
+    temperature: float = Field(default=0.2, ge=0.0, le=2.0)
+    max_tokens: Optional[int] = Field(default=None, ge=1, le=32768)
+    offline_mode: bool = Field(default=False)
+    prefer_local: bool = Field(default=True)
+
+
+@app.get("/v1/intelligence/health")
+def intelligence_health(
+    gateway: IntelligenceGateway = Depends(get_intelligence_gateway),
+):
+    st = gateway.health()
+    return {
+        "status": st.status,
+        "local_provider_configured": st.local_provider_configured,
+        "local_provider_loopback_valid": st.local_provider_loopback_valid,
+        "remote_provider_configured": st.remote_provider_configured,
+        "offline_mode": st.offline_mode,
+        "local_only_guard_active": st.local_only_guard_active,
+        "checked_at": st.checked_at,
+    }
+
+
+@app.post("/v1/intelligence/chat")
+def intelligence_chat(
+    payload: IntelligenceChatPayload,
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+    gateway: IntelligenceGateway = Depends(get_intelligence_gateway),
+):
+    ws_id = x_workspace_id.strip()
+    identity = _authenticate_http_request(authorization, ws_id, "execute", container)
+
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    # Resolución fail-closed de user_id evitando suplantación entre sesiones
+    header_uid = x_user_id.strip() if isinstance(x_user_id, str) and x_user_id.strip() else None
+    body_uid = payload.user_id.strip() if isinstance(payload.user_id, str) and payload.user_id.strip() else None
+
+    if header_uid and body_uid and header_uid != body_uid:
+        raise HTTPException(status_code=403, detail="Cross-user mismatch between X-User-ID and payload user_id")
+
+    resolved_uid = header_uid or body_uid or (identity.user_id if identity is not None else "")
+    if identity is not None and resolved_uid != identity.user_id:
+        raise HTTPException(status_code=403, detail="Cross-user access denied for authenticated token")
+
+    req = IntelligenceGatewayRequest(
+        workspace_id=ws_id,
+        user_id=resolved_uid,
+        messages=tuple(ChatCompletionMessage(role=m.role, content=m.content) for m in payload.messages),
+        privacy_scope=payload.privacy_scope,
+        model=payload.model,
+        temperature=payload.temperature,
+        max_tokens=payload.max_tokens,
+        offline_mode=payload.offline_mode,
+        prefer_local=payload.prefer_local,
+    )
+    try:
+        resp = gateway.chat(req)
+    except GatewayRoutingViolationError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    return {
+        "request_id": resp.request_id,
+        "workspace_id": resp.workspace_id,
+        "user_id": resp.user_id,
+        "provider_used": resp.provider_used,
+        "model": resp.model,
+        "content": resp.content,
+        "privacy_scope": resp.privacy_scope,
+        "usage": {
+            "prompt_tokens": resp.prompt_tokens,
+            "completion_tokens": resp.completion_tokens,
+            "total_tokens": resp.total_tokens,
+        },
+        "latency_ms": resp.latency_ms,
+        "routed_local": resp.routed_local,
     }
