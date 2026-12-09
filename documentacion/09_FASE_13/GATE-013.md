@@ -3,7 +3,7 @@
 **Código:** GATE-013  
 **Nombre:** Matriz Oficial de Compuertas G11–G15 (Fase 13)  
 **Versión:** 1.0.0  
-**Estado:** Propuesto — Pendiente de Revisión Arquitectónica (`0/5` certificadas)  
+**Estado:** En Curso — G11 Aprobada (`1/5` certificadas)  
 **Clasificación:** Contrato de Gobernanza y Certificación  
 **Ubicación:** `documentacion/09_FASE_13/`  
 **Última actualización:** Diciembre 2026
@@ -17,7 +17,7 @@
 # 1. Contexto, Alcance y Separación de Productos
 
 - **Base certificada previa:** Fase 12 (`v0.12.0-phase12-certified`, commit `35b0fed`, `G01–G10` en `PASS` según [GATE-012.md](../08_FASE_12/GATE-012.md)).
-- **Estado actual de Fase 13:** **Etapa 13.0 (solo diseño y contratos)**. Ninguna decisión de `ADR-024` a `ADR-027` está implementada y **ninguna compuerta `G11–G15` está certificada todavía**.
+- **Estado actual de Fase 13:** **Etapa 13.0 aprobada (`G11` en `PASS`, `ADR-024` aprobado; pendiente de implementación en Etapa 13.1)**. Ninguna decisión de `ADR-024` a `ADR-027` está implementada todavía y las compuertas `G12–G15` permanecen en `PENDIENTE`.
 - **Frontera JARVIS Modular vs JARVIS Desktop:** todas las compuertas `G11–G15` certifican capacidades del núcleo **JARVIS Modular** (runtime local, transporte sync E2EE, cockpit web modular y daemon de autonomía). **JARVIS Desktop** permanece desacoplado como cliente externo consumidor de `/v1/intelligence/*` y del protocolo E2EE.
 - **Política sobre umbrales sin línea base:** las métricas deterministas de seguridad/integridad fijan umbrales estrictos (`0` fugas, `0` ciclos DAG, `0` mutaciones sin `ADR-002`). Las métricas de latencia real, throughput o carga en hardware real se registran explícitamente como **`Pendiente de medición`** junto con el benchmark requerido para establecer su línea base.
 
@@ -27,7 +27,7 @@
 
 | Compuerta | Etapa | Dominio / ADR Asociado | Estado Actual | Aprobador |
 | :--- | :--- | :--- | :---: | :--- |
-| **G11** | 13.0 | Diseño arquitectónico y contratos (`ADR-024..027`, `GATE-013`) | **PENDIENTE** | Arquitecto (Usuario) |
+| **G11** | 13.0 | Diseño arquitectónico y contratos (`ADR-024..027`, `GATE-013`) | **PASS** | Arquitecto (Usuario) |
 | **G12** | 13.1 | Runtime local-first y modelos reales ([ADR-024](../02_ADR/ADR-024.MD)) | **PENDIENTE** | Arquitecto + CI / Host Local |
 | **G13** | 13.2 | Transporte Sync E2EE multi-dispositivo ([ADR-025](../02_ADR/ADR-025.MD)) | **PENDIENTE** | Arquitecto + CI |
 | **G14** | 13.3 | Cockpit visual oscuro, trazabilidad y aprobaciones ([ADR-026](../02_ADR/ADR-026.MD)) | **PENDIENTE** | Arquitecto + CI Frontend/API |
@@ -200,6 +200,7 @@
 | Versión | Fecha | Autor | Descripción |
 | :--- | :--- | :--- | :--- |
 | 1.0.0 | Diciembre 2026 | Héctor Gómez Carranza | Definición inicial de la matriz de compuertas G11–G15 para Fase 13.0 (pendiente de revisión arquitectónica; 0/5 certificadas). |
+| 1.0.1 | Diciembre 2026 | Héctor Gómez Carranza | Aprobación formal de compuerta G11 (1/5 certificadas) y de ADR-024; G12–G15 permanecen en PENDIENTE. |
 
 ---
 
