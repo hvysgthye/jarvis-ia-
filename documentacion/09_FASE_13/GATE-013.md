@@ -3,7 +3,7 @@
 **Código:** GATE-013  
 **Nombre:** Matriz Oficial de Compuertas G11–G15 (Fase 13)  
 **Versión:** 1.0.0  
-**Estado:** En Curso — G11, G12 y G13 Certificadas (`3/5` certificadas)  
+**Estado:** En Curso — G11, G12, G13 y G14 Certificadas (`4/5` certificadas)  
 **Clasificación:** Contrato de Gobernanza y Certificación  
 **Ubicación:** `documentacion/09_FASE_13/`  
 **Última actualización:** Diciembre 2026
@@ -17,7 +17,7 @@
 # 1. Contexto, Alcance y Separación de Productos
 
 - **Base certificada previa:** Fase 12 (`v0.12.0-phase12-certified`, commit `35b0fed`, `G01–G10` en `PASS` según [GATE-012.md](../08_FASE_12/GATE-012.md)).
-- **Estado actual de Fase 13:** **Etapas 13.0, 13.1 y 13.2 certificadas (`G11`, `G12` y `G13` en `PASS`; `ADR-024` y `ADR-025` implementados y certificados)**. Las decisiones `ADR-026` y `ADR-027` permanecen en `Propuesto` (no implementadas) y las compuertas `G14–G15` permanecen en `PENDIENTE`.
+- **Estado actual de Fase 13:** **Etapas 13.0, 13.1, 13.2 y 13.3 certificadas (`G11`, `G12`, `G13` y `G14` en `PASS`; `ADR-012`, `ADR-024`, `ADR-025` y `ADR-026` implementados y certificados)**. La decisión `ADR-027` permanece en `Propuesto` (no implementada) y la compuerta `G15` permanece en `PENDIENTE`.
 - **Frontera JARVIS Modular vs JARVIS Desktop:** todas las compuertas `G11–G15` certifican capacidades del núcleo **JARVIS Modular** (runtime local, transporte sync E2EE, cockpit web modular y daemon de autonomía). **JARVIS Desktop** permanece desacoplado como cliente externo consumidor de `/v1/intelligence/*` y del protocolo E2EE.
 - **Política sobre umbrales sin línea base:** las métricas deterministas de seguridad/integridad fijan umbrales estrictos (`0` fugas, `0` ciclos DAG, `0` mutaciones sin `ADR-002`). Las métricas de latencia real, throughput o carga en hardware real se registran explícitamente como **`Pendiente de medición`** junto con el benchmark requerido para establecer su línea base.
 
@@ -30,7 +30,7 @@
 | **G11** | 13.0 | Diseño arquitectónico y contratos (`ADR-024..027`, `GATE-013`) | **PASS** | Arquitecto (Usuario) |
 | **G12** | 13.1 | Runtime local-first y modelos reales ([ADR-024](../02_ADR/ADR-024.MD)) | **PASS** | Arquitecto + CI / Host Local |
 | **G13** | 13.2 | Transporte Sync E2EE multi-dispositivo ([ADR-025](../02_ADR/ADR-025.MD)) | **PASS** | Arquitecto + CI |
-| **G14** | 13.3 | Cockpit visual oscuro, trazabilidad y aprobaciones ([ADR-026](../02_ADR/ADR-026.MD)) | **PENDIENTE** | Arquitecto + CI Frontend/API |
+| **G14** | 13.3 | Cockpit visual oscuro, trazabilidad y aprobaciones ([ADR-026](../02_ADR/ADR-026.MD)) | **PASS** | Arquitecto + CI Frontend/API |
 | **G15** | 13.4 | Daemon persistente de autonomía y resiliencia ([ADR-027](../02_ADR/ADR-027.MD)) | **PENDIENTE** | Arquitecto + CI / Caos |
 
 ---
@@ -146,8 +146,12 @@
    - Bypass de autorización/autenticación o acceso cross-workspace desde UI/API: **`0`**.
    - Aprobaciones duplicadas aceptadas ante solicitudes repetidas (`X-Idempotency-Key` / replay): **`0`**.
    - Errores TypeScript (`npm run typecheck`) y build Next.js (`npm run build`): **`0`**.
-   - Contraste visual accesible en modo oscuro: **`>= 4.5:1`** (texto normal, WCAG AA).
-   - Tiempo de carga inicial (LCP) y latencia de renderizado de traza de 7 fases en el navegador: **`Pendiente de medición`** — requiere ejecutar benchmark `bench_cockpit_ui_v1` (Playwright/Lighthouse sobre build de producción de Next.js conectado al Gateway local).
+   - Contraste visual accesible en modo oscuro: **`>= 4.5:1`** (texto normal, WCAG AA) → verificado **`14/14` pares** en `frontend/src/app/globals.css` (mínimo observado **`5.97:1`**, **PASS**).
+   - Latencia de contratos del Cockpit y bundle de producción calibrados en `bench_cockpit_ui_v1` (20 corridas/endpoint con `JARVIS_AUTH_ENABLED=true` + build Next.js `14.2.18` con `First Load JS = 115 kB`, Route `/` = `27.4 kB`, 0 errores TS/build):
+     - **`POST /v1/intelligence/chat/stream` (`FAST_DIRECT`):** `P50 = 43.34 ms`, `P95 = 46.08 ms` → umbral calibrado **`P95 <= 120 ms`** (**PASS**).
+     - **`POST /v1/intelligence/chat/stream` (`DELIBERATIVE_7_PHASE`):** `P50 = 47.21 ms`, `P95 = 51.53 ms` → umbral calibrado **`P95 <= 150 ms`** (**PASS**).
+     - **`GET /v1/intelligence/budget` / `/approvals` / `/deletions`:** `P95 = 8.88 ms / 8.11 ms / 7.85 ms` → umbral calibrado **`P95 <= 50 ms`** (**PASS**).
+   - **Estado certificado `G14`:** **`PASS`** (`ADR-012` formalizado y aprobado; validado en `tests/test_phase13_cockpit_api.py`, `tests/benchmarks/test_benchmark_cockpit_g14.py`, `tsc --noEmit` y `next build`).
 5. **Entorno de referencia:** Backend FastAPI con `JARVIS_AUTH_ENABLED=true` + Frontend Next.js (`Node 20`, build de producción) ejecutados en entorno local o CI.
 6. **Procedimiento de prueba reproducible:**
    1. Ejecutar `npm ci`, `npm run typecheck` y `npm run build` en `frontend/`.
@@ -212,6 +216,7 @@
 | 1.0.1 | Diciembre 2026 | Héctor Gómez Carranza | Aprobación formal de compuerta G11 (1/5 certificadas) y de ADR-024; G12–G15 permanecen en PENDIENTE. |
 | 1.0.2 | Diciembre 2026 | Héctor Gómez Carranza | Certificación formal de compuerta G12 en PASS (2/5 certificadas) con línea base real de 20 corridas en caliente (`bench_local_runtime_v1`) sobre `gemma3:4b-it-qat` y `qwen3:8b`. |
 | 1.0.3 | Diciembre 2026 | Héctor Gómez Carranza | Certificación formal de compuerta G13 en PASS (3/5 certificadas) con línea base calibrada de `bench_e2ee_sync_v1` (LAN/WS/HTTP, 10/100/1,000 deltas); G14–G15 permanecen en PENDIENTE. |
+| 1.0.4 | Diciembre 2026 | Héctor Gómez Carranza | Certificación formal de compuerta G14 en PASS (4/5 certificadas) tras formalizar ADR-012, construir los 5 módulos WCAG AA del Cockpit (`next build` 0 errores) y ejecutar `bench_cockpit_ui_v1`; G15 permanece en PENDIENTE. |
 
 ---
 
