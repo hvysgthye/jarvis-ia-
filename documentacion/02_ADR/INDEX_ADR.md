@@ -72,7 +72,7 @@ ADR-023	Migraciones SQLite v1->v2 con Rollback y Replay Post-Restore de Tombston
 ADR-024	Runtime Local-First con Modelos Reales (Ollama y llama.cpp)	✅ Aprobado	Runtime e Inferencia Local (Fase 13)
 ADR-025	Transporte Sync E2EE Multi-Dispositivo	✅ Aprobado	Seguridad y Sincronización (Fase 13)
 ADR-026	Cockpit Visual Oscuro y Trazabilidad	✅ Aprobado	Interfaz y Gobernanza (Fase 13)
-ADR-027	Daemon Persistente de Autonomía	📝 Propuesto (Fase 13.0)	Autonomía y Resiliencia (Fase 13)
+ADR-027	Daemon Persistente de Autonomía	✅ Aprobado	Autonomía y Resiliencia (Fase 13)
 5. Relación entre los ADR
 
 Las decisiones actuales pueden agruparse conceptualmente de la siguiente manera:
