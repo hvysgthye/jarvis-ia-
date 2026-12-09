@@ -116,9 +116,14 @@ class ConstitutionValidator:
         if len(self._violations) == initial_violations:
             self._rules_passed += 1
 
+    _IGNORED_DIRS = frozenset(
+        {".venv", "venv", "env", ".git", "__pycache__", "node_modules", ".pytest_cache", ".ruff_cache"}
+    )
+
     def _get_all_python_files(self) -> List[str]:
         py_files = []
-        for root, _, files in os.walk(self.base_path):
+        for root, dirs, files in os.walk(self.base_path):
+            dirs[:] = [d for d in dirs if d not in self._IGNORED_DIRS]
             for file in files:
                 if file.endswith(".py"):
                     py_files.append(os.path.join(root, file))
