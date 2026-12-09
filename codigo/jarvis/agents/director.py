@@ -11,10 +11,11 @@ Responsabilidades:
 - Corte controlado ante agotamiento de presupuesto (`BudgetExhaustedError`) o fallos repetidos por rama.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+import json
 import threading
 import time
-from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
 import uuid
 
 from .budget import BudgetExhaustedError, SharedMissionBudget
@@ -22,8 +23,17 @@ from .contracts import (
     BudgetReservation,
     DirectorArbitrationDecision,
     SwarmAgentRole,
+    ToolCallProposal,
+    ToolEffectClass,
+    ToolExecutionTrace,
 )
 from .exceptions import AgentException
+from .governed_tools import (
+    ApprovalRequiredError,
+    GovernedToolRegistry,
+    compute_args_digest,
+)
+from .tool_sandbox import SandboxViolationError, sanitize_tool_value
 
 _VALID_CLAIM_TYPES: FrozenSet[str] = frozenset({"FACT", "INFERENCE", "PROPOSAL"})
 
@@ -126,6 +136,9 @@ class SwarmDirector:
         *,
         permitted_tools: Optional[Sequence[str]] = None,
         max_consecutive_failures: int = 2,
+        tool_registry: Optional[GovernedToolRegistry] = None,
+        approval_store: Optional[Any] = None,
+        trace_sink: Optional[Callable[[ToolExecutionTrace], None]] = None,
     ) -> None:
         if not isinstance(mission_id, str) or not mission_id.strip():
             raise ValueError("mission_id no puede estar vacío.")
@@ -138,10 +151,269 @@ class SwarmDirector:
             frozenset(permitted_tools) if permitted_tools is not None else None
         )
         self._max_consecutive_failures = int(max_consecutive_failures)
+        self._tool_registry = tool_registry
+        self._approval_store = approval_store
+        self._trace_sink = trace_sink
         self._lock = threading.RLock()
         self._failure_counts: Dict[str, int] = {}
         self._aborted_branches: List[str] = []
         self._branch_reservations: Dict[str, str] = {}
+        self._tool_traces: List[ToolExecutionTrace] = []
+
+    @property
+    def tool_traces(self) -> Tuple[ToolExecutionTrace, ...]:
+        with self._lock:
+            return tuple(self._tool_traces)
+
+    def _emit_tool_trace(self, trace: ToolExecutionTrace) -> ToolExecutionTrace:
+        with self._lock:
+            self._tool_traces.append(trace)
+        if self._trace_sink is not None:
+            self._trace_sink(trace)
+        return trace
+
+    def execute_governed_tool(
+        self,
+        proposal: ToolCallProposal,
+        *,
+        caller_role: SwarmAgentRole = SwarmAgentRole.DIRECTOR,
+        now: Optional[float] = None,
+    ) -> Tuple[Dict[str, Any], ToolExecutionTrace]:
+        """
+        Arbitraje exclusivo del DIRECTOR para invocar herramientas locales gobernadas (ADR-031):
+        - Verifica autoridad exclusiva del Director y estado activo de la rama.
+        - Encola de forma durable en `AutonomyDaemonStore` (`autonomy_pending_approvals`, ADR-027)
+          toda herramienta `is_mutating` sin `ToolApprovalReceipt` válido.
+        - Registra ejecuciones mutantes en `autonomy_inflight_tasks` preservando `INTERRUPTED_NEEDS_REVIEW`
+          ante interrupción inesperada.
+        - Reserva atómicamente cuota (`steps`, `tool_calls`) en `SharedMissionBudget` y aborta la rama
+          ante agotamiento o fallos repetidos.
+        - Emite y propaga `ToolExecutionTrace` sanitizado en memoria y vía `trace_sink`.
+        """
+        self.assert_director_authority(caller_role, "execute_governed_tool")
+
+        if self._tool_registry is None:
+            raise ValueError("SwarmDirector no tiene GovernedToolRegistry configurado.")
+        if proposal.mission_id != self.mission_id:
+            raise PrivilegeEscalationError(
+                f"Propuesta de misión ajena rechazada ({proposal.mission_id!r} != {self.mission_id!r})."
+            )
+        if self._permitted_tools is not None and proposal.tool_name not in self._permitted_tools:
+            raise PrivilegeEscalationError(
+                f"Herramienta '{proposal.tool_name}' fuera de permitted_tools de la misión '{self.mission_id}'.",
+                details={"tool_name": proposal.tool_name, "mission_id": self.mission_id},
+            )
+
+        t0 = time.perf_counter()
+        call_id = proposal.proposal_id or f"tc_{uuid.uuid4().hex[:12]}"
+        args_digest = compute_args_digest(proposal.tool_name, proposal.arguments)
+        sanitized_args = sanitize_tool_value(dict(proposal.arguments))
+        effect_class = self._tool_registry.classify_effect(proposal.tool_name)
+
+        with self._lock:
+            if proposal.branch_id in self._aborted_branches:
+                trace = self._emit_tool_trace(
+                    ToolExecutionTrace(
+                        tool_call_id=call_id,
+                        mission_id=self.mission_id,
+                        worker_id=proposal.worker_id,
+                        tool_name=proposal.tool_name,
+                        effect_class=effect_class,
+                        workspace_id=proposal.workspace_id,
+                        user_id=proposal.user_id,
+                        sanitized_args=sanitized_args,
+                        args_digest=args_digest,
+                        sandbox_verdict="BRANCH_ABORTED",
+                        approval_request_id=proposal.action_id,
+                        exit_status=429,
+                        duration_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+                        budget_delta_tool_calls=0,
+                        recorded_at=time.time(),
+                    )
+                )
+                raise BudgetExhaustedError(
+                    "repeated_failures",
+                    f"Rama '{proposal.branch_id}' abortada previamente.",
+                    details={"branch_id": proposal.branch_id, "trace_id": trace.tool_call_id},
+                )
+
+        # Pre-validación ADR-002 antes de crear tarea inflight para encolar en ADR-027 si falta recibo
+        if effect_class == ToolEffectClass.IS_MUTATING and self._tool_registry.get_descriptor(proposal.tool_name) is not None:
+            ok_rec, rec_reason = self._tool_registry.validate_approval_receipt(
+                receipt=proposal.approval_receipt,
+                workspace_id=proposal.workspace_id,
+                user_id=proposal.user_id,
+                action_id=proposal.action_id,
+                step_idempotency_key=proposal.step_idempotency_key,
+                args_digest=args_digest,
+                now=now,
+            )
+            if not ok_rec:
+                enqueued_req_id = proposal.action_id
+                if self._approval_store is not None and hasattr(self._approval_store, "enqueue_pending_approval"):
+                    pending_rec = self._approval_store.enqueue_pending_approval(
+                        workspace_id=proposal.workspace_id,
+                        user_id=proposal.user_id,
+                        action_id=proposal.action_id or call_id,
+                        action_name=proposal.tool_name,
+                        step_idempotency_key=proposal.step_idempotency_key or call_id,
+                        payload_summary=json.dumps(
+                            {
+                                "tool_name": proposal.tool_name,
+                                "args_digest": args_digest,
+                                "sanitized_args": sanitized_args,
+                            },
+                            sort_keys=True,
+                            ensure_ascii=False,
+                        ),
+                        now=now,
+                    )
+                    enqueued_req_id = str(getattr(pending_rec, "approval_request_id", enqueued_req_id))
+
+                self._emit_tool_trace(
+                    ToolExecutionTrace(
+                        tool_call_id=call_id,
+                        mission_id=self.mission_id,
+                        worker_id=proposal.worker_id,
+                        tool_name=proposal.tool_name,
+                        effect_class=effect_class,
+                        workspace_id=proposal.workspace_id,
+                        user_id=proposal.user_id,
+                        sanitized_args=sanitized_args,
+                        args_digest=args_digest,
+                        sandbox_verdict=f"BLOCKED_ADR002:{rec_reason}",
+                        approval_request_id=enqueued_req_id,
+                        exit_status=403,
+                        duration_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+                        budget_delta_tool_calls=0,
+                        recorded_at=time.time(),
+                    )
+                )
+                err = ApprovalRequiredError(
+                    f"Ejecución mutante '{proposal.tool_name}' bloqueada por ADR-002 ({rec_reason}).",
+                    tool_name=proposal.tool_name,
+                    workspace_id=proposal.workspace_id,
+                    user_id=proposal.user_id,
+                    step_idempotency_key=proposal.step_idempotency_key,
+                    args_digest=args_digest,
+                    reason=rec_reason,
+                )
+                err.details["approval_request_id"] = enqueued_req_id
+                raise err
+
+        inflight_id: Optional[str] = None
+        if (
+            effect_class == ToolEffectClass.IS_MUTATING
+            and self._approval_store is not None
+            and hasattr(self._approval_store, "start_inflight_task")
+        ):
+            inflight_rec = self._approval_store.start_inflight_task(
+                workspace_id=proposal.workspace_id,
+                action_id=proposal.action_id or call_id,
+                action_name=proposal.tool_name,
+                step_idempotency_key=proposal.step_idempotency_key or call_id,
+                is_mutating=True,
+                owner_id=f"director:{self.mission_id}",
+                now=now,
+            )
+            inflight_id = str(getattr(inflight_rec, "task_id", "")) or None
+
+        try:
+            payload, trace = self._tool_registry.execute_proposal(
+                proposal,
+                budget=self.budget,
+                now=now,
+            )
+        except BudgetExhaustedError as exc:
+            if inflight_id and self._approval_store is not None and hasattr(self._approval_store, "finish_inflight_task"):
+                self._approval_store.finish_inflight_task(inflight_id, status="ABORTED_BUDGET", now=now)
+            with self._lock:
+                if proposal.branch_id not in self._aborted_branches:
+                    self._aborted_branches.append(proposal.branch_id)
+            self._emit_tool_trace(
+                ToolExecutionTrace(
+                    tool_call_id=call_id,
+                    mission_id=self.mission_id,
+                    worker_id=proposal.worker_id,
+                    tool_name=proposal.tool_name,
+                    effect_class=effect_class,
+                    workspace_id=proposal.workspace_id,
+                    user_id=proposal.user_id,
+                    sanitized_args=sanitized_args,
+                    args_digest=args_digest,
+                    sandbox_verdict=f"BUDGET_EXHAUSTED:{exc.dimension}",
+                    approval_request_id=proposal.action_id,
+                    exit_status=429,
+                    duration_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+                    budget_delta_tool_calls=0,
+                    recorded_at=time.time(),
+                )
+            )
+            raise
+        except SandboxViolationError as exc:
+            if inflight_id and self._approval_store is not None and hasattr(self._approval_store, "finish_inflight_task"):
+                self._approval_store.finish_inflight_task(inflight_id, status="FAILED", now=now)
+            self.record_branch_failure(proposal.branch_id, reason=exc.verdict)
+            self._emit_tool_trace(
+                ToolExecutionTrace(
+                    tool_call_id=call_id,
+                    mission_id=self.mission_id,
+                    worker_id=proposal.worker_id,
+                    tool_name=proposal.tool_name,
+                    effect_class=effect_class,
+                    workspace_id=proposal.workspace_id,
+                    user_id=proposal.user_id,
+                    sanitized_args=sanitized_args,
+                    args_digest=args_digest,
+                    sandbox_verdict=exc.verdict,
+                    approval_request_id=proposal.action_id,
+                    exit_status=126,
+                    duration_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+                    budget_delta_tool_calls=0,
+                    recorded_at=time.time(),
+                )
+            )
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if inflight_id and self._approval_store is not None and hasattr(self._approval_store, "finish_inflight_task"):
+                status_on_err = (
+                    "INTERRUPTED_NEEDS_REVIEW" if effect_class == ToolEffectClass.IS_MUTATING else "FAILED"
+                )
+                self._approval_store.finish_inflight_task(inflight_id, status=status_on_err, now=now)
+            self.record_branch_failure(proposal.branch_id, reason=type(exc).__name__)
+            self._emit_tool_trace(
+                ToolExecutionTrace(
+                    tool_call_id=call_id,
+                    mission_id=self.mission_id,
+                    worker_id=proposal.worker_id,
+                    tool_name=proposal.tool_name,
+                    effect_class=effect_class,
+                    workspace_id=proposal.workspace_id,
+                    user_id=proposal.user_id,
+                    sanitized_args=sanitized_args,
+                    args_digest=args_digest,
+                    sandbox_verdict=(
+                        "INTERRUPTED_NEEDS_REVIEW" if effect_class == ToolEffectClass.IS_MUTATING else "EXECUTION_ERROR"
+                    ),
+                    approval_request_id=proposal.action_id,
+                    exit_status=1,
+                    duration_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+                    budget_delta_tool_calls=0,
+                    recorded_at=time.time(),
+                )
+            )
+            raise
+
+        if inflight_id and self._approval_store is not None and hasattr(self._approval_store, "finish_inflight_task"):
+            self._approval_store.finish_inflight_task(inflight_id, status="COMPLETED", now=now)
+
+        with self._lock:
+            self._failure_counts[proposal.branch_id] = 0
+
+        # Defensa en profundidad: garantiza args sanitizados al emitir la traza
+        clean_trace = replace(trace, sanitized_args=sanitized_args)
+        self._emit_tool_trace(clean_trace)
+        return payload, clean_trace
 
     @staticmethod
     def assert_director_authority(caller_role: SwarmAgentRole, action: str) -> None:

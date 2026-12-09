@@ -512,6 +512,10 @@ class MemoryGovernanceController:
                 has_vmem = self._table_exists(conn, "vector_memory")
                 has_fts = self._table_exists(conn, "vector_memory_fts")
                 has_tomb = self._table_exists(conn, "memory_tombstones")
+                has_rag_docs = self._table_exists(conn, "rag_documents")
+                has_rag_chunks = self._table_exists(conn, "rag_chunks")
+                has_rag_fts = self._table_exists(conn, "rag_chunks_fts")
+                has_rag_emb = self._table_exists(conn, "rag_embeddings")
 
                 purged_ids: List[str] = []
                 with conn:
@@ -545,6 +549,30 @@ class MemoryGovernanceController:
                                 (rec.memory_id, rec.workspace_id),
                             )
                             removed_any = removed_any or cur.rowcount > 0
+                        if has_rag_emb:
+                            cur = conn.execute(
+                                "DELETE FROM rag_embeddings WHERE document_id = ? AND workspace_id = ?",
+                                (rec.memory_id, rec.workspace_id),
+                            )
+                            removed_any = removed_any or cur.rowcount > 0
+                        if has_rag_fts:
+                            cur = conn.execute(
+                                "DELETE FROM rag_chunks_fts WHERE document_id = ? AND workspace_id = ?",
+                                (rec.memory_id, rec.workspace_id),
+                            )
+                            removed_any = removed_any or cur.rowcount > 0
+                        if has_rag_chunks:
+                            cur = conn.execute(
+                                "DELETE FROM rag_chunks WHERE document_id = ? AND workspace_id = ?",
+                                (rec.memory_id, rec.workspace_id),
+                            )
+                            removed_any = removed_any or cur.rowcount > 0
+                        if has_rag_docs:
+                            cur = conn.execute(
+                                "DELETE FROM rag_documents WHERE document_id = ? AND workspace_id = ?",
+                                (rec.memory_id, rec.workspace_id),
+                            )
+                            removed_any = removed_any or cur.rowcount > 0
                         if has_tomb:
                             conn.execute(
                                 """
@@ -566,6 +594,10 @@ class MemoryGovernanceController:
                     if has_fts:
                         conn.execute(
                             "INSERT INTO vector_memory_fts(vector_memory_fts) VALUES('rebuild')"
+                        )
+                    if has_rag_fts:
+                        conn.execute(
+                            "INSERT INTO rag_chunks_fts(rag_chunks_fts) VALUES('rebuild')"
                         )
 
                 conn.execute("VACUUM")

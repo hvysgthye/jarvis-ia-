@@ -169,14 +169,101 @@ _V3_CHECKSUM = hashlib.sha256(
     (_V3_OUTBOX_DDL + "\n" + "\n".join(f"{c}:{t}" for c, t in _V3_HLC_COLUMNS)).encode("utf-8")
 ).hexdigest()
 
+_V4_DDL_STATEMENTS: Tuple[Tuple[str, str], ...] = (
+    (
+        "rag_documents",
+        """
+        CREATE TABLE IF NOT EXISTS rag_documents (
+            document_id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            relative_path TEXT NOT NULL,
+            doc_format TEXT NOT NULL,
+            doc_sha256 TEXT NOT NULL,
+            chunker_version TEXT NOT NULL,
+            privacy_classification TEXT NOT NULL DEFAULT 'PRIVATE',
+            dek_epoch INTEGER NOT NULL DEFAULT 1,
+            chunk_count INTEGER NOT NULL DEFAULT 0,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        )
+        """,
+    ),
+    (
+        "rag_chunks",
+        """
+        CREATE TABLE IF NOT EXISTS rag_chunks (
+            chunk_id TEXT PRIMARY KEY,
+            source_id TEXT NOT NULL UNIQUE,
+            document_id TEXT NOT NULL,
+            workspace_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            chunk_index INTEGER NOT NULL,
+            chunk_sha256 TEXT NOT NULL,
+            page_start INTEGER,
+            page_end INTEGER,
+            line_start INTEGER NOT NULL,
+            line_end INTEGER NOT NULL,
+            heading_path TEXT NOT NULL DEFAULT '',
+            content TEXT NOT NULL,
+            untrusted_flagged INTEGER NOT NULL DEFAULT 0,
+            injection_signals TEXT NOT NULL DEFAULT '[]',
+            created_at REAL NOT NULL
+        )
+        """,
+    ),
+    (
+        "rag_chunks_fts",
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS rag_chunks_fts USING fts5(
+            source_id UNINDEXED,
+            document_id UNINDEXED,
+            workspace_id UNINDEXED,
+            user_id UNINDEXED,
+            content
+        )
+        """,
+    ),
+    (
+        "rag_embeddings",
+        """
+        CREATE TABLE IF NOT EXISTS rag_embeddings (
+            chunk_id TEXT PRIMARY KEY,
+            source_id TEXT NOT NULL,
+            document_id TEXT NOT NULL,
+            workspace_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            dimensions INTEGER NOT NULL,
+            vector_json TEXT NOT NULL,
+            created_at REAL NOT NULL
+        )
+        """,
+    ),
+)
+
+_V4_INDEX_STATEMENTS: Tuple[str, ...] = (
+    "CREATE INDEX IF NOT EXISTS idx_rag_docs_ws_user ON rag_documents(workspace_id, user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_rag_docs_ws_user_sha ON rag_documents(workspace_id, user_id, doc_sha256)",
+    "CREATE INDEX IF NOT EXISTS idx_rag_chunks_ws_user_doc ON rag_chunks(workspace_id, user_id, document_id)",
+    "CREATE INDEX IF NOT EXISTS idx_rag_chunks_ws_user_source ON rag_chunks(workspace_id, user_id, source_id)",
+    "CREATE INDEX IF NOT EXISTS idx_rag_emb_ws_user_doc ON rag_embeddings(workspace_id, user_id, document_id)",
+)
+
+_V4_CHECKSUM = hashlib.sha256(
+    "\n".join(stmt for _, stmt in _V4_DDL_STATEMENTS).encode("utf-8")
+).hexdigest()
+
 
 class MemorySchemaMigrator:
-    """Migrador determinista SQLite v1 -> v2 -> v3 con backup previo, integrity_check y rollback."""
+    """Migrador determinista SQLite v1 -> v2 -> v3 -> v4 con backup previo, integrity_check y rollback."""
 
     TARGET_VERSION: int = 2
     V3_VERSION: int = 3
+    V4_VERSION: int = 4
     PHASE12_TABLES: Tuple[str, ...] = tuple(name for name, _ in _V2_DDL_STATEMENTS)
     PHASE13_TABLES: Tuple[str, ...] = ("sync_outbox_queue",)
+    PHASE14_RAG_TABLES: Tuple[str, ...] = tuple(name for name, _ in _V4_DDL_STATEMENTS)
     HLC_TARGET_TABLES: Tuple[str, ...] = ("memory_record_keys", "memory_tombstones")
 
     def __init__(self, db_path: str, backup_dir: Optional[str] = None):
@@ -338,6 +425,102 @@ class MemorySchemaMigrator:
             rolled_back = self.rollback_to_backup(backup_path)
             raise MigrationError(
                 f"Migration v{current_ver} -> v{self.V3_VERSION} failed and rolled back: {exc}",
+                backup_path=backup_path,
+                rolled_back=rolled_back,
+            ) from exc
+
+    def _has_all_v4_tables(self) -> bool:
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
+        try:
+            existing_tables = {
+                row[0]
+                for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            return all(tbl in existing_tables for tbl in self.PHASE14_RAG_TABLES)
+        finally:
+            conn.close()
+
+    def migrate_v3_to_v4(
+        self,
+        *,
+        inject_failure_hook: Optional[Callable[[sqlite3.Connection], None]] = None,
+    ) -> MigrationReport:
+        """Ejecuta migración idempotente v3 -> v4 (tablas RAG particionadas + FTS5) con backup y rollback."""
+        if not os.path.exists(self.db_path):
+            raise FileNotFoundError(f"SQLite database not found: {self.db_path}")
+
+        current_ver = self.get_current_version()
+        if current_ver < self.V3_VERSION:
+            self.migrate_v2_to_v3()
+            current_ver = self.get_current_version()
+
+        if current_ver >= self.V4_VERSION and self._has_all_v4_tables():
+            if not self.verify_integrity(self.db_path):
+                raise MigrationError("Database failed PRAGMA integrity_check on v4 verification.")
+            return MigrationReport(
+                db_path=self.db_path,
+                from_version=current_ver,
+                to_version=self.V4_VERSION,
+                backup_path=None,
+                applied_tables=(),
+                integrity_ok=True,
+                already_applied=True,
+            )
+
+        backup_path = self.create_backup()
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = sqlite3.connect(self.db_path, timeout=10.0)
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA secure_delete = ON")
+
+            with conn:
+                for _, ddl in _V4_DDL_STATEMENTS:
+                    conn.execute(ddl)
+                for idx_ddl in _V4_INDEX_STATEMENTS:
+                    conn.execute(idx_ddl)
+
+                if inject_failure_hook is not None:
+                    inject_failure_hook(conn)
+
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO memory_schema_migrations
+                        (version, applied_at, checksum, status)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (self.V4_VERSION, time.time(), _V4_CHECKSUM, "APPLIED"),
+                )
+                conn.execute(f"PRAGMA user_version = {self.V4_VERSION}")
+
+            conn.close()
+            conn = None
+
+            if not self.verify_integrity(self.db_path):
+                raise RuntimeError("PRAGMA integrity_check failed after v3 -> v4 migration.")
+
+            return MigrationReport(
+                db_path=self.db_path,
+                from_version=current_ver,
+                to_version=self.V4_VERSION,
+                backup_path=backup_path,
+                applied_tables=self.PHASE14_RAG_TABLES,
+                integrity_ok=True,
+                already_applied=False,
+            )
+        except Exception as exc:
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+            rolled_back = self.rollback_to_backup(backup_path)
+            raise MigrationError(
+                f"Migration v{current_ver} -> v{self.V4_VERSION} failed and rolled back: {exc}",
                 backup_path=backup_path,
                 rolled_back=rolled_back,
             ) from exc
