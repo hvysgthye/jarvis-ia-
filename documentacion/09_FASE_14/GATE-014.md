@@ -2,8 +2,8 @@
 
 **Código:** GATE-014  
 **Nombre:** Matriz Oficial de Compuertas G16–G20 (Fase 14)  
-**Versión:** 1.0.0  
-**Estado:** Propuesto — Pendiente de Revisión Arquitectónica (0/5 certificadas)  
+**Versión:** 1.0.1  
+**Estado:** En Curso — G16 Aprobada (1/5 certificadas)  
 **Clasificación:** Contrato de Gobernanza y Certificación  
 **Ubicación:** `documentacion/09_FASE_14/`  
 **Última actualización:** Diciembre 2026
@@ -17,7 +17,7 @@
 # 1. Contexto, Alcance y Separación de Productos
 
 - **Base certificada previa:** Fase 13 (`v0.13.0-phase13-certified`, commit `325eea3`, `G11–G15` en `PASS` según [GATE-013.md](../09_FASE_13/GATE-013.md) y [RESUMEN_CERTIFICACION_FASE_13.md](../09_FASE_13/RESUMEN_CERTIFICACION_FASE_13.md)).
-- **Estado actual de Fase 14:** **Etapa 14.0 — Propuesto y pendiente de revisión arquitectónica (`0/5` compuertas `G16–G20` certificadas; `ADR-028`, `ADR-029`, `ADR-030` y `ADR-031` en estado `Propuesto` y NO implementados)**.
+- **Estado actual de Fase 14:** **Etapa 14.2 en curso — Compuerta `G16` en estado `PASS` (`1/5` compuertas `G16–G20` certificadas); `ADR-029` en estado `Aprobado`; `ADR-028`, `ADR-030` y `ADR-031` permanecen en estado `Propuesto` y `G17–G20` permanecen en `PENDIENTE`**.
 - **Frontera JARVIS Modular vs JARVIS Desktop:** las compuertas `G17` (voz local offline), `G18` (RAG local verificable) y `G20` (swarm con herramientas locales gobernadas) certifican extensiones del núcleo **JARVIS Modular** reutilizando los contratos certificados de Fases 12–13 (`ADR-002`, `ADR-012`, `ADR-016`, `ADR-018..027`). La compuerta `G19` certifica **JARVIS Desktop** estrictamente como cliente desacoplado consumidor de `/v1/intelligence/*` y `/v1/sync/*`, con prohibición absoluta de acceso directo a SQLite o duplicación del núcleo.
 - **Política sobre umbrales sin línea base:** las métricas deterministas de seguridad, privacidad e integridad fijan umbrales estrictos (`0` fugas `LOCAL_ONLY`, `0` accesos directos a SQLite desde Desktop, `0` mutaciones sin `ADR-002`, `DeletedLeakRate == 0.00`, `0` ciclos DAG Tarjan SCC). Toda cifra dependiente de hardware o benchmark real se declara explícitamente **`Pendiente de medición`** junto con el benchmark requerido para establecer su línea base.
 
@@ -27,7 +27,7 @@
 
 | Compuerta | Etapa | Dominio / ADR Asociado | Estado Actual | Aprobador |
 | :--- | :---: | :--- | :---: | :--- |
-| **G16** | 14.0 | Diseño arquitectónico y contratos (`ADR-028..031`, `GATE-014`) | **PENDIENTE** | Arquitecto (Usuario) |
+| **G16** | 14.0 | Diseño arquitectónico y contratos (`ADR-028..031`, `GATE-014`) | **PASS** | Arquitecto (Usuario) |
 | **G17** | 14.1 | Pipeline local de voz continua offline y *barge-in* ([ADR-028](../02_ADR/ADR-028.MD)) | **PENDIENTE** | Arquitecto + CI / Host Local |
 | **G18** | 14.2 | Ingestión documental local, RAG verificable (`FACT` + `source_id`) y borrado `ADR-016` ([ADR-029](../02_ADR/ADR-029.MD)) | **PENDIENTE** | Arquitecto + CI |
 | **G19** | 14.3 | Cliente desacoplado JARVIS Desktop sin acceso SQLite ni bypass ([ADR-030](../02_ADR/ADR-030.MD)) | **PENDIENTE** | Arquitecto + CI Desktop/API |
@@ -218,6 +218,7 @@
 | Versión | Fecha | Autor | Descripción |
 | :--- | :--- | :--- | :--- |
 | 1.0.0 | Diciembre 2026 | Héctor Gómez Carranza | Definición inicial de la matriz de compuertas G16–G20 para Fase 14.0 (`ADR-028..031` propuestos; pendiente de revisión arquitectónica; 0/5 certificadas). |
+| 1.0.1 | Diciembre 2026 | Héctor Gómez Carranza | Aprobación formal de compuerta G16 (1/5 certificadas) y de ADR-029 para iniciar Etapa 14.2; ADR-028, ADR-030 y ADR-031 se mantienen en Propuesto y G17–G20 en PENDIENTE. |
 
 ---
 
