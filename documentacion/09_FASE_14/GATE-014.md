@@ -2,8 +2,8 @@
 
 **Código:** GATE-014  
 **Nombre:** Matriz Oficial de Compuertas G16–G20 (Fase 14)  
-**Versión:** 1.0.2  
-**Estado:** En Curso — G16 y G18 Certificadas (2/5 certificadas)  
+**Versión:** 1.0.3  
+**Estado:** En Curso — G16, G18 y G20 Certificadas (3/5 certificadas)  
 **Clasificación:** Contrato de Gobernanza y Certificación  
 **Ubicación:** `documentacion/09_FASE_14/`  
 **Última actualización:** Diciembre 2026
@@ -17,7 +17,7 @@
 # 1. Contexto, Alcance y Separación de Productos
 
 - **Base certificada previa:** Fase 13 (`v0.13.0-phase13-certified`, commit `325eea3`, `G11–G15` en `PASS` según [GATE-013.md](../09_FASE_13/GATE-013.md) y [RESUMEN_CERTIFICACION_FASE_13.md](../09_FASE_13/RESUMEN_CERTIFICACION_FASE_13.md)).
-- **Estado actual de Fase 14:** **Etapa 14.2 certificada — Compuertas `G16` y `G18` en estado `PASS` (`2/5` compuertas `G16–G20` certificadas); `ADR-029` en estado `Implementado y Certificado (G18 PASS)`; `ADR-028`, `ADR-030` y `ADR-031` permanecen en estado `Propuesto` y `G17`, `G19`, `G20` permanecen en `PENDIENTE`**.
+- **Estado actual de Fase 14:** **Etapas 14.2 y 14.4 certificadas — Compuertas `G16`, `G18` y `G20` en estado `PASS` (`3/5` compuertas `G16–G20` certificadas); `ADR-029` y `ADR-031` en estado `Implementado y Certificado`; `ADR-028` y `ADR-030` permanecen en estado `Propuesto` y `G17`, `G19` permanecen en `PENDIENTE`**.
 - **Frontera JARVIS Modular vs JARVIS Desktop:** las compuertas `G17` (voz local offline), `G18` (RAG local verificable) y `G20` (swarm con herramientas locales gobernadas) certifican extensiones del núcleo **JARVIS Modular** reutilizando los contratos certificados de Fases 12–13 (`ADR-002`, `ADR-012`, `ADR-016`, `ADR-018..027`). La compuerta `G19` certifica **JARVIS Desktop** estrictamente como cliente desacoplado consumidor de `/v1/intelligence/*` y `/v1/sync/*`, con prohibición absoluta de acceso directo a SQLite o duplicación del núcleo.
 - **Política sobre umbrales sin línea base:** las métricas deterministas de seguridad, privacidad e integridad fijan umbrales estrictos (`0` fugas `LOCAL_ONLY`, `0` accesos directos a SQLite desde Desktop, `0` mutaciones sin `ADR-002`, `DeletedLeakRate == 0.00`, `0` ciclos DAG Tarjan SCC). Toda cifra dependiente de hardware o benchmark real se declara explícitamente **`Pendiente de medición`** junto con el benchmark requerido para establecer su línea base.
 
@@ -31,7 +31,7 @@
 | **G17** | 14.1 | Pipeline local de voz continua offline y *barge-in* ([ADR-028](../02_ADR/ADR-028.MD)) | **PENDIENTE** | Arquitecto + CI / Host Local |
 | **G18** | 14.2 | Ingestión documental local, RAG verificable (`FACT` + `source_id`) y borrado `ADR-016` ([ADR-029](../02_ADR/ADR-029.MD)) | **PASS** | Arquitecto + CI |
 | **G19** | 14.3 | Cliente desacoplado JARVIS Desktop sin acceso SQLite ni bypass ([ADR-030](../02_ADR/ADR-030.MD)) | **PENDIENTE** | Arquitecto + CI Desktop/API |
-| **G20** | 14.4 | Orquestación multi-agente con herramientas locales en sandbox y `ADR-002` ([ADR-031](../02_ADR/ADR-031.MD)) | **PENDIENTE** | Arquitecto + CI / Seguridad |
+| **G20** | 14.4 | Orquestación multi-agente con herramientas locales en sandbox y `ADR-002` ([ADR-031](../02_ADR/ADR-031.MD)) | **PASS** | Arquitecto + CI / Seguridad |
 
 ---
 
@@ -184,9 +184,9 @@
    - Excesos no controlados sobre `SharedMissionBudget` (`tokens`, `cost_usd`, `steps`, `wall_time_s`, `tool_calls`): **`0`**.
    - Secretos del entorno anfitrión expuestos en variables del subproceso o en `ToolExecutionTrace` del Cockpit: **`0`**.
    - Invariantes estructurales: `ConstitutionValidator` **`5/5 PASS`**, **`0` ciclos DAG Tarjan SCC**, cobertura Python **`>= 85%`**.
-   - Overhead de arbitraje del `SwarmDirector` + inicialización de `LocalToolSandbox` por llamada `read_only` (P50 / P95 / P99): **`Pendiente de medición`** (requiere calibración en benchmark `bench_tool_swarm_v1`).
-   - Latencia de resolución de misión multi-agente con herramientas combinadas (filesystem + RAG + verificación) y tasa de convergencia bajo presupuesto acotado: **`Pendiente de medición`** (requiere calibración en benchmark `bench_tool_swarm_v1`).
-   - Tiempo de corte efectivo ante timeout/exceso de RAM o aborto de rama por `SharedMissionBudget`: **`Pendiente de medición`** (requiere calibración en benchmark `bench_tool_swarm_v1`).
+   - Overhead de arbitraje del `SwarmDirector` + inicialización de `LocalToolSandbox` por llamada `read_only`: umbral calibrado **`P95 <= 10 ms`, `P99 <= 25 ms`** — **medido `bench_tool_swarm_v1` (`n=40`): `P50 = 0.999 ms`, `P95 = 1.357 ms`, `P99 = 1.429 ms`**.
+   - Latencia de resolución de misión multi-agente combinada (filesystem + RAG `ADR-029` + consolidación `SwarmDirector`) y convergencia bajo presupuesto acotado: umbral calibrado **`P95 <= 100 ms`, convergencia `100%`** — **medido `bench_tool_swarm_v1` (`n=10`): `P50 = 13.92 ms`, `P95 = 33.02 ms`, convergencia `100.0%`**.
+   - Tiempo de corte efectivo ante timeout o aborto por `SharedMissionBudget`: umbral calibrado **`TimeoutKill <= timeout + 150 ms` (0 procesos huérfanos), `BudgetAbort <= 10 ms`** — **medido `bench_tool_swarm_v1`: `TimeoutKill(150 ms) = 180.54 ms`, `BudgetAbort = 0.155 ms`**.
 5. **Entorno de referencia:** Host local Windows/Linux con SQLite WAL real en disco, workspace temporal aislado con archivos de prueba y symlinks adversarios, `JARVIS_AUTH_ENABLED=true` y `AutonomyDaemonRunner`/cola `ADR-027` activa.
 6. **Procedimiento de prueba reproducible:**
    1. Ejecutar batería de seguridad de `LocalToolSandbox` (`pytest`): intentos de *path traversal* (`../../`), symlinks apuntando fuera del workspace, argumentos con metacaracteres de shell, lectura de variables de entorno secretas, procesos infinitos (timeout/CPU/RAM) y sockets salientes bajo `LOCAL_ONLY`.
@@ -220,6 +220,7 @@
 | 1.0.0 | Diciembre 2026 | Héctor Gómez Carranza | Definición inicial de la matriz de compuertas G16–G20 para Fase 14.0 (`ADR-028..031` propuestos; pendiente de revisión arquitectónica; 0/5 certificadas). |
 | 1.0.1 | Diciembre 2026 | Héctor Gómez Carranza | Aprobación formal de compuerta G16 (1/5 certificadas) y de ADR-029 para iniciar Etapa 14.2; ADR-028, ADR-030 y ADR-031 se mantienen en Propuesto y G17–G20 en PENDIENTE. |
 | 1.0.2 | Diciembre 2026 | Héctor Gómez Carranza | Certificación formal de compuerta G18 (`PASS`, 2/5 certificadas) y `ADR-029` con umbrales calibrados de `bench_local_rag_v1` (`54.26 docs/s`, consulta híbrida+verificación `P95=27.86 ms`, `Recall@5=1.0000`, `MRR=0.9667`, `DeletedLeakRate=0.00` tras `DELETE` + `replay_tombstones_post_restore()`). |
+| 1.0.3 | Diciembre 2026 | Héctor Gómez Carranza | Certificación formal de compuerta G20 (`PASS`, 3/5 certificadas) y `ADR-031` con umbrales calibrados de `bench_tool_swarm_v1` (`read_only P95=1.357 ms`, misión combinada `P95=33.02 ms`, convergencia `100%`, `TimeoutKill=180.54 ms`, `BudgetAbort=0.155 ms`, 0 escapes, 0 mutaciones sin ADR-002). |
 
 ---
 

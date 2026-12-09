@@ -3104,3 +3104,55 @@ def intelligence_delete_document(
     with _rag_delete_lock:
         _rag_delete_idempotency[idem_scope] = (document_id, response_body)
     return response_body
+
+
+@app.get("/v1/intelligence/tools/traces")
+def intelligence_list_tool_traces(
+    mission_id: Optional[str] = Query(default=None, max_length=128),
+    limit: int = Query(default=100, ge=1, le=500),
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+    cockpit: CockpitTelemetryService = Depends(get_cockpit_service),
+):
+    """Lista trazas `ToolExecutionTrace` sanitizadas aisladas por `(workspace_id, user_id)` (ADR-031 / ADR-012)."""
+    ws_id, uid, _actor = _authorize_cockpit_request(
+        x_workspace_id=x_workspace_id,
+        x_user_id=x_user_id,
+        authorization=authorization,
+        required_permission="read",
+        container=container,
+        rate_bucket="tools_traces",
+    )
+    traces = cockpit.list_tool_traces(
+        workspace_id=ws_id,
+        user_id=uid,
+        mission_id=mission_id,
+        limit=limit,
+    )
+    return {
+        "workspace_id": ws_id,
+        "user_id": uid,
+        "traces": [
+            {
+                "tool_call_id": t.tool_call_id,
+                "mission_id": t.mission_id,
+                "worker_id": t.worker_id,
+                "tool_name": t.tool_name,
+                "effect_class": t.effect_class.value,
+                "workspace_id": t.workspace_id,
+                "user_id": t.user_id,
+                "sanitized_args": dict(t.sanitized_args),
+                "args_digest": t.args_digest,
+                "sandbox_verdict": t.sandbox_verdict,
+                "approval_request_id": t.approval_request_id,
+                "exit_status": t.exit_status,
+                "duration_ms": t.duration_ms,
+                "budget_delta_tool_calls": t.budget_delta_tool_calls,
+                "source_ids": list(t.source_ids),
+                "recorded_at": t.recorded_at,
+            }
+            for t in traces
+        ],
+    }

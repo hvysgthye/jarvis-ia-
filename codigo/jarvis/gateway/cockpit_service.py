@@ -17,7 +17,7 @@ import time
 from typing import Dict, List, Optional, Sequence, Tuple
 import uuid
 
-from jarvis.agents.contracts import BudgetSnapshot
+from jarvis.agents.contracts import BudgetSnapshot, ToolExecutionTrace
 from jarvis.gateway.intelligence_gateway import sanitize_secrets
 from jarvis.memory.contracts import DeletionVerificationReport
 
@@ -146,6 +146,8 @@ class CockpitTelemetryService:
         self._idempotency_index: Dict[Tuple[str, str, str], ApprovalAuditRecord] = {}
         # Registro auditable append-only de pruebas de borrado (solo metadatos, 0 contenido)
         self._deletion_audit_log: List[DeletionAuditEntry] = []
+        # Registro auditable append-only de trazas de herramientas gobernadas (ADR-031)
+        self._tool_trace_log: List[ToolExecutionTrace] = []
 
     def record_budget_snapshot(
         self,
@@ -405,6 +407,68 @@ class CockpitTelemetryService:
             ]
         items.sort(key=lambda d: (d.deleted_at, d.audit_id), reverse=True)
         return tuple(items)
+
+    @staticmethod
+    def _sanitize_nested(val: object) -> object:
+        if isinstance(val, str):
+            return sanitize_secrets(val)
+        if isinstance(val, dict):
+            return {str(k): CockpitTelemetryService._sanitize_nested(v) for k, v in val.items()}
+        if isinstance(val, (list, tuple)):
+            return [CockpitTelemetryService._sanitize_nested(item) for item in val]
+        return val
+
+    def record_tool_trace(self, trace: ToolExecutionTrace) -> ToolExecutionTrace:
+        """Registra una traza inmutable `ToolExecutionTrace` sanitizando secretos (ADR-031 / ADR-026)."""
+        ws = _require_non_empty(trace.workspace_id, "workspace_id")
+        uid = _require_non_empty(trace.user_id, "user_id")
+        clean_args = self._sanitize_nested(dict(trace.sanitized_args))
+        clean_trace = ToolExecutionTrace(
+            tool_call_id=_require_non_empty(trace.tool_call_id, "tool_call_id"),
+            mission_id=_require_non_empty(trace.mission_id, "mission_id"),
+            worker_id=_require_non_empty(trace.worker_id, "worker_id"),
+            tool_name=_require_non_empty(trace.tool_name, "tool_name"),
+            effect_class=trace.effect_class,
+            workspace_id=ws,
+            user_id=uid,
+            sanitized_args=clean_args if isinstance(clean_args, dict) else {},
+            args_digest=str(trace.args_digest),
+            sandbox_verdict=sanitize_secrets(str(trace.sandbox_verdict)),
+            approval_request_id=(
+                sanitize_secrets(str(trace.approval_request_id))
+                if trace.approval_request_id is not None
+                else None
+            ),
+            exit_status=int(trace.exit_status),
+            duration_ms=float(trace.duration_ms),
+            budget_delta_tool_calls=int(trace.budget_delta_tool_calls),
+            source_ids=tuple(str(s) for s in trace.source_ids),
+            recorded_at=float(trace.recorded_at) if trace.recorded_at else time.time(),
+        )
+        with self._lock:
+            self._tool_trace_log.append(clean_trace)
+        return clean_trace
+
+    def list_tool_traces(
+        self,
+        *,
+        workspace_id: str,
+        user_id: str,
+        mission_id: Optional[str] = None,
+        limit: int = 100,
+    ) -> Tuple[ToolExecutionTrace, ...]:
+        ws = _require_non_empty(workspace_id, "workspace_id")
+        uid = _require_non_empty(user_id, "user_id")
+        with self._lock:
+            items = [
+                t
+                for t in self._tool_trace_log
+                if t.workspace_id == ws
+                and t.user_id == uid
+                and (mission_id is None or t.mission_id == mission_id)
+            ]
+        items.sort(key=lambda t: (t.recorded_at, t.tool_call_id), reverse=True)
+        return tuple(items[: max(1, int(limit))])
 
 
 __all__ = [
