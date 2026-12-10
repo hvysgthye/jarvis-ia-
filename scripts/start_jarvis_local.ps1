@@ -543,6 +543,21 @@ if ($GatewayListening) {
 if ($CockpitListening) {
     Write-Host "[LOCAL] Next.js Cockpit already listening on ${LoopbackHost}:${CockpitPort}; skipping launch."
 } else {
+    if ($StandaloneExists) {
+        $StaticSrc = Join-Path $NextBuildDir "static"
+        $StaticDst = Join-Path $StandaloneDir ".next\static"
+        if (Test-Path $StaticSrc) {
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $StaticDst) | Out-Null
+            Copy-Item -Path $StaticSrc -Destination $StaticDst -Recurse -Force
+            Write-Host "[LOCAL] Synced Next.js static assets -> $StaticDst"
+        }
+        $PublicSrc = Join-Path $FrontendDir "public"
+        $PublicDst = Join-Path $StandaloneDir "public"
+        if (Test-Path $PublicSrc) {
+            Copy-Item -Path $PublicSrc -Destination $PublicDst -Recurse -Force
+            Write-Host "[LOCAL] Synced Next.js public assets -> $PublicDst"
+        }
+    }
     Write-Host "[LOCAL] Starting Next.js Cockpit on ${LoopbackHost}:${CockpitPort}..."
     $uiProc = Start-ManagedService `
         -Name "nextjs-cockpit" `
