@@ -37,7 +37,10 @@ $FrontendDir = Join-Path $RepoRoot "frontend"
 $NextCmdBin = Join-Path $FrontendDir "node_modules\.bin\next.cmd"
 $NextDistBin = Join-Path $FrontendDir "node_modules\next\dist\bin\next"
 $NextBuildDir = Join-Path $FrontendDir ".next"
+$StandaloneDir = Join-Path $NextBuildDir "standalone"
+$StandaloneServer = Join-Path $StandaloneDir "server.js"
 
+$LiveDataDir = Join-Path $env:TEMP "jarvis_live_data"
 $LogsDir = Join-Path $env:TEMP "jarvis_logs"
 $PidsFile = Join-Path $env:TEMP "jarvis_local_pids.json"
 
@@ -239,7 +242,7 @@ function Test-ProcessMatchesService {
             return (($pname -like "python*") -and ($cmd -like "*uvicorn*" -or $cmd -like "*jarvis.gateway.api*" -or $cmd -like "*jarvis*"))
         }
         "nextjs-cockpit" {
-            return (($pname -eq "node") -and ($cmd -like "*next*" -or $cmd -like "*frontend*"))
+            return (($pname -eq "node") -and ($cmd -like "*next*" -or $cmd -like "*frontend*" -or $cmd -like "*server.js*"))
         }
         default {
             return ($pname -like "ollama*" -or $pname -like "python*" -or $pname -eq "node")
@@ -372,6 +375,7 @@ $OllamaExe = Resolve-OllamaExe
 $NextCmdExists = Test-Path $NextCmdBin
 $NextDistExists = Test-Path $NextDistBin
 $NextBuildExists = Test-Path $NextBuildDir
+$StandaloneExists = Test-Path $StandaloneServer
 $CodigoExists = Test-Path $CodigoDir
 
 $ExistingPyPath = [Environment]::GetEnvironmentVariable("PYTHONPATH", "Process")
@@ -391,22 +395,41 @@ $OllamaEnv = @{
     OLLAMA_KEEP_ALIVE        = "30s"
 }
 
+$EffectiveAuthEnabled = if (Test-Path "Env:JARVIS_AUTH_ENABLED") {
+    [Environment]::GetEnvironmentVariable("JARVIS_AUTH_ENABLED", "Process")
+} else {
+    "false"
+}
+
 $GatewayEnv = @{
     PYTHONPATH              = $EffectivePyPath
     PYTHONDONTWRITEBYTECODE = "1"
     JARVIS_WORKSPACE_ID     = $WorkspaceId
+    JARVIS_LLM_PROVIDER     = "ollama"
     OLLAMA_HOST             = "${LoopbackHost}:${OllamaPort}"
+    OLLAMA_BASE_URL         = "http://${LoopbackHost}:${OllamaPort}"
+    OLLAMA_MODEL            = "gemma3:4b-it-qat"
+    JARVIS_AUTH_ENABLED     = $EffectiveAuthEnabled
+    JARVIS_DATA_DIR         = $LiveDataDir
+    JARVIS_RAG_DB_PATH      = (Join-Path $LiveDataDir "rag_local.db")
 }
 
 $CockpitEnv = @{
     NEXT_TELEMETRY_DISABLED = "1"
     NEXT_PUBLIC_API_URL     = "http://${LoopbackHost}:${GatewayPort}"
     JARVIS_WORKSPACE_ID     = $WorkspaceId
+    PORT                    = "$CockpitPort"
+    HOSTNAME                = $LoopbackHost
 }
 
 $OllamaArgs = @("serve")
-$GatewayArgs = @("-m", "uvicorn", "jarvis.gateway.api:app", "--host", $LoopbackHost, "--port", "$GatewayPort")
-$CockpitArgs = @($NextDistBin, "start", "-H", $LoopbackHost, "-p", "$CockpitPort")
+$GatewayArgs = @("-m", "uvicorn", "jarvis.bootstrap:create_api_app", "--factory", "--host", $LoopbackHost, "--port", "$GatewayPort")
+$CockpitWorkDir = if ($StandaloneExists) { $StandaloneDir } else { $FrontendDir }
+$CockpitArgs = if ($StandaloneExists) {
+    @("server.js")
+} else {
+    @($NextDistBin, "start", "-H", $LoopbackHost, "-p", "$CockpitPort")
+}
 
 if ($DryRun) {
     Write-Host "=== JARVIS Modular Local Launcher (DryRun) ==="
@@ -438,15 +461,20 @@ if ($DryRun) {
     Write-Host "  Healthcheck : GET $OllamaHealthUrl (timeout=${HealthTimeoutSeconds}s)"
     Write-Host ""
     Write-Host "[2/3] fastapi-gateway"
-    Write-Host "  Command     : `"$PythonExe`" -m uvicorn jarvis.gateway.api:app --host $LoopbackHost --port $GatewayPort"
+    Write-Host "  Command     : `"$PythonExe`" -m uvicorn jarvis.bootstrap:create_api_app --factory --host $LoopbackHost --port $GatewayPort"
     Write-Host "  WorkDir     : $RepoRoot"
-    Write-Host "  Env         : PYTHONPATH=codigo ($EffectivePyPath); PYTHONDONTWRITEBYTECODE=1; JARVIS_WORKSPACE_ID=$WorkspaceId; OLLAMA_HOST=$($GatewayEnv['OLLAMA_HOST'])"
+    Write-Host "  Env         : PYTHONPATH=codigo ($EffectivePyPath); PYTHONDONTWRITEBYTECODE=1; JARVIS_WORKSPACE_ID=$WorkspaceId; JARVIS_LLM_PROVIDER=$($GatewayEnv['JARVIS_LLM_PROVIDER']); OLLAMA_MODEL=$($GatewayEnv['OLLAMA_MODEL']); OLLAMA_BASE_URL=$($GatewayEnv['OLLAMA_BASE_URL'])"
     Write-Host "  Healthcheck : GET $GatewayHealthUrl (timeout=${HealthTimeoutSeconds}s)"
     Write-Host ""
+    $CockpitCmdPreview = if ($StandaloneExists) {
+        "`"$NodeExe`" `"$StandaloneServer`""
+    } else {
+        "`"$NodeExe`" `"$NextDistBin`" start -H $LoopbackHost -p $CockpitPort"
+    }
     Write-Host "[3/3] nextjs-cockpit"
-    Write-Host "  Command     : `"$NodeExe`" `"$NextDistBin`" start -H $LoopbackHost -p $CockpitPort"
-    Write-Host "  WorkDir     : $FrontendDir"
-    Write-Host "  Env         : NEXT_TELEMETRY_DISABLED=1; NEXT_PUBLIC_API_URL=$($CockpitEnv['NEXT_PUBLIC_API_URL']); JARVIS_WORKSPACE_ID=$WorkspaceId"
+    Write-Host "  Command     : $CockpitCmdPreview"
+    Write-Host "  WorkDir     : $CockpitWorkDir"
+    Write-Host "  Env         : PORT=$CockpitPort; HOSTNAME=$LoopbackHost; NEXT_TELEMETRY_DISABLED=1; NEXT_PUBLIC_API_URL=$($CockpitEnv['NEXT_PUBLIC_API_URL']); JARVIS_WORKSPACE_ID=$WorkspaceId"
     Write-Host "  Healthcheck : GET $CockpitHealthUrl (timeout=${HealthTimeoutSeconds}s)"
     Write-Host ""
     Write-Host "DryRun completed: 0 processes started, 0 processes stopped, 0 repo files modified."
@@ -470,7 +498,7 @@ if (-not $NextBuildExists) {
     throw "Next.js production build directory (.next) not found at: $NextBuildDir. Run 'npm run build' in frontend first."
 }
 
-New-Item -ItemType Directory -Force -Path $LogsDir | Out-Null
+New-Item -ItemType Directory -Force -Path $LogsDir, $LiveDataDir | Out-Null
 
 $TrackedProcesses = New-Object System.Collections.ArrayList
 
@@ -520,7 +548,7 @@ if ($CockpitListening) {
         -Name "nextjs-cockpit" `
         -FilePath $NodeExe `
         -ArgumentList $CockpitArgs `
-        -WorkingDirectory $FrontendDir `
+        -WorkingDirectory $CockpitWorkDir `
         -EnvOverrides $CockpitEnv `
         -LogsPath $LogsDir `
         -Port $CockpitPort `

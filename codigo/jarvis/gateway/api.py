@@ -194,7 +194,12 @@ def get_intelligence_gateway() -> IntelligenceGateway:
         if is_loopback_base_url(local_url)
         else None
     )
-    return IntelligenceGateway(local_adapter=local_adapter, remote_adapter=None, offline_mode=offline_mode)
+    return IntelligenceGateway(
+        local_adapter=local_adapter,
+        remote_adapter=None,
+        rag_store=get_rag_store(),
+        offline_mode=offline_mode,
+    )
 
 
 def register_container_factory(factory: Callable[[], Any]) -> None:

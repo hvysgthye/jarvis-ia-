@@ -509,3 +509,27 @@ def test_07_ast_immutability_all_rag_dataclasses_frozen() -> None:
                 )
 
     assert dataclass_count >= 6
+
+
+def test_08_default_gateway_factory_wires_rag_store_and_default_workspace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regresión v0.14.1: get_intelligence_gateway() conecta rag_store y create_api_app() registra default_workspace."""
+    from jarvis.bootstrap.app_factory import create_api_app
+    from jarvis.events.workspace_registry import WorkspaceRegistry
+    from jarvis.gateway import api as gateway_api
+
+    rag_db = tmp_path / "default_factory_rag.db"
+    monkeypatch.setenv("JARVIS_RAG_DB_PATH", str(rag_db))
+    monkeypatch.setattr(gateway_api, "_intelligence_gateway_override", None)
+    monkeypatch.setattr(gateway_api, "_rag_store_override", None)
+    monkeypatch.setattr(gateway_api, "_default_rag_store", None)
+
+    gw = gateway_api.get_intelligence_gateway()
+    assert gw.rag_store is not None
+    assert gw.rag_store is gateway_api.get_rag_store()
+    assert os.path.normcase(gw.rag_store.db_path) == os.path.normcase(str(rag_db))
+
+    create_api_app()
+    assert WorkspaceRegistry.is_authorized("default_workspace") is True
