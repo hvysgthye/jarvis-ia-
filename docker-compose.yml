@@ -21,10 +21,14 @@ services:
       JARVIS_MCP_CONFIG: /app/config/mcp_servers.json
       JARVIS_MCP_ENABLED: "true"
       JARVIS_WA_BRIDGE_URL: http://jarvis-whatsapp-bridge:8090
+      WA_MEDIA_STAGING_DIR: /app/media_staging
       JARVIS_AUTO_BACKUP_ENABLED: "true"
       OLLAMA_BASE_URL: http://ollama:11434
     volumes:
       - jarvis_data:/app/data
+      - whatsapp_media_staging:/app/media_staging
+    networks:
+      - jarvis_internal
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=3)"]
       interval: 20s
@@ -41,6 +45,8 @@ services:
     restart: unless-stopped
     ports:
       - "3000:3000"
+    networks:
+      - jarvis_internal
     depends_on:
       jarvis-api:
         condition: service_healthy
@@ -51,17 +57,23 @@ services:
       dockerfile: Dockerfile
     container_name: jarvis-whatsapp-bridge
     restart: unless-stopped
-    ports:
-      - "8090:8090"
+    # P0 Seguridad: sin publicación de puerto 8090 al host; accesible únicamente en la red privada jarvis_internal
+    expose:
+      - "8090"
     env_file:
       - .env
     environment:
+      NODE_ENV: production
       WA_BRIDGE_HOST: 0.0.0.0
       WA_BRIDGE_PORT: "8090"
       WA_AUTH_DIR: /app/auth_info_baileys
+      WA_MEDIA_STAGING_DIR: /app/media_staging
       JARVIS_WEBHOOK_URL: http://jarvis-api:8000/api/v1/channels/whatsapp/webhook
     volumes:
       - whatsapp_auth:/app/auth_info_baileys
+      - whatsapp_media_staging:/app/media_staging:ro
+    networks:
+      - jarvis_internal
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8090/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 20s
@@ -74,12 +86,19 @@ services:
     container_name: jarvis-ollama
     profiles: ["local-llm"]
     restart: unless-stopped
-    ports:
-      - "11434:11434"
+    expose:
+      - "11434"
     volumes:
       - ollama_models:/root/.ollama
+    networks:
+      - jarvis_internal
+
+networks:
+  jarvis_internal:
+    driver: bridge
 
 volumes:
   jarvis_data:
   whatsapp_auth:
+  whatsapp_media_staging:
   ollama_models:

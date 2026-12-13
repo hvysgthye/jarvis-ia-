@@ -1,21 +1,29 @@
-FROM node:20-alpine
+# Stage 1: build reproducible sin git en la imagen final
+FROM node:20-alpine AS builder
 
 WORKDIR /app
 
 RUN apk add --no-cache git
 
-COPY package*.json ./
-RUN npm install --omit=dev --no-audit --no-fund
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
 
-COPY server.js ./
+# Stage 2: imagen de producción mínima (sin git, usuario no-root)
+FROM node:20-alpine
 
-RUN mkdir -p /app/auth_info_baileys \
+WORKDIR /app
+
+COPY --from=builder /app/node_modules ./node_modules
+COPY package.json package-lock.json server.js ./
+
+RUN mkdir -p /app/auth_info_baileys /app/media_staging \
     && chown -R node:node /app
 
 ENV NODE_ENV=production \
     WA_BRIDGE_HOST=0.0.0.0 \
     WA_BRIDGE_PORT=8090 \
-    WA_AUTH_DIR=/app/auth_info_baileys
+    WA_AUTH_DIR=/app/auth_info_baileys \
+    WA_MEDIA_STAGING_DIR=/app/media_staging
 
 USER node
 

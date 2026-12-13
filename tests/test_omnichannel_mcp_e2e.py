@@ -544,10 +544,16 @@ def test_whatsapp_tiers_copilot_and_proactive_monitor(tmp_path):
 
 
 def test_omnichannel_gateway_endpoints_rbac_protected(tmp_path, monkeypatch):
-    """Valida rutas /channels/whatsapp/*, /integrations/omnicanal/check y /system/status con AUTH=true."""
+    """Valida rutas /channels/whatsapp/*, /integrations/omnicanal/check y /system/status con AUTH=true y HMAC."""
+    import hashlib
+    import hmac
+    import json
+
     tok = "test-operator-token-9f99-strong"
+    wa_secret = "test-wa-bridge-secret-32bytes-ok!"
     monkeypatch.setenv("JARVIS_AUTH_ENABLED", "true")
     monkeypatch.setenv("JARVIS_API_TOKEN", tok)
+    monkeypatch.setenv("JARVIS_WA_BRIDGE_SECRET", wa_secret)
     monkeypatch.setenv("JARVIS_SKILLS_DIR", str(Path("skills").resolve()))
 
     ws_id = f"ws_gw_{uuid.uuid4().hex[:6]}"
@@ -585,17 +591,31 @@ def test_omnichannel_gateway_endpoints_rbac_protected(tmp_path, monkeypatch):
             assert pol.status_code == 200
             assert pol.json()["policy"]["owner_phone"] == "5215500000001"
 
-            # Webhook entrante Baileys -> genera ticket COPILOT pendiente
+            # Webhook entrante Baileys firmado con HMAC-SHA256 -> genera ticket COPILOT pendiente
+            wh_payload = {
+                "source": "baileys",
+                "sender_phone": "5215588887777",
+                "sender_name": "Prospecto",
+                "text": "Hola, quiero cotización por favor",
+                "workspace_id": ws_id,
+            }
+            raw_wh = json.dumps(wh_payload).encode("utf-8")
+            ts_wh = str(int(time.time()))
+            sig_wh = "sha256=" + hmac.new(
+                wa_secret.encode("utf-8"),
+                f"{ts_wh}.".encode("utf-8") + raw_wh,
+                hashlib.sha256,
+            ).hexdigest()
+            wh_headers = {
+                **headers,
+                "Content-Type": "application/json",
+                "X-Jarvis-Webhook-Timestamp": ts_wh,
+                "X-Jarvis-Webhook-Signature": sig_wh,
+            }
             wh = client.post(
                 "/api/v1/channels/whatsapp/webhook?auto_send=false",
-                json={
-                    "source": "baileys",
-                    "sender_phone": "5215588887777",
-                    "sender_name": "Prospecto",
-                    "text": "Hola, quiero cotización por favor",
-                    "workspace_id": ws_id,
-                },
-                headers=headers,
+                content=raw_wh,
+                headers=wh_headers,
             )
             assert wh.status_code == 200
             wh_body = wh.json()

@@ -7,6 +7,7 @@ clasificando cada remitente en tres niveles de autonomía:
   - COPILOT: Remitentes desconocidos o acciones sensibles; genera borrador y pide aprobación al OWNER.
 """
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
 import json
 import os
@@ -116,6 +117,9 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
         "contraseña",
     )
 
+    DEFAULT_WORKSPACE_ID = "default_workspace"
+    MAX_PENDING_ITEMS_IN_MEMORY = 2000
+
     def __init__(
         self,
         gateway_engine: Optional[Any] = None,
@@ -129,6 +133,8 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
         knowledge_workspace_id: str = "default_workspace",
         hud_notifier: Optional[Callable[..., Any]] = None,
         db_path: Optional[str] = None,
+        default_workspace_id: Optional[str] = None,
+        max_pending_items: int = 2000,
     ):
         super().__init__(channel_id="whatsapp")
         self._gateway_engine = gateway_engine
@@ -138,55 +144,70 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
         self._llm_adapter = llm_adapter
         self._hud_notifier = hud_notifier
         self._db_path = db_path
+        resolved_default_ws = default_workspace_id or knowledge_workspace_id or self.DEFAULT_WORKSPACE_ID
+        self._default_workspace_id = str(resolved_default_ws).strip() or self.DEFAULT_WORKSPACE_ID
+        self._max_pending_items = max(10, int(max_pending_items))
         self._conn: Optional[sqlite3.Connection] = None
         self._lock = threading.RLock()
-        self._pending_items: Dict[str, WhatsAppPendingItemState] = {}
-        self._pending_order: List[str] = []
+        self._policies: Dict[str, WhatsAppPolicyState] = {}
+        self._pending_items: "OrderedDict[str, WhatsAppPendingItemState]" = OrderedDict()
 
         if self._db_path:
             self._init_db()
+            self._load_all_policies()
 
-        persisted_policy = self._load_policy_row() if self._conn is not None else None
-        if persisted_policy is not None and owner_phone is None and whitelist_phones is None:
-            raw_owner, raw_wl_list, raw_copilot, raw_kb_ws = persisted_policy
-            self._owner_phone = self.normalize_phone(raw_owner)
-            self._whitelist_phones = tuple(
-                dict.fromkeys(
-                    p for p in (self.normalize_phone(item) for item in raw_wl_list) if p
-                )
-            )
-            self._copilot_default = bool(raw_copilot)
-            self._knowledge_workspace_id = str(raw_kb_ws or "").strip() or "default_workspace"
+        persisted_default = self._policies.get(self._default_workspace_id)
+        if persisted_default is not None and owner_phone is None and whitelist_phones is None:
+            default_policy = persisted_default
         else:
             if owner_phone is not None:
                 resolved_owner = owner_phone
-            elif persisted_policy is not None and not os.environ.get("JARVIS_WA_OWNER_PHONE", "").strip():
-                resolved_owner = persisted_policy[0]
+            elif persisted_default is not None and not os.environ.get("JARVIS_WA_OWNER_PHONE", "").strip():
+                resolved_owner = persisted_default.owner_phone
             else:
                 resolved_owner = os.environ.get("JARVIS_WA_OWNER_PHONE", "")
 
             if whitelist_phones is not None:
                 whitelist_iter = list(whitelist_phones)
-            elif persisted_policy is not None and not os.environ.get("JARVIS_WA_WHITELIST", "").strip():
-                whitelist_iter = list(persisted_policy[1])
+            elif persisted_default is not None and not os.environ.get("JARVIS_WA_WHITELIST", "").strip():
+                whitelist_iter = list(persisted_default.whitelist_phones)
             else:
                 raw_wl = os.environ.get("JARVIS_WA_WHITELIST", "")
                 whitelist_iter = [p.strip() for p in raw_wl.split(",") if p.strip()]
 
-            self._owner_phone = self.normalize_phone(resolved_owner)
-            self._whitelist_phones = tuple(
+            norm_owner = self.normalize_phone(resolved_owner)
+            norm_wl = tuple(
                 dict.fromkeys(
                     p for p in (self.normalize_phone(item) for item in whitelist_iter) if p
                 )
             )
-            self._copilot_default = bool(copilot_default)
-            self._knowledge_workspace_id = knowledge_workspace_id.strip() or "default_workspace"
-            if self._conn is not None and (persisted_policy is None or owner_phone is not None or whitelist_phones is not None):
+            kb_ws = (knowledge_workspace_id or self._default_workspace_id).strip() or self._default_workspace_id
+            default_policy = WhatsAppPolicyState(
+                owner_phone=norm_owner,
+                whitelist_phones=norm_wl,
+                copilot_default=bool(copilot_default),
+                knowledge_workspace_id=kb_ws,
+            )
+            self._policies[self._default_workspace_id] = default_policy
+            if self._conn is not None and (persisted_default is None or owner_phone is not None or whitelist_phones is not None):
                 with self._lock:
-                    self._persist_policy_locked()
+                    self._persist_policy_locked(self._default_workspace_id, default_policy)
+
+        # Compatibilidad de atributos directos sobre el workspace por defecto
+        self._sync_default_policy_attrs(default_policy)
 
         if self._conn is not None:
             self._load_pending_items()
+
+    def _sync_default_policy_attrs(self, policy: WhatsAppPolicyState) -> None:
+        self._owner_phone = policy.owner_phone
+        self._whitelist_phones = policy.whitelist_phones
+        self._copilot_default = policy.copilot_default
+        self._knowledge_workspace_id = policy.knowledge_workspace_id
+
+    def _normalize_workspace(self, workspace_id: Optional[str]) -> str:
+        ws = (workspace_id or self._default_workspace_id).strip()
+        return ws or self._default_workspace_id
 
     def _init_db(self) -> None:
         if not self._db_path:
@@ -198,10 +219,12 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
         with self._lock:
             self._conn = sqlite3.connect(self._db_path, timeout=10.0, check_same_thread=False)
             self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA busy_timeout=5000")
+            # Tabla multi-tenant particionada por workspace_id (Fase 2 P0)
             self._conn.execute(
                 """
-                CREATE TABLE IF NOT EXISTS whatsapp_policy (
-                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                CREATE TABLE IF NOT EXISTS whatsapp_policies (
+                    workspace_id TEXT PRIMARY KEY,
                     owner_phone TEXT NOT NULL,
                     whitelist_json TEXT NOT NULL,
                     copilot_default INTEGER NOT NULL,
@@ -229,45 +252,85 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
                 )
                 """
             )
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_wa_pending_ws_status
+                ON whatsapp_pending_items(workspace_id, status, created_at)
+                """
+            )
+            # Migración transparente desde tabla legacy global whatsapp_policy (id = 1)
+            legacy_exists = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='whatsapp_policy'"
+            ).fetchone()
+            if legacy_exists is not None:
+                has_new = self._conn.execute("SELECT 1 FROM whatsapp_policies LIMIT 1").fetchone()
+                if has_new is None:
+                    legacy_row = self._conn.execute(
+                        "SELECT owner_phone, whitelist_json, copilot_default, knowledge_workspace_id, updated_at "
+                        "FROM whatsapp_policy WHERE id = 1"
+                    ).fetchone()
+                    if legacy_row is not None:
+                        self._conn.execute(
+                            """
+                            INSERT OR IGNORE INTO whatsapp_policies
+                            (workspace_id, owner_phone, whitelist_json, copilot_default, knowledge_workspace_id, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                self._default_workspace_id,
+                                str(legacy_row[0] or ""),
+                                str(legacy_row[1] or "[]"),
+                                int(legacy_row[2]),
+                                str(legacy_row[3] or self._default_workspace_id),
+                                float(legacy_row[4] or time.time()),
+                            ),
+                        )
             self._conn.commit()
 
-    def _load_policy_row(self) -> Optional[Tuple[str, List[str], bool, str]]:
+    def _load_all_policies(self) -> None:
         if self._conn is None:
-            return None
+            return
         with self._lock:
-            row = self._conn.execute(
-                "SELECT owner_phone, whitelist_json, copilot_default, knowledge_workspace_id "
-                "FROM whatsapp_policy WHERE id = 1"
-            ).fetchone()
-            if row is None:
-                return None
-            try:
-                wl_list = json.loads(row[1] or "[]")
-                if not isinstance(wl_list, list):
+            rows = self._conn.execute(
+                "SELECT workspace_id, owner_phone, whitelist_json, copilot_default, knowledge_workspace_id "
+                "FROM whatsapp_policies"
+            ).fetchall()
+            for row in rows:
+                ws = str(row[0] or "").strip()
+                if not ws:
+                    continue
+                try:
+                    wl_list = json.loads(row[2] or "[]")
+                    if not isinstance(wl_list, list):
+                        wl_list = []
+                except (ValueError, TypeError):
                     wl_list = []
-            except (ValueError, TypeError):
-                wl_list = []
-            return (
-                str(row[0] or ""),
-                [str(item) for item in wl_list],
-                bool(row[2]),
-                str(row[3] or "default_workspace"),
-            )
+                self._policies[ws] = WhatsAppPolicyState(
+                    owner_phone=self.normalize_phone(str(row[1] or "")),
+                    whitelist_phones=tuple(
+                        dict.fromkeys(
+                            p for p in (self.normalize_phone(item) for item in wl_list) if p
+                        )
+                    ),
+                    copilot_default=bool(row[3]),
+                    knowledge_workspace_id=str(row[4] or ws).strip() or ws,
+                )
 
-    def _persist_policy_locked(self) -> None:
+    def _persist_policy_locked(self, workspace_id: str, policy: WhatsAppPolicyState) -> None:
         if self._conn is None:
             return
         self._conn.execute(
             """
-            INSERT OR REPLACE INTO whatsapp_policy
-            (id, owner_phone, whitelist_json, copilot_default, knowledge_workspace_id, updated_at)
-            VALUES (1, ?, ?, ?, ?, ?)
+            INSERT OR REPLACE INTO whatsapp_policies
+            (workspace_id, owner_phone, whitelist_json, copilot_default, knowledge_workspace_id, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
             (
-                self._owner_phone,
-                json.dumps(list(self._whitelist_phones)),
-                1 if self._copilot_default else 0,
-                self._knowledge_workspace_id,
+                workspace_id,
+                policy.owner_phone,
+                json.dumps(list(policy.whitelist_phones)),
+                1 if policy.copilot_default else 0,
+                policy.knowledge_workspace_id,
                 time.time(),
             ),
         )
@@ -312,7 +375,9 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
                 FROM whatsapp_pending_items
                 WHERE status = 'PENDING'
                 ORDER BY created_at ASC
-                """
+                LIMIT ?
+                """,
+                (self._max_pending_items,),
             ).fetchall()
             for row in rows:
                 try:
@@ -337,8 +402,20 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
                     status=str(row[12]),
                 )
                 self._pending_items[item.item_id] = item
-                if item.item_id not in self._pending_order:
-                    self._pending_order.append(item.item_id)
+                self._enforce_pending_retention_locked()
+
+    def _enforce_pending_retention_locked(self) -> None:
+        """Retención acotada en RAM para evitar fugas de memoria 24/7."""
+        while len(self._pending_items) > self._max_pending_items:
+            # Priorizar expulsar ítems ya resueltos antes que PENDING
+            resolved_key = next(
+                (k for k, v in self._pending_items.items() if v.status != "PENDING"),
+                None,
+            )
+            if resolved_key is not None:
+                self._pending_items.pop(resolved_key, None)
+            else:
+                self._pending_items.popitem(last=False)
 
     def close(self) -> None:
         """Cierra de forma segura la conexión SQLite de persistencia WhatsApp."""
@@ -360,13 +437,18 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
             raw = raw.split(":", 1)[0]
         return "".join(ch for ch in raw if ch.isdigit())
 
-    def get_policy_state(self) -> WhatsAppPolicyState:
+    def get_policy_state(self, workspace_id: Optional[str] = None) -> WhatsAppPolicyState:
+        ws = self._normalize_workspace(workspace_id)
         with self._lock:
+            existing = self._policies.get(ws)
+            if existing is not None:
+                return existing
+            # Aislamiento multi-tenant estricto: un workspace sin política propia jamás hereda la de otro tenant
             return WhatsAppPolicyState(
-                owner_phone=self._owner_phone,
-                whitelist_phones=self._whitelist_phones,
-                copilot_default=self._copilot_default,
-                knowledge_workspace_id=self._knowledge_workspace_id,
+                owner_phone="",
+                whitelist_phones=(),
+                copilot_default=True,
+                knowledge_workspace_id=ws,
             )
 
     def update_policy(
@@ -375,64 +457,91 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
         whitelist_phones: Optional[Iterable[str]] = None,
         copilot_default: Optional[bool] = None,
         knowledge_workspace_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
     ) -> WhatsAppPolicyState:
+        ws = self._normalize_workspace(workspace_id)
         with self._lock:
-            if owner_phone is not None:
-                self._owner_phone = self.normalize_phone(owner_phone)
+            current = self.get_policy_state(ws)
+            new_owner = self.normalize_phone(owner_phone) if owner_phone is not None else current.owner_phone
             if whitelist_phones is not None:
-                self._whitelist_phones = tuple(
+                new_wl = tuple(
                     dict.fromkeys(
                         p
                         for p in (self.normalize_phone(item) for item in whitelist_phones)
                         if p
                     )
                 )
-            if copilot_default is not None:
-                self._copilot_default = bool(copilot_default)
-            if knowledge_workspace_id is not None and knowledge_workspace_id.strip():
-                self._knowledge_workspace_id = knowledge_workspace_id.strip()
-            self._persist_policy_locked()
-            return self.get_policy_state()
+            else:
+                new_wl = current.whitelist_phones
+            new_copilot = bool(copilot_default) if copilot_default is not None else current.copilot_default
+            new_kb_ws = (
+                knowledge_workspace_id.strip()
+                if (knowledge_workspace_id is not None and knowledge_workspace_id.strip())
+                else current.knowledge_workspace_id
+            )
+            updated = WhatsAppPolicyState(
+                owner_phone=new_owner,
+                whitelist_phones=new_wl,
+                copilot_default=new_copilot,
+                knowledge_workspace_id=new_kb_ws,
+            )
+            self._policies[ws] = updated
+            if ws == self._default_workspace_id:
+                self._sync_default_policy_attrs(updated)
+            self._persist_policy_locked(ws, updated)
+            return updated
 
-    def classify_sender(self, sender_phone: str) -> str:
+    def classify_sender(self, sender_phone: str, workspace_id: Optional[str] = None) -> str:
         normalized = self.normalize_phone(sender_phone)
-        with self._lock:
-            if self._owner_phone and normalized and normalized == self._owner_phone:
-                return "OWNER"
-            if normalized and normalized in self._whitelist_phones:
-                return "WHITELIST"
-            return "COPILOT" if self._copilot_default else "WHITELIST"
+        policy = self.get_policy_state(workspace_id)
+        if policy.owner_phone and normalized and normalized == policy.owner_phone:
+            return "OWNER"
+        if normalized and normalized in policy.whitelist_phones:
+            return "WHITELIST"
+        return "COPILOT" if policy.copilot_default else "WHITELIST"
 
-    def list_pending(self) -> List[WhatsAppPendingItemState]:
+    def list_pending(self, workspace_id: Optional[str] = None) -> List[WhatsAppPendingItemState]:
+        ws_filter = workspace_id.strip() if isinstance(workspace_id, str) and workspace_id.strip() else None
         with self._lock:
             return [
-                self._pending_items[item_id]
-                for item_id in self._pending_order
-                if item_id in self._pending_items
-                and self._pending_items[item_id].status == "PENDING"
+                item
+                for item in self._pending_items.values()
+                if item.status == "PENDING" and (ws_filter is None or item.workspace_id == ws_filter)
             ]
 
-    def get_pending(self, item_id: str) -> Optional[WhatsAppPendingItemState]:
+    def get_pending(self, item_id: str, workspace_id: Optional[str] = None) -> Optional[WhatsAppPendingItemState]:
+        ws_filter = workspace_id.strip() if isinstance(workspace_id, str) and workspace_id.strip() else None
         with self._lock:
-            return self._pending_items.get(item_id)
+            item = self._pending_items.get(item_id)
+            if item is None:
+                return None
+            if ws_filter is not None and item.workspace_id != ws_filter:
+                return None
+            return item
 
     def _enqueue_pending(self, item: WhatsAppPendingItemState) -> None:
         with self._lock:
             self._pending_items[item.item_id] = item
-            if item.item_id not in self._pending_order:
-                self._pending_order.append(item.item_id)
+            self._pending_items.move_to_end(item.item_id)
+            self._enforce_pending_retention_locked()
             self._persist_pending_item_locked(item)
 
-    def _pop_pending(self, target_id: Optional[str]) -> Optional[WhatsAppPendingItemState]:
+    def _pop_pending(
+        self,
+        target_id: Optional[str],
+        workspace_id: Optional[str] = None,
+    ) -> Optional[WhatsAppPendingItemState]:
+        ws_filter = workspace_id.strip() if isinstance(workspace_id, str) and workspace_id.strip() else None
         with self._lock:
             if target_id:
                 item = self._pending_items.get(target_id)
                 if item is not None and item.status == "PENDING":
+                    if ws_filter is not None and item.workspace_id != ws_filter:
+                        return None
                     return item
                 return None
-            for item_id in reversed(self._pending_order):
-                item = self._pending_items.get(item_id)
-                if item is not None and item.status == "PENDING":
+            for item in reversed(list(self._pending_items.values())):
+                if item.status == "PENDING" and (ws_filter is None or item.workspace_id == ws_filter):
                     return item
             return None
 
@@ -456,8 +565,13 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
                 created_at=item.created_at,
                 status=new_status,
             )
-            self._pending_items[item_id] = updated
             self._persist_pending_item_locked(updated)
+            if new_status != "PENDING":
+                # Liberar inmediatamente de RAM los ítems ya decididos (persistidos en SQLite)
+                self._pending_items.pop(item_id, None)
+            else:
+                self._pending_items[item_id] = updated
+                self._enforce_pending_retention_locked()
 
     def _notify_hud(
         self,
@@ -493,6 +607,7 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
     ) -> bool:
         if self._whatsapp_capability is None or not to_phone or not message:
             return False
+        policy = self.get_policy_state(workspace_id)
         req = AgentTaskRequest(
             task_id=f"wa_out_{uuid.uuid4().hex[:10]}",
             mission_id=f"wa_out_{uuid.uuid4().hex[:8]}",
@@ -507,7 +622,7 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
                 "to": to_phone,
                 "message": message,
                 "require_approval": require_approval,
-                "owner_phone": self._owner_phone,
+                "owner_phone": policy.owner_phone,
             },
         )
         res = self._whatsapp_capability.execute(req)
@@ -519,7 +634,7 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
         workspace_id: str = "default_workspace",
         auto_send: bool = True,
     ) -> bool:
-        """Envía una notificación proactiva al teléfono OWNER si está configurado."""
+        """Envía una notificación proactiva al teléfono OWNER del workspace si está configurado."""
         self._notify_hud(
             workspace_id=workspace_id,
             role="jarvis",
@@ -527,8 +642,7 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
             event_tag="OMNICANAL",
             event_msg=message[:160],
         )
-        with self._lock:
-            owner = self._owner_phone
+        owner = self.get_policy_state(workspace_id).owner_phone
         if not auto_send or not owner:
             return False
         return self._send_whatsapp(
@@ -542,9 +656,12 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
     def _retrieve_knowledge(self, query_text: str, workspace_id: str, limit: int = 4) -> Tuple[str, ...]:
         if self._memory_engine is None:
             return ()
-        workspaces = [self._knowledge_workspace_id]
-        if workspace_id and workspace_id not in workspaces:
-            workspaces.append(workspace_id)
+        ws_clean = self._normalize_workspace(workspace_id)
+        # Aislamiento multi-tenant estricto: solo consultar la memoria del workspace autenticado
+        workspaces = [ws_clean]
+        policy = self.get_policy_state(ws_clean)
+        if policy.knowledge_workspace_id and policy.knowledge_workspace_id == ws_clean:
+            workspaces = [ws_clean]
         snippets: List[str] = []
         for ws in workspaces:
             try:
@@ -658,15 +775,23 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
         reason: str = "",
         auto_send: bool = False,
         actor_phone: Optional[str] = None,
+        workspace_id: Optional[str] = None,
     ) -> Optional[WhatsAppRoutingResult]:
-        """Permite aprobar o rechazar un ticket pendiente desde WhatsApp o desde la Consola Web."""
-        sender = self.normalize_phone(actor_phone or self._owner_phone or "operator")
+        """Permite aprobar o rechazar un ticket pendiente acotado a su workspace."""
+        ws_filter = workspace_id.strip() if isinstance(workspace_id, str) and workspace_id.strip() else None
+        if ws_filter is not None:
+            item = self.get_pending(item_id, workspace_id=ws_filter)
+            if item is None:
+                return None
+        policy_owner = self.get_policy_state(ws_filter).owner_phone
+        sender = self.normalize_phone(actor_phone or policy_owner or "operator")
         return self._handle_owner_confirmation(
             approved=approved,
             target_id=item_id,
             sender_phone=sender,
             auto_send=auto_send,
             reason=reason,
+            workspace_id=ws_filter,
         )
 
     def _handle_owner_confirmation(
@@ -676,16 +801,18 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
         sender_phone: str,
         auto_send: bool,
         reason: str = "",
+        workspace_id: Optional[str] = None,
     ) -> Optional[WhatsAppRoutingResult]:
-        item = self._pop_pending(target_id)
+        item = self._pop_pending(target_id, workspace_id=workspace_id)
         if item is None:
             msg = (
                 f"No hay ningún ticket pendiente con ID {target_id}."
                 if target_id
                 else "No hay solicitudes pendientes por confirmar o rechazar."
             )
+            ws_target = self._normalize_workspace(workspace_id)
             sent = (
-                self._send_whatsapp(sender_phone, msg, "default_workspace", f"wa_owner_{sender_phone}")
+                self._send_whatsapp(sender_phone, msg, ws_target, f"wa_owner_{sender_phone}")
                 if auto_send and sender_phone
                 else False
             )
@@ -802,7 +929,8 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
         proposed_reply = self._compose_knowledge_reply(
             request.sender_name, request.text, snippets, is_draft=True
         )
-        owner_id = f"wa_owner_{self._owner_phone or sender}"
+        ws_owner_phone = self.get_policy_state(request.workspace_id).owner_phone
+        owner_id = f"wa_owner_{ws_owner_phone or sender}"
         item = WhatsAppPendingItemState(
             item_id=draft_id,
             kind="copilot_draft",
@@ -835,9 +963,9 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
             banner=f"Copiloto WhatsApp: borrador {draft_id} esperando tu aprobación",
         )
         owner_sent = False
-        if auto_send and self._owner_phone:
+        if auto_send and ws_owner_phone:
             owner_sent = self._send_whatsapp(
-                to_phone=self._owner_phone,
+                to_phone=ws_owner_phone,
                 message=owner_notif,
                 workspace_id=request.workspace_id,
                 user_id=owner_id,
@@ -860,17 +988,18 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
         request: WhatsAppInboundMessageRequest,
         auto_send: bool = False,
     ) -> WhatsAppRoutingResult:
-        """Enruta un mensaje entrante de WhatsApp según la política OWNER / WHITELIST / COPILOT."""
+        """Enruta un mensaje entrante de WhatsApp según la política OWNER / WHITELIST / COPILOT del workspace."""
         sender = self.normalize_phone(request.sender_phone)
+        ws_id = self._normalize_workspace(request.workspace_id)
         text = (request.text or "").strip()
         if not text:
             return WhatsAppRoutingResult(
-                tier=self.classify_sender(sender),
+                tier=self.classify_sender(sender, workspace_id=ws_id),
                 sender_phone=sender,
                 handled_action="EMPTY_MESSAGE_IGNORED",
             )
 
-        tier = self.classify_sender(sender)
+        tier = self.classify_sender(sender, workspace_id=ws_id)
 
         if tier == "OWNER":
             approve_match = self._APPROVE_RE.match(text)
@@ -880,6 +1009,7 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
                     target_id=approve_match.group(1),
                     sender_phone=sender,
                     auto_send=auto_send,
+                    workspace_id=ws_id,
                 )
             reject_match = self._REJECT_RE.match(text)
             if reject_match:
@@ -888,6 +1018,7 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
                     target_id=reject_match.group(1),
                     sender_phone=sender,
                     auto_send=auto_send,
+                    workspace_id=ws_id,
                 )
 
             owner_user_id = f"wa_owner_{sender}" if sender else "wa_owner"
@@ -1050,10 +1181,18 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
     def parse_webhook_payload(
         payload: Dict[str, Any],
         default_workspace_id: str = "default_workspace",
+        *,
+        trust_payload_workspace: bool = False,
     ) -> List[WhatsAppInboundMessageRequest]:
-        """Parsea payloads del puente Baileys QR o de Meta WhatsApp Cloud API."""
+        """Parsea payloads del puente Baileys QR o Meta Cloud API ignorando workspace_id no firmado del body."""
         if not isinstance(payload, dict):
             return []
+
+        resolved_ws = (
+            str(payload.get("workspace_id") or default_workspace_id).strip()
+            if trust_payload_workspace
+            else str(default_workspace_id).strip()
+        ) or "default_workspace"
 
         entries = payload.get("entry")
         if isinstance(entries, list):
@@ -1081,9 +1220,7 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
                                 WhatsAppInboundMessageRequest(
                                     sender_phone=sender,
                                     text=body,
-                                    workspace_id=str(
-                                        payload.get("workspace_id") or default_workspace_id
-                                    ),
+                                    workspace_id=resolved_ws,
                                     sender_name=name_by_wa.get(sender, ""),
                                     message_id=str(msg.get("id", "") or ""),
                                     channel_metadata={"provider": "meta_cloud_api"},
@@ -1105,7 +1242,7 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
             WhatsAppInboundMessageRequest(
                 sender_phone=sender,
                 text=text,
-                workspace_id=str(payload.get("workspace_id") or default_workspace_id),
+                workspace_id=resolved_ws,
                 sender_name=str(payload.get("sender_name") or payload.get("push_name") or ""),
                 message_id=str(payload.get("message_id") or ""),
                 channel_metadata={"provider": str(payload.get("provider") or "baileys_qr")},

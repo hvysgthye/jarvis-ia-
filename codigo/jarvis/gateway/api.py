@@ -1623,24 +1623,97 @@ def _serialize_wa_routing(res: Any) -> dict:
     }
 
 
+_WA_WEBHOOK_MAX_SKEW_SECONDS = 300.0
+_wa_webhook_lock = threading.RLock()
+_wa_webhook_seen_sigs: "OrderedDict[str, float]" = OrderedDict()
+
+
+def _get_wa_bridge_headers(include_json_ct: bool = False) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    if include_json_ct:
+        headers["Content-Type"] = "application/json"
+    bridge_secret = os.environ.get("JARVIS_WA_BRIDGE_SECRET", "").strip()
+    if bridge_secret:
+        headers["X-Jarvis-Bridge-Token"] = bridge_secret
+    return headers
+
+
+def _verify_whatsapp_webhook_signature(raw_body: bytes, request: Request) -> None:
+    """Valida obligatoriamente HMAC-SHA256 (`X-Jarvis-Webhook-Signature` + `X-Jarvis-Webhook-Timestamp` ±300s)."""
+    secret = os.environ.get("JARVIS_WA_BRIDGE_SECRET", "").strip()
+    if not secret:
+        raise HTTPException(
+            status_code=503,
+            detail="WhatsApp webhook secret (JARVIS_WA_BRIDGE_SECRET) is not configured",
+        )
+
+    provided_sig = (request.headers.get("x-jarvis-webhook-signature") or "").strip()
+    raw_ts = (request.headers.get("x-jarvis-webhook-timestamp") or "").strip()
+    if not provided_sig or not raw_ts:
+        raise HTTPException(
+            status_code=401,
+            detail="Missing X-Jarvis-Webhook-Signature or X-Jarvis-Webhook-Timestamp header",
+        )
+
+    try:
+        ts_val = float(raw_ts)
+    except ValueError:
+        raise HTTPException(status_code=401, detail="Invalid X-Jarvis-Webhook-Timestamp header")
+
+    now = time.time()
+    if abs(now - ts_val) > _WA_WEBHOOK_MAX_SKEW_SECONDS:
+        raise HTTPException(status_code=401, detail="Expired or skewed webhook timestamp (anti-replay)")
+
+    signed_payload = f"{raw_ts}.".encode("utf-8") + raw_body
+    expected_sig = "sha256=" + hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(provided_sig, expected_sig):
+        raise HTTPException(status_code=401, detail="Invalid X-Jarvis-Webhook-Signature")
+
+    replay_key = f"{raw_ts}:{provided_sig}"
+    with _wa_webhook_lock:
+        expired_keys = [k for k, exp in _wa_webhook_seen_sigs.items() if now > exp]
+        for k in expired_keys:
+            _wa_webhook_seen_sigs.pop(k, None)
+        if replay_key in _wa_webhook_seen_sigs:
+            raise HTTPException(status_code=401, detail="Replayed webhook signature rejected")
+        _wa_webhook_seen_sigs[replay_key] = now + _WA_WEBHOOK_MAX_SKEW_SECONDS
+        _wa_webhook_seen_sigs.move_to_end(replay_key)
+        while len(_wa_webhook_seen_sigs) > _MAX_SESSION_AUX_ENTRIES:
+            _wa_webhook_seen_sigs.popitem(last=False)
+
+
 @app.post("/api/v1/channels/whatsapp/webhook")
-def whatsapp_webhook(
-    payload: dict,
+async def whatsapp_webhook(
+    request: Request,
     auto_send: bool = Query(default=True),
     x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
     authorization: Optional[str] = Header(None, alias="Authorization"),
     container: Any = Depends(get_container),
 ):
-    """Recibe eventos entrantes de WhatsApp (Baileys bridge o Meta Cloud API) y los enruta por tier."""
+    """Recibe eventos entrantes de WhatsApp validando HMAC-SHA256 + anti-replay e ignorando workspace_id del body."""
     ws_id = x_workspace_id.strip()
     _authenticate_http_request(authorization, ws_id, "execute", container)
     if not WorkspaceRegistry.is_authorized(ws_id):
         raise HTTPException(status_code=403, detail="Workspace not authorized")
 
+    raw_body = await request.body()
+    _verify_whatsapp_webhook_signature(raw_body, request)
+
+    try:
+        payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+    except (UnicodeDecodeError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid JSON webhook body")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Webhook payload must be a JSON object")
+
     adapter = container.resolve("WhatsAppChannelAdapter")
-    inbound_requests = adapter.parse_webhook_payload(payload, default_workspace_id=ws_id)
+    inbound_requests = adapter.parse_webhook_payload(
+        payload,
+        default_workspace_id=ws_id,
+        trust_payload_workspace=False,
+    )
     results = [
-        _serialize_wa_routing(adapter.process_inbound(req, auto_send=auto_send))
+        _serialize_wa_routing(await anyio.to_thread.run_sync(adapter.process_inbound, req, auto_send))
         for req in inbound_requests
     ]
     return {"processed": len(results), "results": results}
@@ -1653,15 +1726,15 @@ def get_whatsapp_status(
     authorization: Optional[str] = Header(None, alias="Authorization"),
     container: Any = Depends(get_container),
 ):
-    """Retorna política activa, bandeja Copiloto pendiente y estado del puente Baileys / monitor proactivo."""
+    """Retorna política activa, bandeja Copiloto pendiente del workspace y estado del puente Baileys."""
     ws_id = x_workspace_id.strip()
     _authenticate_http_request(authorization, ws_id, "read", container)
     if not WorkspaceRegistry.is_authorized(ws_id):
         raise HTTPException(status_code=403, detail="Workspace not authorized")
 
     adapter = container.resolve("WhatsAppChannelAdapter")
-    policy = adapter.get_policy_state()
-    pending = adapter.list_pending()
+    policy = adapter.get_policy_state(workspace_id=ws_id)
+    pending = adapter.list_pending(workspace_id=ws_id)
 
     proactive_status: dict = {}
     try:
@@ -1673,8 +1746,9 @@ def get_whatsapp_status(
     bridge_url = os.environ.get("JARVIS_WA_BRIDGE_URL", "http://127.0.0.1:8090").rstrip("/")
     bridge_health: Optional[dict] = None
     if probe_bridge:
+        bridge_headers = _get_wa_bridge_headers(include_json_ct=False)
         try:
-            resp = httpx.get(f"{bridge_url}/status", timeout=1.2)
+            resp = httpx.get(f"{bridge_url}/status", headers=bridge_headers, timeout=1.2)
             if resp.status_code != 200:
                 resp = httpx.get(f"{bridge_url}/health", timeout=1.2)
             if resp.status_code == 200:
@@ -1730,7 +1804,7 @@ def update_whatsapp_policy(
     authorization: Optional[str] = Header(None, alias="Authorization"),
     container: Any = Depends(get_container),
 ):
-    """Actualiza el número propietario, whitelist y modo copiloto de WhatsApp."""
+    """Actualiza el número propietario, whitelist y modo copiloto de WhatsApp del workspace."""
     ws_id = x_workspace_id.strip()
     _authenticate_http_request(authorization, ws_id, "write", container)
     if not WorkspaceRegistry.is_authorized(ws_id):
@@ -1741,7 +1815,8 @@ def update_whatsapp_policy(
         owner_phone=payload.owner_phone,
         whitelist_phones=payload.whitelist_phones,
         copilot_default=payload.copilot_default,
-        knowledge_workspace_id=payload.knowledge_workspace_id,
+        knowledge_workspace_id=payload.knowledge_workspace_id or ws_id,
+        workspace_id=ws_id,
     )
     return {"workspace_id": ws_id, "policy": _serialize_wa_policy(updated)}
 
@@ -1754,9 +1829,9 @@ def decide_whatsapp_pending(
     authorization: Optional[str] = Header(None, alias="Authorization"),
     container: Any = Depends(get_container),
 ):
-    """Aprueba o rechaza un borrador Copiloto / confirmación Core pendiente desde consola."""
+    """Aprueba o rechaza un borrador Copiloto / confirmación Core pendiente acotado al workspace."""
     ws_id = x_workspace_id.strip()
-    _authenticate_http_request(authorization, ws_id, "execute", container)
+    _authenticate_http_request(authorization, ws_id, "approve", container)
     if not WorkspaceRegistry.is_authorized(ws_id):
         raise HTTPException(status_code=403, detail="Workspace not authorized")
 
@@ -1766,13 +1841,14 @@ def decide_whatsapp_pending(
         approved=payload.approved,
         reason=payload.reason or "",
         auto_send=payload.auto_send,
+        workspace_id=ws_id,
     )
     if result is None:
-        raise HTTPException(status_code=404, detail=f"Pending item '{item_id}' not found")
+        raise HTTPException(status_code=404, detail=f"Pending item '{item_id}' not found in workspace")
     return {
         "workspace_id": ws_id,
         "decision": _serialize_wa_routing(result),
-        "pending": [_serialize_wa_pending(item) for item in adapter.list_pending()],
+        "pending": [_serialize_wa_pending(item) for item in adapter.list_pending(workspace_id=ws_id)],
     }
 
 
@@ -1817,7 +1893,7 @@ def control_whatsapp_bridge(
     authorization: Optional[str] = Header(None, alias="Authorization"),
     container: Any = Depends(get_container),
 ):
-    """Reenvía comandos de control (reconnect/logout) al puente local de WhatsApp Baileys."""
+    """Reenvía comandos de control (reconnect/logout) al puente privado WhatsApp con X-Jarvis-Bridge-Token."""
     ws_id = x_workspace_id.strip()
     _authenticate_http_request(authorization, ws_id, "write", container)
     if not WorkspaceRegistry.is_authorized(ws_id):
@@ -1828,8 +1904,9 @@ def control_whatsapp_bridge(
         raise HTTPException(status_code=400, detail="Unsupported bridge action; allowed: reconnect, logout")
 
     bridge_url = os.environ.get("JARVIS_WA_BRIDGE_URL", "http://127.0.0.1:8090").rstrip("/")
+    bridge_headers = _get_wa_bridge_headers(include_json_ct=True)
     try:
-        resp = httpx.post(f"{bridge_url}/{clean_action}", timeout=5.0)
+        resp = httpx.post(f"{bridge_url}/{clean_action}", json={}, headers=bridge_headers, timeout=5.0)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=f"WhatsApp bridge unreachable: {exc}")
 

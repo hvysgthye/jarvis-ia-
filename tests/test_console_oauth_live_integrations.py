@@ -534,9 +534,12 @@ def test_gateway_console_sessions_memory_catalog_whatsapp_and_google_oauth(tmp_p
     conv_store.append_turn(ws_id, "sess_ui_1", "user", "Estado del cluster")
     conv_store.append_turn(ws_id, "sess_ui_1", "assistant", "Todo operativo")
 
-    # Mock de httpx para WhatsApp bridge status + control
-    def fake_wa_get(url: str, timeout: float = 1.2):
+    # Mock de httpx para WhatsApp bridge status + control (validando propagación de X-Jarvis-Bridge-Token)
+    monkeypatch.setenv("JARVIS_WA_BRIDGE_SECRET", "console-bridge-secret-32bytes!!")
+
+    def fake_wa_get(url: str, headers=None, timeout: float = 1.2):
         if url.endswith("/status"):
+            assert (headers or {}).get("X-Jarvis-Bridge-Token") == "console-bridge-secret-32bytes!!"
             return httpx.Response(
                 200,
                 json={
@@ -550,7 +553,9 @@ def test_gateway_console_sessions_memory_catalog_whatsapp_and_google_oauth(tmp_p
             )
         return httpx.Response(404)
 
-    def fake_wa_post(url: str, timeout: float = 5.0):
+    def fake_wa_post(url: str, json=None, headers=None, timeout: float = 5.0):
+        assert (headers or {}).get("X-Jarvis-Bridge-Token") == "console-bridge-secret-32bytes!!"
+        assert (headers or {}).get("Content-Type") == "application/json"
         if url.endswith("/reconnect"):
             return httpx.Response(200, json={"restarted": True})
         if url.endswith("/logout"):
