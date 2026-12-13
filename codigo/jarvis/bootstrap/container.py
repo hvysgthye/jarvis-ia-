@@ -13,11 +13,11 @@ Dependencias Permitidas:
 
 import os
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Type
+from typing import Any, Callable, Dict, Optional
 from .configuration import SystemConfiguration
 from .registry import Scope, ServiceRegistration
 from .providers import SystemProviders
-from jarvis.events import InMemoryEventStore, SystemEventBus
+from jarvis.events import SystemEventBus
 
 
 class DependencyContainerException(Exception):
@@ -131,14 +131,11 @@ class DependencyContainer:
             container.register_instance('MetricsEngine', MetricsEngine())
             container.register_instance('Logger', EnterpriseLogger())
             
-        container.register_factory("SystemEventBus", lambda c: SystemEventBus(store=c.resolve("EventStore")), Scope.SINGLETON)
-
-        # 1.5 Registrar Subsistemas de Seguridad (TASK-B1 / TASK-B2 + Bootstrap Auth/Workspaces)
-        from jarvis.events.workspace_registry import WorkspaceRegistry
         from jarvis.security import (
             AuthenticationManager,
             CredentialStore,
             EncodedSecretProvider,
+            EventSigner,
             FileBackedSecretProvider,
             GoogleOAuthManager,
             IdentityProvider,
@@ -147,6 +144,14 @@ class DependencyContainer:
             SessionManager,
             UserIdentity,
         )
+        container.register_factory(
+            "SystemEventBus",
+            lambda c: SystemEventBus(store=c.resolve("EventStore"), event_signer=EventSigner),
+            Scope.SINGLETON,
+        )
+
+        # 1.5 Registrar Subsistemas de Seguridad (TASK-B1 / TASK-B2 + Bootstrap Auth/Workspaces)
+        from jarvis.events.workspace_registry import WorkspaceRegistry
         raw_workspaces = os.environ.get("JARVIS_AUTHORIZED_WORKSPACES", "").strip()
         for ws_item in raw_workspaces.split(","):
             ws_clean = ws_item.strip()
@@ -159,18 +164,26 @@ class DependencyContainer:
         sess_manager = SessionManager(db_path=session_db)
         sess_manager.purge_by_source("bootstrap_env")
 
+        is_production = (cfg.environment or "").strip().lower() == "production"
+        min_admin_pass_len = 12 if is_production else 8
         admin_user = os.environ.get("JARVIS_ADMIN_USERNAME", "").strip()
         admin_pass = os.environ.get("JARVIS_ADMIN_PASSWORD", "")
-        if admin_user and admin_pass and len(admin_pass) >= 8:
-            cred_store.register_user(admin_user, admin_pass)
-            admin_identity = UserIdentity(
-                user_id=f"admin_{admin_user}",
-                username=admin_user,
-                role=Role.ADMIN,
-                permissions=["read", "write", "execute", "admin", "*"],
-                metadata={"source": "admin_login"},
-            )
-            id_provider.register_identity(admin_identity)
+        if admin_user and admin_pass:
+            if len(admin_pass) < min_admin_pass_len:
+                if is_production:
+                    raise ValueError(
+                        f"JARVIS_ADMIN_PASSWORD debe tener al menos {min_admin_pass_len} caracteres en production."
+                    )
+            else:
+                cred_store.register_user(admin_user, admin_pass)
+                admin_identity = UserIdentity(
+                    user_id=f"admin_{admin_user}",
+                    username=admin_user,
+                    role=Role.ADMIN,
+                    permissions=["read", "write", "execute", "approve", "audit", "admin", "*"],
+                    metadata={"source": "admin_login"},
+                )
+                id_provider.register_identity(admin_identity)
 
         bootstrap_token = os.environ.get("JARVIS_API_TOKEN", "").strip()
         if bootstrap_token and bootstrap_token != "change-me-strong-bootstrap-token" and len(bootstrap_token) >= 16:
@@ -178,7 +191,7 @@ class DependencyContainer:
                 user_id="bootstrap_admin",
                 username="admin",
                 role=Role.ADMIN,
-                permissions=["read", "write", "execute", "admin", "*"],
+                permissions=["read", "write", "execute", "approve", "audit", "admin", "*"],
                 metadata={"source": "bootstrap_env"},
             )
             id_provider.register_identity(bootstrap_admin)
@@ -291,6 +304,12 @@ class DependencyContainer:
             ),
             Scope.SINGLETON,
         )
+        from jarvis.core.confirmation_store import PendingConfirmationStore
+        container.register_factory(
+            "PendingConfirmationStore",
+            lambda c: PendingConfirmationStore(db_path=cfg.db_path if cfg.infrastructure_mode == "real" else None),
+            Scope.SINGLETON,
+        )
         container.register_factory(
             "CoreEngine",
             lambda c: SystemProviders.provide_core_engine(
@@ -303,6 +322,7 @@ class DependencyContainer:
                 metrics_engine=c.resolve("MetricsEngine"),
                 snapshot_engine=c.resolve("SnapshotEngine"),
                 conversation_store=c.resolve("ConversationStore"),
+                confirmation_store=c.resolve("PendingConfirmationStore"),
             ),
             Scope.SINGLETON,
         )

@@ -12,6 +12,7 @@ class IntentAnalyzer:
 
     # Palabras clave para detectar acciones sensibles que requieren autorización (ADR-002)
     CRITICAL_ACTION_KEYWORDS = ["delete", "remove", "destroy", "format", "learn_permanent", "eliminar", "borrar"]
+    _SKILL_PATTERN = re.compile(r"\bskill:([a-z0-9][a-z0-9_-]*)\b", re.IGNORECASE)
 
     def analyze(self, request: CoreRequest) -> ParsedIntent:
         if not request.message or not request.message.strip():
@@ -22,17 +23,24 @@ class IntentAnalyzer:
 
         message_lower = request.message.strip().lower()
 
-        # Detección de necesidad de confirmación del usuario (ADR-002)
-        already_confirmed = bool((request.metadata or {}).get("user_confirmed"))
-        requires_confirmation = (not already_confirmed) and any(
+        # ADR-002 fail-closed: JAMÁS confiar en metadata['user_confirmed'] enviada por el cliente.
+        # Toda confirmación se verifica únicamente en servidor vía PendingConfirmationStore + firma HMAC.
+        requires_confirmation = any(
             re.search(rf"\b{kw}\b", message_lower) for kw in self.CRITICAL_ACTION_KEYWORDS
         )
 
         # Clasificación heurística determinista hacia capacidades reales registradas
         override_target = (request.metadata or {}).get("target")
+        skill_match = self._SKILL_PATTERN.search(request.message)
         if override_target and str(override_target).strip():
             intent_type = IntentType.ACTION_EXECUTION
             target_capability = str(override_target).strip()
+        elif skill_match:
+            intent_type = IntentType.ACTION_EXECUTION
+            target_capability = f"skill:{skill_match.group(1).lower()}"
+        elif any(kw in message_lower for kw in ("execute_python", "ejecuta script python", "ejecutar script python")):
+            intent_type = IntentType.ACTION_EXECUTION
+            target_capability = "execute_python"
         elif requires_confirmation:
             intent_type = IntentType.ACTION_EXECUTION
             target_capability = "system_action"

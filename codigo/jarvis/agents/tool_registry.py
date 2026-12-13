@@ -16,7 +16,7 @@ Dependencias Prohibidas:
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional
 from .contracts import ToolResult
-from .exceptions import AgentToolError, AgentWorkspaceViolation
+from .exceptions import AgentToolError
 
 
 class BaseTool(ABC):

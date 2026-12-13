@@ -3,15 +3,12 @@ import unittest
 import time
 from jarvis.events.event_store import InMemoryEventStore
 from jarvis.events.contracts import SystemEvent
-import warnings
 from jarvis.events.exceptions import WorkspaceAccessDeniedException
 
 class TestArb6BackwardCompatibility(unittest.TestCase):
     def tearDown(self):
-        from jarvis.events.workspace_registry import WorkspaceRegistry
         WorkspaceRegistry.unregister("default")
     def test_h08_event_store_legacy_api(self):
-        from jarvis.events.workspace_registry import WorkspaceRegistry
         WorkspaceRegistry.register("default")
         store = InMemoryEventStore()
         

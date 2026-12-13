@@ -8,7 +8,7 @@ import logging
 import os
 import sys
 import threading
-from typing import Any, Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 from jarvis.agents.capabilities.base import BaseCapability
 from jarvis.agents.capabilities.contracts import CapabilityResult
 from jarvis.agents.contracts import AgentTaskRequest

@@ -1,6 +1,5 @@
 import unittest
-import time
-from jarvis.memory import MemoryEngine, MemoryType, LifecycleState, EvaluationVerdict
+from jarvis.memory import MemoryEngine, EvaluationVerdict
 from jarvis.memory.contracts import MemoryQuery
 
 class TestMemoryOfficialPhaseI(unittest.TestCase):

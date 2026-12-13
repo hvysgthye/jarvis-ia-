@@ -4,7 +4,6 @@ Confirmación Granular ADR-002 y Endpoints Gateway + CLI.
 """
 
 import json
-import os
 import time
 import uuid
 from pathlib import Path
@@ -102,8 +101,7 @@ def test_builtin_7_skills_load_and_target_preserves_output(tmp_path, monkeypatch
             res = client.post(
                 "/api/v1/missions",
                 json={
-                    "intent": "Diagnóstico rápido del estado SRE",
-                    "metadata": {"target": "skill:sre-diagnostics"},
+                    "intent": "Diagnóstico rápido del estado SRE usando skill:sre-diagnostics",
                 },
                 headers={"X-Workspace-ID": ws_id},
             )

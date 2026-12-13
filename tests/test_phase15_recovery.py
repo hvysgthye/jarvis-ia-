@@ -2,7 +2,6 @@ import os
 import time
 import uuid
 import tempfile
-import pytest
 
 from jarvis.bootstrap.configuration import SystemConfiguration
 from jarvis.bootstrap.container import DependencyContainer
@@ -13,7 +12,6 @@ try:
 except ImportError:
     CodigoWorkspaceRegistry = WorkspaceRegistry
 
-from jarvis.events.persistent_event_store import PersistentEventStore
 from jarvis.persistence.sqlite_snapshot_engine import SQLiteSnapshotEngine
 from jarvis.core.contracts import CoreRequest
 

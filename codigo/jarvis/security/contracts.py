@@ -4,12 +4,14 @@ Fase III — Programa A.
 """
 
 from dataclasses import dataclass, field
-from enum import Enum, auto
-from typing import Any, Dict, List, Optional
+from enum import Enum
+from typing import Any, Dict, List
 
 
 class Role(Enum):
     ADMIN = "ADMIN"
+    APPROVER = "APPROVER"
+    AUDITOR = "AUDITOR"
     DEVELOPER = "DEVELOPER"
     OPERATOR = "OPERATOR"
     GUEST = "GUEST"

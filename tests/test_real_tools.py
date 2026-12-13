@@ -3,15 +3,10 @@ Pruebas Unitarias de la Primera Generación de Herramientas Reales de Agentes.
 Fase II — Prioridad 3.
 """
 
-import sys
 import unittest
 import tempfile
 from pathlib import Path
 
-# Añadir directorio 'codigo' al path
-codigo_path = Path(__file__).resolve().parent.parent / "codigo"
-if str(codigo_path) not in sys.path:
-    sys.path.insert(0, str(codigo_path))
 
 from jarvis.agents.tools import (
     ReadFileTool,

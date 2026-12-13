@@ -1,9 +1,6 @@
 import unittest
-import os
-import shutil
 from jarvis.runtime.engine import RuntimeEngine
 from jarvis.core.contracts import CoreRequest
-from jarvis.bootstrap.constitution_validator import ConstitutionViolationException
 
 class TestPhase2Governance(unittest.TestCase):
     def setUp(self):

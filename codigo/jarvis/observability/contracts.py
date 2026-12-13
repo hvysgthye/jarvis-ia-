@@ -4,8 +4,8 @@ Fase III — Programa B.
 """
 
 from dataclasses import dataclass, field
-from enum import Enum, auto
-from typing import Any, Dict, List, Optional
+from enum import Enum
+from typing import Any, Dict, Optional
 
 
 class LogLevel(Enum):

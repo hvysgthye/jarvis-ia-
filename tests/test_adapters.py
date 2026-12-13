@@ -4,20 +4,14 @@ Ecosistema activo: GeminiAdapter, OllamaAdapter, ModelRouter y MockLLMAdapter.
 """
 
 import json
-import sys
 import unittest
-from pathlib import Path
 import httpx
 
-codigo_path = Path(__file__).resolve().parent.parent / "codigo"
-if str(codigo_path) not in sys.path:
-    sys.path.insert(0, str(codigo_path))
 
 from jarvis.adapters import (
     BaseLLMAdapter,
     GeminiAdapter,
     LLMRequest,
-    LLMResponse,
     MockLLMAdapter,
     ModelRouter,
     OllamaAdapter,

@@ -23,7 +23,7 @@ class TestArb6WorkspaceSecurity(unittest.TestCase):
 
     def tearDown(self):
 
-        from jarvis.events.workspace_registry import WorkspaceRegistry
+        pass
 
         # WorkspaceRegistry.clear()
 

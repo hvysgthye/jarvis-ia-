@@ -3,7 +3,7 @@ Gestor de Consenso Multagente (ConsensusManager).
 Fase IV — Programa B.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Dict, List, Optional
 
 

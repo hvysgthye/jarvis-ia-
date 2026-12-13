@@ -7,7 +7,6 @@ para auditora y replay.
 
 import abc
 from typing import List, Optional
-import warnings
 from .contracts import SystemEvent
 from .exceptions import WorkspaceAccessDeniedException
 from .workspace_registry import WorkspaceRegistry

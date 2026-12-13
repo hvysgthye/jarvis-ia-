@@ -16,9 +16,8 @@ from .context_manager import ContextManager
 from .task_router import TaskRouter
 from .orchestrator import Orchestrator
 from .gatekeeper import UserGatekeeper
+from .confirmation_store import PendingConfirmationStore
 from jarvis.events import SystemEventBus
-from jarvis.observability.contracts import TraceContext
-from jarvis.observability.tracing import DistributedTracing
 from typing import Any, Optional
 
 @dataclass(frozen=True)
@@ -32,6 +31,7 @@ class CoreServices:
     event_bus: Optional[SystemEventBus] = None
     snapshot_engine: Optional[Any] = None
     conversation_store: Optional[Any] = None
+    confirmation_store: Optional[PendingConfirmationStore] = None
 
     @classmethod
     def create_default(
@@ -39,6 +39,7 @@ class CoreServices:
         event_bus: Optional[SystemEventBus] = None,
         snapshot_engine: Optional[Any] = None,
         conversation_store: Optional[Any] = None,
+        confirmation_store: Optional[PendingConfirmationStore] = None,
     ) -> "CoreServices":
         from jarvis.agents import AgentEngine
         from jarvis.agents.capabilities.health_check import MissionHealthCheckCapability
@@ -58,4 +59,5 @@ class CoreServices:
             event_bus=event_bus,
             snapshot_engine=snapshot_engine,
             conversation_store=conversation_store,
+            confirmation_store=confirmation_store or PendingConfirmationStore(),
         )

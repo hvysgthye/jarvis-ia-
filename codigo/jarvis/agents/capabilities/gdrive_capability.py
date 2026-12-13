@@ -78,11 +78,21 @@ class GoogleDriveCapability(BaseCapability):
             kwargs["transport"] = self._transport
         return httpx.Client(**kwargs)
 
-    def _resolve_access_token(self) -> Optional[str]:
+    def _resolve_access_token(
+        self,
+        workspace_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> Optional[str]:
+        ws = (workspace_id or "default_workspace").strip() or "default_workspace"
+        uid = (user_id or "default_user").strip() or "default_user"
+        scoped_prefix = f"oauth:google:{ws}:{uid}:"
+
         if self._secret_vault is not None:
             try:
                 tok = (
-                    self._secret_vault.get_secret("GDRIVE_ACCESS_TOKEN")
+                    self._secret_vault.get_secret(f"{scoped_prefix}GDRIVE_ACCESS_TOKEN")
+                    or self._secret_vault.get_secret(f"{scoped_prefix}GOOGLE_ACCESS_TOKEN")
+                    or self._secret_vault.get_secret("GDRIVE_ACCESS_TOKEN")
                     or self._secret_vault.get_secret("GOOGLE_ACCESS_TOKEN")
                 )
                 if tok:
@@ -98,9 +108,21 @@ class GoogleDriveCapability(BaseCapability):
         client_secret = os.environ.get("GOOGLE_CLIENT_SECRET")
         if self._secret_vault is not None:
             try:
-                refresh_tok = refresh_tok or self._secret_vault.get_secret("GOOGLE_REFRESH_TOKEN")
-                client_id = client_id or self._secret_vault.get_secret("GOOGLE_CLIENT_ID")
-                client_secret = client_secret or self._secret_vault.get_secret("GOOGLE_CLIENT_SECRET")
+                refresh_tok = (
+                    self._secret_vault.get_secret(f"{scoped_prefix}GOOGLE_REFRESH_TOKEN")
+                    or refresh_tok
+                    or self._secret_vault.get_secret("GOOGLE_REFRESH_TOKEN")
+                )
+                client_id = (
+                    self._secret_vault.get_secret(f"{scoped_prefix}GOOGLE_CLIENT_ID")
+                    or client_id
+                    or self._secret_vault.get_secret("GOOGLE_CLIENT_ID")
+                )
+                client_secret = (
+                    self._secret_vault.get_secret(f"{scoped_prefix}GOOGLE_CLIENT_SECRET")
+                    or client_secret
+                    or self._secret_vault.get_secret("GOOGLE_CLIENT_SECRET")
+                )
             except Exception:
                 pass
 
@@ -121,8 +143,8 @@ class GoogleDriveCapability(BaseCapability):
                 access_token = token_payload.get("access_token")
                 if access_token and self._secret_vault is not None and hasattr(self._secret_vault, "set_secret"):
                     try:
-                        self._secret_vault.set_secret("GDRIVE_ACCESS_TOKEN", access_token)
-                        self._secret_vault.set_secret("GOOGLE_ACCESS_TOKEN", access_token)
+                        self._secret_vault.set_secret(f"{scoped_prefix}GDRIVE_ACCESS_TOKEN", access_token)
+                        self._secret_vault.set_secret(f"{scoped_prefix}GOOGLE_ACCESS_TOKEN", access_token)
                     except Exception:
                         pass
                 return access_token
@@ -606,7 +628,10 @@ class GoogleDriveCapability(BaseCapability):
             if self._client is not None:
                 return self._execute_with_client(action, params, workspace_id)
 
-            token = self._resolve_access_token()
+            token = self._resolve_access_token(
+                workspace_id=workspace_id,
+                user_id=request.execution_context.user_id,
+            )
             if token:
                 return self._execute_via_rest(action, params, token, workspace_id)
 

@@ -3,16 +3,9 @@ Pruebas Unitarias e Integración Funcional del Subsistema de Agentes Oficial de 
 Directiva — Fase I de Agentes.
 """
 
-import sys
 import unittest
-import time
 from typing import Any, Dict
-from pathlib import Path
 
-# Añadir directorio 'codigo' al path
-codigo_path = Path(__file__).resolve().parent.parent / "codigo"
-if str(codigo_path) not in sys.path:
-    sys.path.insert(0, str(codigo_path))
 
 from jarvis.agents import (
     AgentEngine,
@@ -24,12 +17,10 @@ from jarvis.agents import (
     BaseTool,
     ExecutionContext,
     StepEngine,
-    ToolRegistry,
     ToolResult,
     AgentStepLimitExceeded,
     AgentWorkspaceViolation,
     AgentToolError,
-    AgentPolicyViolation,
 )
 
 

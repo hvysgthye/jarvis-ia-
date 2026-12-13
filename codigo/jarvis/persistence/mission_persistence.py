@@ -3,7 +3,7 @@ Persistencia de Misiones y Reportes (MissionPersistenceManager).
 Fase III — Programa D.
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 
 class MissionPersistenceManager:

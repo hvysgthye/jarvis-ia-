@@ -3,7 +3,7 @@ Optimidador de Políticas de Ejecución (PolicyOptimizer).
 Fase IV — Programa D.
 """
 
-from typing import Dict, List, Any
+from typing import Dict, Any
 
 
 class PolicyOptimizer:

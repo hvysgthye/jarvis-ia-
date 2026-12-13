@@ -4,9 +4,7 @@ Permite interactuar de forma segura con un sistema de archivos tipo Obsidian,
 confinando las operaciones al workspace autorizado del ExecutionContext.
 """
 
-import os
 from pathlib import Path
-from typing import Optional
 from .base import BaseCapability
 from .contracts import CapabilityResult
 from jarvis.agents.contracts import AgentTaskRequest

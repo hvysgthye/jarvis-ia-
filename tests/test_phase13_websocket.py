@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 from starlette import status
 from starlette.websockets import WebSocketDisconnect
 
-from jarvis.gateway.api import app, get_container
+from jarvis.gateway.api import app
 from jarvis.bootstrap.container import DependencyContainer
 from jarvis.events.contracts import SystemEvent
 from jarvis.events.workspace_registry import WorkspaceRegistry

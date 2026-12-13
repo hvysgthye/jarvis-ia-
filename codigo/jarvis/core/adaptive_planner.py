@@ -3,9 +3,7 @@ Planificador Adaptativo de Misiones (AdaptiveMissionPlanner).
 Fase IV — Programa E.
 """
 
-from typing import List
 from jarvis.core.mission_planner import MissionDAG, MissionPlanner, MissionTaskNode
-from jarvis.core.contracts import EnrichedContext, ParsedIntent
 
 
 class AdaptiveMissionPlanner(MissionPlanner):

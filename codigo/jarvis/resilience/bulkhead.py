@@ -3,7 +3,6 @@ Aislamiento de Recursos (Bulkhead Pattern).
 Fase III — Programa E.
 """
 
-from typing import Dict
 
 
 class BulkheadFullException(Exception):

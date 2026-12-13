@@ -3,22 +3,16 @@ Pruebas de Integración Cognitiva de la Fase IV de JARVIS AI.
 Verifica la unificación de Razonamiento, Reflexión, Multagentes, Consenso, Grafo de Conocimiento, Memoria a Largo Plazo, Aprendizaje, Planificación Adaptativa y Automejora.
 """
 
-import sys
 import unittest
-from pathlib import Path
 
-# Añadir directorio 'codigo' al path
-codigo_path = Path(__file__).resolve().parent.parent / "codigo"
-if str(codigo_path) not in sys.path:
-    sys.path.insert(0, str(codigo_path))
 
 from jarvis.runtime import RuntimeEngine, RuntimeState
 from jarvis.cognition import InternalCritic, ReasoningEngine, ReflectionEngine
-from jarvis.cognition.improvement import EvaluationEngine, SelfImprovementEngine
+from jarvis.cognition.improvement import SelfImprovementEngine
 from jarvis.agents.specialized import CodingAgent, ResearchAgent
 from jarvis.agents.cooperation import ConsensusManager, Proposal, Vote
 from jarvis.memory.longterm import KnowledgeGraphManager, LongTermMemoryManager, MemoryType
-from jarvis.learning import ExperienceCollector, PatternMiner, SkillExtractor, SkillLibrary
+from jarvis.learning import ExperienceCollector, PatternMiner
 from jarvis.agents.tool_intelligence import ToolMetrics, ToolRanker
 from jarvis.core.adaptive_planner import AdaptiveMissionPlanner
 from jarvis.core.contracts import EnrichedContext, IntentType, ParsedIntent

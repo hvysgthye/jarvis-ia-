@@ -1,7 +1,6 @@
 import unittest
 from pathlib import Path
 import tempfile
-import uuid
 import dataclasses
 from unittest.mock import patch
 
@@ -9,7 +8,6 @@ from jarvis.bootstrap.providers import SystemProviders
 from jarvis.bootstrap.configuration import SystemConfiguration
 from jarvis.events import SystemEventBus
 
-from jarvis.core.engine import CoreEngine
 from jarvis.core.contracts import CoreRequest
 
 from jarvis.agents.contracts import AgentTaskRequest

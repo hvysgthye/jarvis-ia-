@@ -16,7 +16,7 @@ from jarvis.agents.contracts import (
     StepResult,
     ToolCall,
 )
-from jarvis.agents.exceptions import AgentPolicyViolation, AgentToolError
+from jarvis.agents.exceptions import AgentToolError
 from jarvis.agents.tool_registry import ToolRegistry
 from jarvis.cognition.engine import CognitiveEngine
 from jarvis.memory.contracts import MemoryQuery

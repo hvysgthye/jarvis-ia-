@@ -5,7 +5,7 @@ Clase base abstracta que permite la incorporación de múltiples canales sin mod
 
 from abc import ABC, abstractmethod
 from typing import Any, Dict
-from .contracts import GatewayResponse, InboundChannelRequest
+from .contracts import GatewayResponse
 
 
 class BaseChannelAdapter(ABC):

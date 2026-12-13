@@ -1,14 +1,12 @@
 import os
 import time
 import tempfile
-from typing import Dict, Any
 
 from jarvis.bootstrap.configuration import SystemConfiguration
 from jarvis.bootstrap.container import DependencyContainer
-from jarvis.events.contracts import SystemEvent
 from jarvis.events.workspace_registry import WorkspaceRegistry
 from jarvis.core.contracts import ExecutionPlan, EnrichedContext
-from jarvis.observability.tracing import TraceContext, DistributedTracing
+from jarvis.observability.tracing import TraceContext
 
 def test_swarm_tracing():
     print("Testing ARB-17 Swarm Tracing")

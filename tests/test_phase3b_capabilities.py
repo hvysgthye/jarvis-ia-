@@ -1,18 +1,11 @@
 import unittest
-import time
-from typing import Optional
 from jarvis.runtime.engine import RuntimeEngine
-from jarvis.core.engine import CoreEngine, CoreRequest
 from jarvis.core.lifecycle import CoreState
-from jarvis.gateway.engine import GatewayEngine
-from jarvis.gateway.contracts import InboundChannelRequest
 from jarvis.gateway.cli_adapter import CLIChannelAdapter
-from jarvis.events.exceptions import WorkspaceAccessDeniedException
 from jarvis.events.workspace_registry import WorkspaceRegistry
 from jarvis.agents.capabilities.registry import CapabilityRegistry
 from jarvis.agents.capabilities.health_check import MissionHealthCheckCapability
-from jarvis.agents.capabilities.exceptions import UnknownCapabilityException, DuplicateCapabilityException, InvalidCapabilityNameException
-from jarvis.agents.capabilities.contracts import CapabilityResult
+from jarvis.agents.capabilities.exceptions import DuplicateCapabilityException, InvalidCapabilityNameException
 from jarvis.agents.contracts import AgentTaskRequest, ExecutionContext
 
 class DummyCapability(MissionHealthCheckCapability):

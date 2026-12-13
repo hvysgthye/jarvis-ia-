@@ -88,7 +88,6 @@ from jarvis.runtime.autonomy_engine import (
 )
 from jarvis.runtime.autonomy_store import (
     AutonomyCadenceAndIdempotencyStore,
-    AutonomyLevel,
 )
 from jarvis.workspaces import (
     EpistemicStance,

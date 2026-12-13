@@ -3,22 +3,14 @@ Pruebas Unitarias e Integración Funcional del Gateway Oficial de JARVIS AI.
 Misión 007 — Fase I.
 """
 
-import sys
 import unittest
-import time
-from pathlib import Path
 
-# Añadir directorio 'codigo' al path
-codigo_path = Path(__file__).resolve().parent.parent / "codigo"
-if str(codigo_path) not in sys.path:
-    sys.path.insert(0, str(codigo_path))
 
 from jarvis.core import CoreEngine, CoreState
 from jarvis.gateway import (
     CLIChannelAdapter,
     GatewayEngine,
     GatewayStatus,
-    GatewayValidationError,
     InboundChannelRequest,
 )
 

@@ -1,7 +1,5 @@
 import unittest
 import time
-import uuid
-from typing import Optional
 from jarvis.events.contracts import SystemEvent
 from jarvis.events.event_bus import SystemEventBus
 from jarvis.events.event_store import InMemoryEventStore
@@ -37,7 +35,7 @@ class TestArb5CausationWorkspace(unittest.TestCase):
 
     def tearDown(self):
 
-        from jarvis.events.workspace_registry import WorkspaceRegistry
+        pass
 
         # WorkspaceRegistry.clear()
 
@@ -56,7 +54,6 @@ class TestArb5CausationWorkspace(unittest.TestCase):
 
         self.executor.run_execution_cycle(task_req)
         
-        import time
         time.sleep(0.1)
         self.bus.stop()
         
@@ -89,7 +86,6 @@ class TestArb5CausationWorkspace(unittest.TestCase):
         # Se genera un evento de MemoryRead
         self.memory.query_context(query)
 
-        import time
         time.sleep(0.1)
         self.bus.stop()
 

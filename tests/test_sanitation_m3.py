@@ -4,7 +4,6 @@ Repository Sanitation — Council Review.
 """
 import sys
 import os
-import queue
 import sqlite3
 import tempfile
 import threading

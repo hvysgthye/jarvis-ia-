@@ -1,14 +1,6 @@
 import unittest
 import time
-import os
-import sys
-import tempfile
-from pathlib import Path
 
-# Configurar path para modulo codigo
-codigo_path = Path(__file__).resolve().parent.parent / "codigo"
-if str(codigo_path) not in sys.path:
-    sys.path.insert(0, str(codigo_path))
 
 from jarvis.bootstrap import DependencyContainer
 from jarvis.runtime.engine import RuntimeEngine

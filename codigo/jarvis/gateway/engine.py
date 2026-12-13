@@ -4,9 +4,8 @@ Facade central de frontera que coordina validación, normalización, despacho y 
 """
 
 import time
-from typing import Optional
 
-from jarvis.core import CoreEngine, CoreState
+from jarvis.core import CoreEngine
 from .contracts import (
     GatewayErrorDetails,
     GatewayResponse,

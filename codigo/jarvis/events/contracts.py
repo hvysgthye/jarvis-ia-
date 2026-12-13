@@ -6,9 +6,8 @@ Define los eventos oficiales del sistema con garantías de deep immutability.
 
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Dict, Optional, Mapping
+from typing import Any, Optional, Mapping
 
-import copy
 from .exceptions import InvalidEventPayloadException
 
 def _deep_freeze(obj: Any, visited: Optional[set] = None) -> Any:

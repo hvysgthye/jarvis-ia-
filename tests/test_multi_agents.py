@@ -3,14 +3,8 @@ Pruebas Unitarias de Agentes Especializados (codigo/agents/specialized/).
 Fase IV — Programa B.
 """
 
-import sys
 import unittest
-from pathlib import Path
 
-# Añadir directorio 'codigo' al path
-codigo_path = Path(__file__).resolve().parent.parent / "codigo"
-if str(codigo_path) not in sys.path:
-    sys.path.insert(0, str(codigo_path))
 
 from jarvis.agents.contracts import AgentTaskRequest, ExecutionContext
 from jarvis.agents.specialized import (

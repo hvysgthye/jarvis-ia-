@@ -148,7 +148,9 @@ class SystemConfiguration:
             raise ValueError(f"{env_name} invalido: '{url_value}'. Debe usar esquema http o https.")
 
     def validate_production_readiness(self) -> None:
-        """Verifica que en modo real/producción, el proveedor (Gemini/Ollama/Router) y credenciales sean válidos."""
+        """Verifica que en modo real/producción, proveedor LLM, seguridad, bóveda y credenciales sean válidos (fail-closed)."""
+        is_production = (self.environment or "").strip().lower() == "production"
+
         if self.infrastructure_mode == "real":
             if self.llm_provider in ("openai", "anthropic"):
                 raise ValueError(
@@ -160,7 +162,7 @@ class SystemConfiguration:
                     f"Proveedor LLM no soportado en modo real: '{self.llm_provider}'. "
                     f"Válidos: {sorted(_VALID_LLM_PROVIDERS)}"
                 )
-            if self.environment == "production" and self.llm_provider == "mock":
+            if is_production and self.llm_provider == "mock":
                 raise ValueError(
                     "Configuracion inconsistente: JARVIS_INFRA_MODE=real en ambiente 'production' "
                     "no es compatible con JARVIS_LLM_PROVIDER=mock. "
@@ -177,3 +179,55 @@ class SystemConfiguration:
                     raise ValueError("Router requiere GEMINI_API_KEY o OLLAMA_BASE_URL configurado.")
                 if has_ollama:
                     self._validate_http_url(self.ollama_host, "OLLAMA_BASE_URL")
+
+        if is_production:
+            # 1. Autenticación HTTP/WS obligatoria en producción (jamás permitir disable silencioso)
+            raw_auth = os.environ.get("JARVIS_AUTH_ENABLED", "true").strip().lower()
+            if raw_auth in ("false", "0", "no", "off"):
+                raise ValueError(
+                    "Configuracion insegura en production: JARVIS_AUTH_ENABLED debe ser 'true' (fail-closed)."
+                )
+
+            # 2. Clave maestra externa obligatoria fuera del directorio de datos (/app/data)
+            master_key = os.environ.get("JARVIS_SECRET_MASTER_KEY", "").strip()
+            if not master_key or len(master_key) < 16:
+                raise ValueError(
+                    "JARVIS_SECRET_MASTER_KEY es obligatorio en production (>= 16 caracteres) y debe proveerse externamente."
+                )
+            key_file_env = os.environ.get("JARVIS_SECRET_MASTER_KEY_FILE", "").strip()
+            if key_file_env:
+                norm_key_file = os.path.normcase(os.path.abspath(key_file_env))
+                data_dirs = [os.path.normcase(os.path.abspath("/app/data"))]
+                if self.db_path and self.db_path != ":memory:" and not str(self.db_path).startswith("file:"):
+                    db_dir = os.path.dirname(os.path.abspath(self.db_path))
+                    if db_dir:
+                        data_dirs.append(os.path.normcase(db_dir))
+                for d_dir in data_dirs:
+                    try:
+                        common = os.path.commonpath([d_dir, norm_key_file])
+                    except ValueError:
+                        continue
+                    if common == d_dir:
+                        raise ValueError(
+                            "JARVIS_SECRET_MASTER_KEY_FILE no puede residir dentro del volumen de datos (/app/data)."
+                        )
+
+            # 3. Al menos una credencial administrativa fuerte configurada (evitar lockout silencioso)
+            api_token = os.environ.get("JARVIS_API_TOKEN", "").strip()
+            has_valid_token = (
+                bool(api_token)
+                and api_token != "change-me-strong-bootstrap-token"
+                and len(api_token) >= 16
+            )
+            admin_user = os.environ.get("JARVIS_ADMIN_USERNAME", "").strip()
+            admin_pass = os.environ.get("JARVIS_ADMIN_PASSWORD", "")
+            if admin_user and admin_pass and len(admin_pass) < 12:
+                raise ValueError(
+                    "JARVIS_ADMIN_PASSWORD en production debe tener al menos 12 caracteres."
+                )
+            has_valid_admin = bool(admin_user and len(admin_pass) >= 12)
+            if not has_valid_token and not has_valid_admin:
+                raise ValueError(
+                    "Configuracion incompleta en production: define JARVIS_API_TOKEN (>= 16 chars) "
+                    "o JARVIS_ADMIN_USERNAME + JARVIS_ADMIN_PASSWORD (>= 12 chars)."
+                )

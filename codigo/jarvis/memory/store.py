@@ -1,11 +1,10 @@
-import json
 import os
 import sqlite3
 from abc import ABC, abstractmethod
-from typing import List, Optional, Tuple
+from typing import Optional
 from contextlib import contextmanager
 
-from .models import CognitiveMemory, MemoryType, Lifecycle
+from .models import CognitiveMemory, Lifecycle
 
 class IMemoryStore(ABC):
     @abstractmethod

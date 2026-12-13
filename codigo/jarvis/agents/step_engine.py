@@ -20,13 +20,10 @@ from typing import Any, Dict, Optional, Tuple
 from jarvis.events import SystemEvent, SystemEventBus
 from .contracts import (
     AgentTaskRequest,
-    ExecutionContext,
     StepResult,
     ToolCall,
-    ToolResult,
 )
 from .exceptions import (
-    AgentAuthorizationError,
     AgentPolicyViolation,
     AgentStepLimitExceeded,
     AgentWorkspaceViolation,
@@ -74,10 +71,27 @@ class StepEngine:
             raise AgentWorkspaceViolation("Workspace ID no especificado en la Task (ADR-003).")
 
     def validate_policy(self, request: AgentTaskRequest, tool: BaseTool) -> None:
-        """Paso 2 del Ciclo Constitucional: Validar políticas y detección ADR-002."""
+        """Paso 2 del Ciclo Constitucional: Validar políticas y detección ADR-002 con prueba HMAC."""
+        from jarvis.security.signature import EventSigner
+
+        policies = request.execution_context.security_policies or {}
+        proof_sig = str(policies.get("confirmation_proof") or "")
+        confirmed_by = str(policies.get("confirmed_by") or "")
+        confirmed_target = str(policies.get("confirmed_target") or "")
         is_user_confirmed = bool(
-            (request.parameters or {}).get("user_confirmed")
-            or (request.execution_context.security_policies or {}).get("user_confirmed")
+            proof_sig
+            and confirmed_by
+            and EventSigner.verify_confirmation_plan(
+                request.mission_id,
+                request.execution_context.workspace_id,
+                {
+                    "mission_id": str(request.mission_id),
+                    "workspace_id": str(request.execution_context.workspace_id),
+                    "target_capability": confirmed_target,
+                    "approved_by": confirmed_by,
+                },
+                proof_sig,
+            )
         )
         if tool.requires_confirmation and not is_user_confirmed:
             raise AgentPolicyViolation(

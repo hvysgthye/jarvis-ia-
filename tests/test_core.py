@@ -3,24 +3,16 @@ Pruebas Unitarias e Integración Funcional del Core Oficial de JARVIS AI.
 Misión 005 — Auditoría y Endurecimiento de la Fase I.
 """
 
-import sys
 import unittest
 import time
-from pathlib import Path
 
-# Añadir directorio 'codigo' al path para importación limpia
-codigo_path = Path(__file__).resolve().parent.parent / "codigo"
-if str(codigo_path) not in sys.path:
-    sys.path.insert(0, str(codigo_path))
 
 from jarvis.core import (
     CoreEngine,
     CoreRequest,
     CoreStatus,
     CoreState,
-    IntentType,
     CoreException,
-    ContextResolutionException,
 )
 
 

@@ -2,13 +2,10 @@ import pytest
 from fastapi.testclient import TestClient
 import uuid
 import time
-import asyncio
 from concurrent.futures import ThreadPoolExecutor
 
 from jarvis.gateway.api import app, get_container
 from jarvis.bootstrap.container import DependencyContainer
-from jarvis.events.event_bus import SystemEventBus
-from jarvis.core.engine import CoreEngine
 
 from jarvis.events.workspace_registry import WorkspaceRegistry
 

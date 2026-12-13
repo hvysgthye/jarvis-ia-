@@ -21,10 +21,8 @@ class TrackerSubscriber(EventSubscriber):
 
 class TestArb6EventLineage(unittest.TestCase):
     def tearDown(self):
-        from jarvis.events.workspace_registry import WorkspaceRegistry
         WorkspaceRegistry._authorized_workspaces.discard("tenant_1")
     def test_h03_causation_chain(self):
-        from jarvis.events.workspace_registry import WorkspaceRegistry
         WorkspaceRegistry.register("tenant_1")
         store = InMemoryEventStore()
         bus = SystemEventBus(store=store)

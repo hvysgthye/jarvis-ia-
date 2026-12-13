@@ -10,7 +10,7 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional
 from jarvis.memory.governance import MemoryGovernanceController
-from .contracts import BackupMetadata, SnapshotData
+from .contracts import BackupMetadata
 from .snapshot import SnapshotEngine
 
 

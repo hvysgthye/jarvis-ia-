@@ -4,7 +4,7 @@ Fase III — Programa E.
 """
 
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable
 from .contracts import CircuitState
 
 

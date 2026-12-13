@@ -120,7 +120,7 @@ class TestPhase10Learning(unittest.TestCase):
 
     def test_f10_g_adulterated_experience_rejection(self):
         # Attempt to insert an experience directly via MemoryEngine bypassing lineage/causation
-        from jarvis.memory.contracts import MemoryItem, LifecycleState
+        from jarvis.memory.contracts import MemoryItem
         bad_item = MemoryItem(memory_id="bad1", workspace_id="ws_test", memory_type=MemoryType.EPISODIC, content="fake", metadata={})
         self.memory_engine.save_confirmed_item(bad_item)
         # 2 valid ones

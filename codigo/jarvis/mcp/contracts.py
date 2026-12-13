@@ -5,7 +5,7 @@ Contratos inmutables del Cliente MCP (Model Context Protocol JSON-RPC 2.0).
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Optional, Tuple
 
 
 def _freeze_mcp(val: Any) -> Any:

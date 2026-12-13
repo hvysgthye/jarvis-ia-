@@ -138,16 +138,49 @@ class Orchestrator:
                     "target",
                     "is_recovery",
                     "tool_params",
+                    "user_confirmed",
+                    "confirmed_by",
+                    "confirmation_proof",
+                    "confirmed_target",
+                    "confirmation_signature",
+                    "confirmation_ticket_id",
+                    "security_policies",
+                    "frozen_plan",
+                    "internal_plan",
                 }
                 for m_k, m_v in (context.session_metadata or {}).items():
                     if m_k not in _internal_meta_keys and m_k not in task_params:
                         task_params[m_k] = m_v
-                if isinstance((context.session_metadata or {}).get("tool_params"), dict):
-                    task_params.update(context.session_metadata["tool_params"])
 
-                user_confirmed = bool((context.session_metadata or {}).get("user_confirmed", False))
-                if user_confirmed:
-                    task_params["user_confirmed"] = True
+                # ADR-002: Propagar confirmación ÚNICAMENTE cuando existe prueba HMAC firmada por el servidor.
+                from .confirmation_store import verify_server_confirmation_proof
+
+                session_meta = context.session_metadata or {}
+                proof_sig = str(session_meta.get("confirmation_proof") or "")
+                confirmed_by = str(session_meta.get("confirmed_by") or "")
+                confirmed_target = str(session_meta.get("confirmed_target") or "")
+                selected_target = reasoning_plan.selected_hypothesis.target_capability
+
+                server_confirmed = bool(
+                    proof_sig
+                    and confirmed_by
+                    and confirmed_target == selected_target
+                    and verify_server_confirmation_proof(
+                        mission_id=corr_id,
+                        workspace_id=context.workspace_id,
+                        target_capability=confirmed_target,
+                        approved_by=confirmed_by,
+                        signature=proof_sig,
+                    )
+                )
+                sec_policies: Dict[str, Any] = {}
+                if server_confirmed:
+                    sec_policies = {
+                        "user_confirmed": True,
+                        "confirmed_by": confirmed_by,
+                        "confirmed_target": confirmed_target,
+                        "confirmation_proof": proof_sig,
+                    }
 
                 if isinstance(plan.intent, str):
                     raw_msg = plan.intent
@@ -156,7 +189,6 @@ class Orchestrator:
                 else:
                     raw_msg = ""
 
-                selected_target = reasoning_plan.selected_hypothesis.target_capability
                 if selected_target == "LLM_CAPABILITY" and not task_params.get("prompt"):
                     task_params["prompt"] = raw_msg or reasoning_plan.selected_hypothesis.description
 
@@ -178,7 +210,7 @@ class Orchestrator:
                         workspace_id=context.workspace_id,
                         user_id=context.user_id,
                         active_memory_snippets=memory_snippets,
-                        security_policies={"user_confirmed": user_confirmed},
+                        security_policies=sec_policies,
                     ),
                     parameters=task_params
                 )

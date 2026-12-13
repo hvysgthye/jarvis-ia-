@@ -3,7 +3,7 @@ Inyección de Fallos Controlados (ChaosTestingEngine).
 Fase III — Programa E.
 """
 
-from typing import Dict, Optional
+from typing import Dict
 
 
 class ChaosInjectionException(Exception):

@@ -1,7 +1,6 @@
 import tempfile
 import unittest
 import os
-import uuid
 from types import MappingProxyType
 from jarvis.memory.persistent_vector_provider import PersistentVectorProvider
 from jarvis.memory.embedding import DeterministicEmbeddingProvider

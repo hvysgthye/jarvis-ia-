@@ -12,7 +12,9 @@ class RBACManager:
     RESERVED_INTERNAL_WORKSPACES = frozenset({"system", "system_security"})
 
     DEFAULT_ROLE_PERMISSIONS = {
-        Role.ADMIN: ["read", "write", "execute", "admin", "*"],
+        Role.ADMIN: ["read", "write", "execute", "approve", "audit", "admin", "*"],
+        Role.APPROVER: ["read", "approve"],
+        Role.AUDITOR: ["read", "audit"],
         Role.DEVELOPER: ["read", "write", "execute"],
         Role.OPERATOR: ["read", "execute"],
         Role.GUEST: ["read"],

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Local operational launcher for JARVIS Modular v0.13.0+ (127.0.0.1 loopback-only).
 
@@ -395,35 +395,44 @@ $OllamaEnv = @{
     OLLAMA_KEEP_ALIVE        = "30s"
 }
 
-$EffectiveAuthEnabled = if (Test-Path "Env:JARVIS_AUTH_ENABLED") {
-    [Environment]::GetEnvironmentVariable("JARVIS_AUTH_ENABLED", "Process")
-} else {
-    "false"
+$GatewayEnv = @{
+    PYTHONPATH               = $EffectivePyPath
+    PYTHONDONTWRITEBYTECODE  = "1"
+    JARVIS_WORKSPACE_ID      = $WorkspaceId
+    JARVIS_LLM_PROVIDER      = "ollama"
+    OLLAMA_HOST              = "${LoopbackHost}:${OllamaPort}"
+    OLLAMA_BASE_URL          = "http://${LoopbackHost}:${OllamaPort}"
+    JARVIS_OLLAMA_MODEL      = "gemma3:4b-it-qat"
+    OLLAMA_MODEL             = "gemma3:4b-it-qat"
+    JARVIS_DATA_DIR          = $LiveDataDir
+    JARVIS_DB_PATH           = (Join-Path $LiveDataDir "jarvis.db")
+    JARVIS_VECTOR_DB_PATH    = (Join-Path $LiveDataDir "vector.db")
+    JARVIS_TELEMETRY_DB_PATH = (Join-Path $LiveDataDir "telemetry.db")
+    JARVIS_RAG_DB_PATH       = (Join-Path $LiveDataDir "rag_local.db")
 }
 
-$GatewayEnv = @{
-    PYTHONPATH              = $EffectivePyPath
-    PYTHONDONTWRITEBYTECODE = "1"
-    JARVIS_WORKSPACE_ID     = $WorkspaceId
-    JARVIS_LLM_PROVIDER     = "ollama"
-    OLLAMA_HOST             = "${LoopbackHost}:${OllamaPort}"
-    OLLAMA_BASE_URL         = "http://${LoopbackHost}:${OllamaPort}"
-    OLLAMA_MODEL            = "gemma3:4b-it-qat"
-    JARVIS_AUTH_ENABLED     = $EffectiveAuthEnabled
-    JARVIS_DATA_DIR         = $LiveDataDir
-    JARVIS_RAG_DB_PATH      = (Join-Path $LiveDataDir "rag_local.db")
+# Respeta JARVIS_AUTH_ENABLED de .env (por defecto fail-closed = true en SystemConfiguration).
+# Solo se propaga si el operador lo definió explícitamente en el entorno actual; jamás se fuerza "false".
+$EffectiveAuthDisplay = "<from .env / default true>"
+if (Test-Path "Env:JARVIS_AUTH_ENABLED") {
+    $explicitAuth = [Environment]::GetEnvironmentVariable("JARVIS_AUTH_ENABLED", "Process")
+    if (-not [string]::IsNullOrWhiteSpace($explicitAuth)) {
+        $GatewayEnv["JARVIS_AUTH_ENABLED"] = $explicitAuth.Trim()
+        $EffectiveAuthDisplay = $explicitAuth.Trim()
+    }
 }
 
 $CockpitEnv = @{
-    NEXT_TELEMETRY_DISABLED = "1"
-    NEXT_PUBLIC_API_URL     = "http://${LoopbackHost}:${GatewayPort}"
-    JARVIS_WORKSPACE_ID     = $WorkspaceId
-    PORT                    = "$CockpitPort"
-    HOSTNAME                = $LoopbackHost
+    NEXT_TELEMETRY_DISABLED    = "1"
+    NEXT_PUBLIC_JARVIS_API_URL = "http://${LoopbackHost}:${GatewayPort}"
+    NEXT_PUBLIC_API_URL        = "http://${LoopbackHost}:${GatewayPort}"
+    JARVIS_WORKSPACE_ID        = $WorkspaceId
+    PORT                       = "$CockpitPort"
+    HOSTNAME                   = $LoopbackHost
 }
 
 $OllamaArgs = @("serve")
-$GatewayArgs = @("-m", "uvicorn", "jarvis.bootstrap:create_api_app", "--factory", "--host", $LoopbackHost, "--port", "$GatewayPort")
+$GatewayArgs = @("-m", "uvicorn", "jarvis.runtime:create_runtime_api_app", "--factory", "--host", $LoopbackHost, "--port", "$GatewayPort")
 $CockpitWorkDir = if ($StandaloneExists) { $StandaloneDir } else { $FrontendDir }
 $CockpitArgs = if ($StandaloneExists) {
     @("server.js")
@@ -461,9 +470,9 @@ if ($DryRun) {
     Write-Host "  Healthcheck : GET $OllamaHealthUrl (timeout=${HealthTimeoutSeconds}s)"
     Write-Host ""
     Write-Host "[2/3] fastapi-gateway"
-    Write-Host "  Command     : `"$PythonExe`" -m uvicorn jarvis.bootstrap:create_api_app --factory --host $LoopbackHost --port $GatewayPort"
+    Write-Host "  Command     : `"$PythonExe`" -m uvicorn jarvis.runtime:create_runtime_api_app --factory --host $LoopbackHost --port $GatewayPort"
     Write-Host "  WorkDir     : $RepoRoot"
-    Write-Host "  Env         : PYTHONPATH=codigo ($EffectivePyPath); PYTHONDONTWRITEBYTECODE=1; JARVIS_WORKSPACE_ID=$WorkspaceId; JARVIS_LLM_PROVIDER=$($GatewayEnv['JARVIS_LLM_PROVIDER']); OLLAMA_MODEL=$($GatewayEnv['OLLAMA_MODEL']); OLLAMA_BASE_URL=$($GatewayEnv['OLLAMA_BASE_URL'])"
+    Write-Host "  Env         : PYTHONPATH=codigo ($EffectivePyPath); PYTHONDONTWRITEBYTECODE=1; JARVIS_WORKSPACE_ID=$WorkspaceId; JARVIS_AUTH_ENABLED=$EffectiveAuthDisplay; JARVIS_LLM_PROVIDER=$($GatewayEnv['JARVIS_LLM_PROVIDER']); JARVIS_OLLAMA_MODEL=$($GatewayEnv['JARVIS_OLLAMA_MODEL']); OLLAMA_BASE_URL=$($GatewayEnv['OLLAMA_BASE_URL'])"
     Write-Host "  Healthcheck : GET $GatewayHealthUrl (timeout=${HealthTimeoutSeconds}s)"
     Write-Host ""
     $CockpitCmdPreview = if ($StandaloneExists) {

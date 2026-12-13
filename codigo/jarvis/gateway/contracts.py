@@ -3,7 +3,7 @@ Contratos y Estructuras de Datos del Gateway Oficial de JARVIS AI.
 """
 
 from dataclasses import dataclass, field
-from enum import Enum, auto
+from enum import Enum
 from typing import Any, Dict, Optional
 
 

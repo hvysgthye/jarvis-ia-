@@ -1,23 +1,16 @@
-from jarvis.events.workspace_registry import WorkspaceRegistry
 """
 Pruebas Unitarias del Subsistema de Runtime Operacional (codigo/runtime/).
 Misión 022 & Fase II.
 """
 
-import sys
-import unittest
-import time
-from pathlib import Path
+from jarvis.events.workspace_registry import WorkspaceRegistry
 
-# Añadir directorio 'codigo' al path
-codigo_path = Path(__file__).resolve().parent.parent / "codigo"
-if str(codigo_path) not in sys.path:
-    sys.path.insert(0, str(codigo_path))
+import unittest
+
 
 from jarvis.runtime import (
     RuntimeEngine,
     RuntimeState,
-    HealthStatus,
     RuntimeReport,
 )
 from jarvis.gateway import CLIChannelAdapter
@@ -29,7 +22,6 @@ class TestRuntimeEngine(unittest.TestCase):
         self.runtime = RuntimeEngine()
 
     def tearDown(self):
-        from jarvis.events.workspace_registry import WorkspaceRegistry
         WorkspaceRegistry._authorized_workspaces.discard("workspace_runtime")
         if self.runtime.state != RuntimeState.STOPPED:
             self.runtime.shutdown()
@@ -54,7 +46,6 @@ class TestRuntimeEngine(unittest.TestCase):
         self.assertIn("CoreEngine", report.health_map)
 
     def test_03_end_to_end_request_execution_under_running_runtime(self):
-        from jarvis.events.workspace_registry import WorkspaceRegistry
         WorkspaceRegistry.register("workspace_runtime")
         """Verifica el procesamiento exitoso de una solicitud mientras el Runtime está en RUNNING."""
         self.runtime.bootstrap_and_start()

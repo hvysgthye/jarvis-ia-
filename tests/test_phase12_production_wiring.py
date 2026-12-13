@@ -51,6 +51,9 @@ class TestPhase12ProductionWiring(unittest.TestCase):
             {
                 "JARVIS_ENV": "production",
                 "JARVIS_INFRA_MODE": "real",
+                "JARVIS_AUTH_ENABLED": "true",
+                "JARVIS_SECRET_MASTER_KEY": "prod-master-key-external-32bytes!",
+                "JARVIS_API_TOKEN": "prod-bootstrap-token-32bytes-ok!",
                 "JARVIS_LLM_PROVIDER": "gemini",
                 "GEMINI_API_KEY": "AIza-test-key",
                 "JARVIS_DB_PATH": db_path,
@@ -77,6 +80,9 @@ class TestPhase12ProductionWiring(unittest.TestCase):
             {
                 "JARVIS_ENV": "production",
                 "JARVIS_INFRA_MODE": "real",
+                "JARVIS_AUTH_ENABLED": "true",
+                "JARVIS_SECRET_MASTER_KEY": "prod-master-key-external-32bytes!",
+                "JARVIS_API_TOKEN": "prod-bootstrap-token-32bytes-ok!",
                 "JARVIS_LLM_PROVIDER": "router",
                 "JARVIS_PRIMARY_PROVIDER": "gemini",
                 "JARVIS_LLM_FALLBACK_PROVIDER": "ollama",

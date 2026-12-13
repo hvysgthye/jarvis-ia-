@@ -1,8 +1,7 @@
 import unittest
-import ast
 import tempfile
 import os
-from jarvis.bootstrap.constitution_validator import ConstitutionValidator, ConstitutionViolationException
+from jarvis.bootstrap.constitution_validator import ConstitutionValidator
 
 class TestArb6ConstitutionDynamicBypass(unittest.TestCase):
     def setUp(self):

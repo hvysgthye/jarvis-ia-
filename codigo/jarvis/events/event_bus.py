@@ -6,22 +6,32 @@ Incluye concurrencia asincrona (ARB-6) con orden estricto por workspace y backpr
 Aplica ARB-12-B (Async Reactor) con pools acotados para FAST, IO_BOUND y CPU_BOUND.
 """
 
+from collections import OrderedDict
+from collections.abc import Mapping
 import queue
 import threading
 import logging
 from typing import Dict, List, Optional, Any
+from jarvis.security.signature import EventSigner
 from .contracts import SystemEvent
 from .publishers import EventPublisher
 from .subscribers import EventSubscriber, SubscriberPool
 from .event_store import EventStore
+from .exceptions import (
+    EventStorageException,
+    InvalidEventPayloadException,
+    EventBusBackpressureException,
+)
 
 # Logger dedicado a fallos de bus
 logger = logging.getLogger("SystemEventBus")
 
-from .exceptions import EventStorageException, InvalidEventPayloadException, WorkspaceAccessDeniedException, EventBusBackpressureException
-
 CRITICAL_EVENTS = {
+    "MissionReceived",
     "MissionAccepted",
+    "ConfirmationRequested",
+    "ConfirmationApproved",
+    "MissionRejected",
     "MissionCompleted",
     "MissionFailed",
     "AgentExecutionStarted",
@@ -31,8 +41,20 @@ CRITICAL_EVENTS = {
     "RuntimeBootstrapping",
     "RuntimeStopped",
     "CoreStarted",
-    "CoreStopped"
+    "CoreStopped",
 }
+
+SIGNED_AUDIT_EVENTS = frozenset(
+    {
+        "SecurityAlert",
+        "ConfirmationRequested",
+        "ConfirmationApproved",
+        "MissionRejected",
+        "MissionCompleted",
+        "MissionFailed",
+    }
+)
+
 
 class SystemEventBus(EventPublisher):
     """
@@ -40,16 +62,26 @@ class SystemEventBus(EventPublisher):
     Garantiza:
     - Aislamiento de fallos en subscribers.
     - Persistencia si existe un EventStore acoplado.
+    - Firma HMAC-SHA256 activa de alertas de seguridad y eventos críticos vía EventSigner.
     - Orden determinista de ejecucion (FIFO por workspace_id) por tipo de pool.
     - Backpressure jerarquico por pool.
     """
 
-    def __init__(self, store: Optional[EventStore] = None, num_partitions: int = 4, max_queue_size: int = 1000):
+    def __init__(
+        self,
+        store: Optional[EventStore] = None,
+        num_partitions: int = 4,
+        max_queue_size: int = 1000,
+        event_signer: Optional[Any] = None,
+    ):
         self._subscribers: Dict[str, List[EventSubscriber]] = {}
         self._global_subscribers: List[EventSubscriber] = []
         self._store = store
         self._lock = threading.Lock()
         self._governance_engine = None
+        self._event_signer = event_signer or EventSigner
+        self._event_signatures: OrderedDict[str, str] = OrderedDict()
+        self._max_signatures: int = 10000
         
         self.num_partitions = num_partitions
         self.max_queue_size = max_queue_size
@@ -67,6 +99,55 @@ class SystemEventBus(EventPublisher):
 
     def set_governance_engine(self, engine):
         self._governance_engine = engine
+
+    def set_event_signer(self, signer: Any) -> None:
+        self._event_signer = signer
+
+    def _record_signature(self, event_id: str, signature: str) -> None:
+        with self._lock:
+            self._event_signatures[event_id] = signature
+            while len(self._event_signatures) > self._max_signatures:
+                self._event_signatures.popitem(last=False)
+
+    def get_event_signature(self, event_id: str) -> Optional[str]:
+        with self._lock:
+            return self._event_signatures.get(event_id)
+
+    def _sign_system_event(self, event: SystemEvent) -> Optional[str]:
+        signer = self._event_signer
+        if signer is None or not hasattr(signer, "sign_payload"):
+            return None
+        user_id = str((event.metadata or {}).get("user_id") or "system")
+        sig = signer.sign_payload(
+            event_id=event.event_id,
+            event_type=event.event_type,
+            user_id=user_id,
+            workspace_id=event.workspace_id,
+            details=event.payload or {},
+            timestamp=event.timestamp,
+        )
+        self._record_signature(event.event_id, sig)
+        return sig
+
+    def verify_event_signature(self, event: SystemEvent, signature: Optional[str] = None) -> bool:
+        signer = self._event_signer
+        if signer is None or not hasattr(signer, "verify_payload"):
+            return False
+        sig = signature or (event.metadata or {}).get("integrity_hash") or self.get_event_signature(event.event_id)
+        if not sig:
+            return False
+        user_id = str((event.metadata or {}).get("user_id") or "system")
+        return bool(
+            signer.verify_payload(
+                event_id=event.event_id,
+                event_type=event.event_type,
+                user_id=user_id,
+                workspace_id=event.workspace_id,
+                details=event.payload or {},
+                timestamp=event.timestamp,
+                signature=str(sig),
+            )
+        )
 
     def start(self) -> None:
         """Inicia los worker threads particionados."""
@@ -194,19 +275,43 @@ class SystemEventBus(EventPublisher):
                 from jarvis.events.exceptions import SecurityPolicyException, WorkspaceAccessDeniedException
                 self._governance_engine.intercept(event)
             except (SecurityPolicyException, WorkspaceAccessDeniedException) as e:
-                # Emitir SecurityAlert en su lugar
+                # Emitir SecurityAlert firmado con EventSigner (HMAC-SHA256)
                 import time
                 import uuid
+                alert_id = f"sec_{uuid.uuid4().hex}"
+                alert_ts = time.time()
+                alert_payload = {"reason": str(e), "blocked_event": event.event_type}
+                alert_user = str((event.metadata or {}).get("user_id") or "system")
+                alert_meta: Dict[str, Any] = {
+                    "original_workspace_id": event.workspace_id,
+                    "user_id": alert_user,
+                }
+                if self._event_signer is not None and hasattr(self._event_signer, "sign_payload"):
+                    try:
+                        sig = self._event_signer.sign_payload(
+                            event_id=alert_id,
+                            event_type="SecurityAlert",
+                            user_id=alert_user,
+                            workspace_id="system_security",
+                            details=alert_payload,
+                            timestamp=alert_ts,
+                        )
+                        alert_meta["integrity_hash"] = sig
+                        alert_meta["signature_alg"] = "HMAC-SHA256"
+                        self._record_signature(alert_id, sig)
+                    except Exception as sign_exc:
+                        logger.error(f"Failed to sign SecurityAlert: {sign_exc}")
+
                 alert = SystemEvent(
-                    event_id=f"sec_{uuid.uuid4().hex[:8]}",
-                    timestamp=time.time(),
+                    event_id=alert_id,
+                    timestamp=alert_ts,
                     correlation_id=event.correlation_id,
                     causation_id=event.event_id,
                     aggregate_id=event.correlation_id,
                     aggregate_type="Security",
                     event_type="SecurityAlert",
-                    payload={"reason": str(e), "blocked_event": event.event_type},
-                    metadata={"original_workspace_id": event.workspace_id},
+                    payload=alert_payload,
+                    metadata=alert_meta,
                     workspace_id="system_security"
                 )
                 if self._store:
@@ -217,6 +322,39 @@ class SystemEventBus(EventPublisher):
                 logger.error(f"Governance Blocked Event {event.event_type}: {e}")
                 raise e # Propagar hacia arriba para fallar deterministamente
             
+        # 0.5 Firmar eventos críticos de auditoría con EventSigner
+        if event.event_type in SIGNED_AUDIT_EVENTS:
+            try:
+                sig = self._sign_system_event(event)
+                if sig and not (event.metadata or {}).get("integrity_hash"):
+                    def _thaw(obj: Any) -> Any:
+                        if isinstance(obj, Mapping):
+                            return {str(k): _thaw(v) for k, v in obj.items()}
+                        if isinstance(obj, tuple):
+                            return tuple(_thaw(v) for v in obj)
+                        if isinstance(obj, list):
+                            return [_thaw(v) for v in obj]
+                        return obj
+
+                    merged_meta = _thaw(event.metadata or {})
+                    merged_meta["integrity_hash"] = sig
+                    merged_meta["signature_alg"] = "HMAC-SHA256"
+                    event = SystemEvent(
+                        event_id=event.event_id,
+                        timestamp=event.timestamp,
+                        correlation_id=event.correlation_id,
+                        causation_id=event.causation_id,
+                        aggregate_id=event.aggregate_id,
+                        aggregate_type=event.aggregate_type,
+                        event_type=event.event_type,
+                        payload=_thaw(event.payload or {}),
+                        metadata=merged_meta,
+                        workspace_id=event.workspace_id,
+                        version=event.version,
+                    )
+            except Exception as sign_exc:
+                logger.error(f"Failed to sign audit event {event.event_type}: {sign_exc}")
+
         # 1. Almacenar el evento (Sincrono, antes de encolar)
         if self._store:
             try:

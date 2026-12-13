@@ -3,14 +3,8 @@ Pruebas Unitarias del Ranking e Inteligencia de Herramientas (codigo/agents/tool
 Fase IV — Programa E.
 """
 
-import sys
 import unittest
-from pathlib import Path
 
-# Añadir directorio 'codigo' al path
-codigo_path = Path(__file__).resolve().parent.parent / "codigo"
-if str(codigo_path) not in sys.path:
-    sys.path.insert(0, str(codigo_path))
 
 from jarvis.agents.tool_intelligence import ToolMetrics, ToolRanker
 from jarvis.agents.tools import ReadFileTool, SearchFilesTool

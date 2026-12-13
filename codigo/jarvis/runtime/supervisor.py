@@ -12,7 +12,7 @@ Dependencias Permitidas:
 
 import threading
 import time
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, Optional
 from .contracts import ComponentHealth, HealthStatus
 from .health import HealthCheckable
 

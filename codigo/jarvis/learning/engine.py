@@ -1,9 +1,7 @@
-import uuid
 import time
 import json
 import logging
 from types import MappingProxyType
-from typing import Optional, List, Dict, Any, Tuple
 
 from jarvis.events.contracts import SystemEvent
 from jarvis.events.subscribers import EventSubscriber
@@ -11,7 +9,6 @@ from jarvis.events.event_bus import SystemEventBus
 from jarvis.memory.contracts import MemoryType, MemoryItem, MemoryQuery
 from jarvis.memory.engine import MemoryEngine
 from jarvis.cognition.engine import CognitiveEngine
-from jarvis.adapters.mock_adapter import MockLLMAdapter
 
 from .contracts import Experience, Pattern, Skill
 

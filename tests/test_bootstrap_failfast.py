@@ -2,7 +2,6 @@ import unittest
 import os
 import shutil
 from jarvis.runtime.engine import RuntimeEngine
-from jarvis.bootstrap.constitution_validator import ConstitutionViolationException
 from jarvis.runtime.contracts import RuntimeState
 
 class TestBootstrapFailFast(unittest.TestCase):

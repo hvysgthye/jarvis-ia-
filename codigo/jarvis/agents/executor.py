@@ -27,14 +27,12 @@ from .contracts import (
 from .exceptions import (
     AgentException,
     AgentPolicyViolation,
-    AgentStepLimitExceeded,
-    AgentWorkspaceViolation,
 )
 from .state import AgentState, ExecutionState
 from .step_engine import StepEngine
 from .tool_registry import ToolRegistry
 from .capabilities.registry import CapabilityRegistry
-from .capabilities.exceptions import UnknownCapabilityException, CapabilityException
+from .capabilities.exceptions import UnknownCapabilityException
 from .capabilities.sandbox import CapabilitySandbox
 
 
@@ -126,9 +124,27 @@ class AgentExecutor:
                     raise AgentException(str(e))
                 
                 if capability:
+                    from jarvis.security.signature import EventSigner
+
+                    policies = request.execution_context.security_policies or {}
+                    proof_sig = str(policies.get("confirmation_proof") or "")
+                    confirmed_by = str(policies.get("confirmed_by") or "")
+                    confirmed_target = str(policies.get("confirmed_target") or "")
                     is_user_confirmed = bool(
-                        (request.parameters or {}).get("user_confirmed")
-                        or (request.execution_context.security_policies or {}).get("user_confirmed")
+                        proof_sig
+                        and confirmed_by
+                        and confirmed_target == request.agent_type
+                        and EventSigner.verify_confirmation_plan(
+                            request.mission_id,
+                            request.execution_context.workspace_id,
+                            {
+                                "mission_id": str(request.mission_id),
+                                "workspace_id": str(request.execution_context.workspace_id),
+                                "target_capability": confirmed_target,
+                                "approved_by": confirmed_by,
+                            },
+                            proof_sig,
+                        )
                     )
                     conf_fn = getattr(capability, "confirmation_required", None)
                     needs_confirmation = (

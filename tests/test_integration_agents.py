@@ -3,22 +3,14 @@ Pruebas de Integración Oficial entre Gateway, Core y el Subsistema de Agentes.
 Misión 020 — Integración del Subsistema de Agentes con el Core.
 """
 
-import sys
 import unittest
-import time
-from pathlib import Path
 
-# Añadir directorio 'codigo' al path
-codigo_path = Path(__file__).resolve().parent.parent / "codigo"
-if str(codigo_path) not in sys.path:
-    sys.path.insert(0, str(codigo_path))
 
 from jarvis.gateway import GatewayEngine, CLIChannelAdapter
-from jarvis.core import CoreEngine, CoreStatus, CoreState
+from jarvis.core import CoreEngine, CoreState
 from jarvis.agents import (
     AgentEngine,
     AgentTaskRequest,
-    AgentTaskResult,
     AgentState,
     BaseTool,
     ToolResult,

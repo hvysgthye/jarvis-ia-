@@ -5,8 +5,8 @@ Fase III — Programa D.
 
 import time
 import uuid
-from typing import Any, Dict, List, Optional
-from .contracts import SchemaVersion, SnapshotData
+from typing import Any, Dict, Optional
+from .contracts import SnapshotData
 
 
 class SnapshotEngine:

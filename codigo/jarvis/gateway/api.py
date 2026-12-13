@@ -1,16 +1,21 @@
 import asyncio
+from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
+import contextvars
+import hashlib
+import hmac
 import html
 import json
 import logging
 import os
+import secrets
 import threading
 import time
-from typing import Any, Callable, Optional, Protocol, Set
+from typing import Any, Callable, Optional, Protocol, Set, Tuple
 import uuid
 import anyio
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
 import httpx
@@ -39,6 +44,7 @@ from jarvis.gateway.intelligence_gateway import (
     IntelligenceGateway,
     IntelligenceGatewayRequest,
 )
+from jarvis.core.confirmation_store import RESERVED_CONFIRMATION_KEYS
 from jarvis.core.exceptions import CoreException
 from jarvis.core.lifecycle import CoreState
 from jarvis.events.contracts import SystemEvent
@@ -77,6 +83,148 @@ from jarvis.voice import (
 
 _logger = logging.getLogger(__name__)
 _RESERVED_WORKSPACES = frozenset({"system", "system_security"})
+_FORBIDDEN_CLIENT_METADATA_KEYS = RESERVED_CONFIRMATION_KEYS | frozenset(
+    {"target", "tool_params", "start_step", "is_recovery"}
+)
+_SESSION_COOKIE_NAME = "jarvis_session"
+_CSRF_COOKIE_NAME = "jarvis_csrf"
+_CSRF_HEADER_NAME = "x-csrf-token"
+_WS_TICKET_TTL_SECONDS = 30.0
+_MAX_SESSION_AUX_ENTRIES = 10000
+
+_current_http_request: contextvars.ContextVar[Optional[Request]] = contextvars.ContextVar(
+    "jarvis_current_http_request",
+    default=None,
+)
+_session_aux_lock = threading.RLock()
+_csrf_tokens: "OrderedDict[str, str]" = OrderedDict()
+_ws_tickets: "OrderedDict[str, Tuple[str, str, Optional[str], float, UserIdentity]]" = OrderedDict()
+
+
+def _hash_aux_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def _issue_csrf_token_for_session(session_token: str) -> str:
+    tok_hash = _hash_aux_token(session_token)
+    csrf_tok = secrets.token_urlsafe(32)
+    with _session_aux_lock:
+        _csrf_tokens[tok_hash] = csrf_tok
+        _csrf_tokens.move_to_end(tok_hash)
+        while len(_csrf_tokens) > _MAX_SESSION_AUX_ENTRIES:
+            _csrf_tokens.popitem(last=False)
+    return csrf_tok
+
+
+def _get_csrf_token_for_session(session_token: str) -> Optional[str]:
+    tok_hash = _hash_aux_token(session_token)
+    with _session_aux_lock:
+        return _csrf_tokens.get(tok_hash)
+
+
+def _revoke_csrf_token_for_session(session_token: str) -> None:
+    tok_hash = _hash_aux_token(session_token)
+    with _session_aux_lock:
+        _csrf_tokens.pop(tok_hash, None)
+
+
+def _issue_ws_ticket(
+    identity: UserIdentity,
+    workspace_id: str,
+    mission_id: Optional[str] = None,
+    ttl_seconds: float = _WS_TICKET_TTL_SECONDS,
+) -> str:
+    ticket = f"wst_{secrets.token_urlsafe(32)}"
+    t_hash = _hash_aux_token(ticket)
+    now = time.time()
+    expires_at = now + max(1.0, float(ttl_seconds))
+    with _session_aux_lock:
+        expired = [k for k, v in _ws_tickets.items() if now > v[3]]
+        for k in expired:
+            _ws_tickets.pop(k, None)
+        _ws_tickets[t_hash] = (identity.user_id, workspace_id, mission_id, expires_at, identity)
+        _ws_tickets.move_to_end(t_hash)
+        while len(_ws_tickets) > _MAX_SESSION_AUX_ENTRIES:
+            _ws_tickets.popitem(last=False)
+    return ticket
+
+
+def _consume_ws_ticket(
+    ticket: str,
+    workspace_id: str,
+    mission_id: str,
+) -> Optional[UserIdentity]:
+    if not ticket or not ticket.strip():
+        return None
+    t_hash = _hash_aux_token(ticket.strip())
+    now = time.time()
+    with _session_aux_lock:
+        entry = _ws_tickets.pop(t_hash, None)
+    if entry is None:
+        return None
+    _, bound_ws, bound_mission, expires_at, identity = entry
+    if now > expires_at:
+        return None
+    if bound_ws != workspace_id:
+        return None
+    if bound_mission and bound_mission != mission_id:
+        return None
+    return identity
+
+
+def _get_cors_origins() -> list[str]:
+    raw = os.environ.get(
+        "JARVIS_CORS_ORIGINS",
+        "http://localhost:3000,http://127.0.0.1:3000",
+    )
+    origins = [o.strip() for o in raw.split(",") if o.strip() and o.strip() != "*"]
+    return origins or ["http://localhost:3000", "http://127.0.0.1:3000"]
+
+
+def _is_cookie_secure(request: Optional[Request]) -> bool:
+    if os.environ.get("JARVIS_COOKIE_SECURE", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    if request is not None and request.url.scheme == "https":
+        return True
+    return False
+
+
+class _DynamicCORSMiddleware:
+    """CORS diferido que lee JARVIS_CORS_ORIGINS tras cargar .env (sin wildcard '*')."""
+
+    def __init__(self, app_asgi: Any) -> None:
+        self._app = app_asgi
+        self._lock = threading.Lock()
+        self._cached_raw: Optional[str] = None
+        self._cached_middleware: Optional[CORSMiddleware] = None
+
+    def _resolve_middleware(self) -> CORSMiddleware:
+        raw = os.environ.get(
+            "JARVIS_CORS_ORIGINS",
+            "http://localhost:3000,http://127.0.0.1:3000",
+        )
+        with self._lock:
+            if self._cached_middleware is None or self._cached_raw != raw:
+                self._cached_raw = raw
+                self._cached_middleware = CORSMiddleware(
+                    app=self._app,
+                    allow_origins=_get_cors_origins(),
+                    allow_credentials=True,
+                    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+                    allow_headers=[
+                        "Authorization",
+                        "Content-Type",
+                        "X-Workspace-ID",
+                        "X-User-ID",
+                        "X-Idempotency-Key",
+                        "X-CSRF-Token",
+                    ],
+                )
+            return self._cached_middleware
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        middleware = self._resolve_middleware()
+        await middleware(scope, receive, send)
 
 
 class ContainerResolver(Protocol):
@@ -230,6 +378,29 @@ def _extract_bearer_token(auth_header: Optional[str]) -> Optional[str]:
     return cleaned or None
 
 
+def _resolve_request_auth_token(authorization: Optional[str]) -> Tuple[Optional[str], bool]:
+    """Resuelve token desde Bearer header o cookie HttpOnly `jarvis_session` con verificación CSRF en mutaciones."""
+    bearer = _extract_bearer_token(authorization)
+    if bearer:
+        return bearer, False
+
+    req = _current_http_request.get()
+    if req is None:
+        return None, False
+
+    cookie_token = (req.cookies.get(_SESSION_COOKIE_NAME) or "").strip()
+    if not cookie_token:
+        return None, False
+
+    if req.method.upper() in ("POST", "PUT", "PATCH", "DELETE"):
+        expected_csrf = _get_csrf_token_for_session(cookie_token)
+        provided_csrf = (req.headers.get(_CSRF_HEADER_NAME) or "").strip()
+        if not expected_csrf or not provided_csrf or not hmac.compare_digest(expected_csrf, provided_csrf):
+            raise HTTPException(status_code=403, detail="CSRF token missing or invalid")
+
+    return cookie_token, True
+
+
 def _authenticate_http_request(
     authorization: Optional[str],
     workspace_id: str,
@@ -246,7 +417,7 @@ def _authenticate_http_request(
     if not _is_auth_enabled():
         return None
 
-    token = _extract_bearer_token(authorization)
+    token, _ = _resolve_request_auth_token(authorization)
     if not token:
         raise HTTPException(
             status_code=401,
@@ -319,28 +490,27 @@ async def lifespan(fastapi_app: FastAPI):
 
 app = FastAPI(title="JARVIS API Gateway", version="1.0.0", lifespan=lifespan)
 
-# CORS restrictivo por defecto (nunca wildcard '*')
-_raw_cors_origins = os.environ.get(
-    "JARVIS_CORS_ORIGINS",
-    "http://localhost:3000,http://127.0.0.1:3000",
-)
-_cors_origins = [origin.strip() for origin in _raw_cors_origins.split(",") if origin.strip() and origin.strip() != "*"]
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_cors_origins,
-    allow_credentials=False,
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-Workspace-ID", "X-User-ID", "X-Idempotency-Key"],
-)
+# CORS diferido y restrictivo por defecto (lee JARVIS_CORS_ORIGINS tras cargar .env; nunca wildcard '*')
+app.add_middleware(_DynamicCORSMiddleware)
 
 
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
-    response = await call_next(request)
+    ctx_token = _current_http_request.set(request)
+    try:
+        response = await call_next(request)
+    finally:
+        _current_http_request.reset(ctx_token)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Cache-Control"] = "no-store"
     response.headers["Referrer-Policy"] = "no-referrer"
+    if "Content-Security-Policy" not in response.headers:
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
+        )
+    if request.url.scheme == "https" or os.environ.get("JARVIS_ENV", "").strip().lower() == "production":
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return response
 
 
@@ -390,6 +560,11 @@ class MissionPayload(BaseModel):
 class MissionConfirmationPayload(BaseModel):
     approved: bool
     reason: Optional[str] = Field(default=None, max_length=1000)
+
+
+class WsTicketPayload(BaseModel):
+    workspace_id: Optional[str] = Field(default=None, max_length=128)
+    mission_id: Optional[str] = Field(default=None, max_length=128)
 
 
 class LoginPayload(BaseModel):
@@ -523,6 +698,21 @@ def create_mission(
     if not WorkspaceRegistry.is_authorized(ws_id):
         raise HTTPException(status_code=403, detail="Workspace not authorized")
 
+    # ADR-002 P0: bloquear claves reservadas de control/confirmación/target en MissionPayload.metadata
+    clean_metadata: dict[str, Any] = {}
+    if payload.metadata is not None:
+        forbidden_found = [
+            str(k)
+            for k in payload.metadata.keys()
+            if str(k).strip().lower() in _FORBIDDEN_CLIENT_METADATA_KEYS
+        ]
+        if forbidden_found:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Reserved metadata key(s) forbidden: {', '.join(sorted(forbidden_found))}",
+            )
+        clean_metadata = dict(payload.metadata)
+
     # RateLimiter Fail-Closed por workspace (ARB-13 Fase E)
     rate_limiter = get_rate_limiter()
     key = f"gateway:workspace:{ws_id}"
@@ -540,14 +730,14 @@ def create_mission(
 
     bus = container.resolve("SystemEventBus")
     evt = SystemEvent(
-        event_id=f"evt_{uuid.uuid4().hex[:8]}",
+        event_id=f"evt_{uuid.uuid4().hex}",
         timestamp=time.time(),
         correlation_id=correlation_id,
         causation_id=correlation_id,
         aggregate_id="gateway",
         aggregate_type="GatewayAPI",
         event_type="MissionReceived",
-        payload={"intent": payload.intent, "metadata": payload.metadata or {}},
+        payload={"intent": payload.intent, "metadata": clean_metadata},
         metadata=evt_metadata,
         workspace_id=ws_id,
     )
@@ -616,7 +806,7 @@ def confirm_mission(
     container: Any = Depends(get_container),
 ):
     ws_id = x_workspace_id.strip()
-    identity = _authenticate_http_request(authorization, ws_id, "execute", container)
+    identity = _authenticate_http_request(authorization, ws_id, "approve", container)
 
     if not WorkspaceRegistry.is_authorized(ws_id):
         raise HTTPException(status_code=403, detail="Workspace not authorized")
@@ -645,6 +835,8 @@ def confirm_mission(
             raise HTTPException(status_code=404, detail="Mission not found")
         if exc.code == "MISSION_ALREADY_TERMINATED":
             raise HTTPException(status_code=409, detail=exc.message)
+        if exc.code == "CONFIRMATION_INTEGRITY_ERROR":
+            raise HTTPException(status_code=403, detail=exc.message)
         raise HTTPException(status_code=400, detail=exc.message)
 
     status_label = "COMPLETED"
@@ -672,6 +864,20 @@ async def websocket_mission_stream(
     Endpoint WebSocket para streaming reactivo de misiones (ARB-13 Fase D + Auth/RBAC Fase B).
     Valida autenticación Bearer/token, RBAC multi-tenant, workspace autorizado y carreras replay/vivo.
     """
+    # 0. Validación anti-CSWSH de cabecera Origin cuando está presente (navegadores)
+    ws_origin = (websocket.headers.get("origin") or "").strip()
+    if ws_origin and ws_origin not in _get_cors_origins():
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Origin not allowed")
+        return
+
+    # Prohibir explícitamente ?token= en query string (fuga en logs/proxies); usar /api/v1/auth/ws-ticket
+    if "token" in websocket.query_params:
+        await websocket.close(
+            code=status.WS_1008_POLICY_VIOLATION,
+            reason="Query parameter 'token' is forbidden; use /api/v1/auth/ws-ticket",
+        )
+        return
+
     # 1. Validación de contexto de workspace: header o query param
     raw_ws = websocket.headers.get("x-workspace-id") or websocket.query_params.get("workspace_id")
     if not raw_ws or not raw_ws.strip():
@@ -686,22 +892,39 @@ async def websocket_mission_stream(
     container = get_container()
 
     if _is_auth_enabled():
-        raw_auth = websocket.headers.get("authorization")
-        token = _extract_bearer_token(raw_auth) or websocket.query_params.get("token")
-        if not token:
-            await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Authentication required")
-            return
+        ws_ticket = (websocket.query_params.get("ticket") or "").strip()
+        identity: Optional[UserIdentity] = None
+        if ws_ticket:
+            identity = _consume_ws_ticket(ws_ticket, workspace_id=workspace_id, mission_id=mission_id)
+            if identity is None:
+                await websocket.close(
+                    code=status.WS_1008_POLICY_VIOLATION,
+                    reason="Invalid, expired, or already used WebSocket ticket",
+                )
+                return
+        else:
+            raw_auth = websocket.headers.get("authorization")
+            token = _extract_bearer_token(raw_auth) or (websocket.cookies.get(_SESSION_COOKIE_NAME) or "").strip()
+            if not token:
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Authentication required")
+                return
+            try:
+                session_mgr = container.resolve("SessionManager")
+            except Exception:  # noqa: BLE001
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Authentication unavailable")
+                return
+
+            identity = session_mgr.validate_session(token)
+            if identity is None:
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Invalid or expired token")
+                return
+
         try:
-            session_mgr = container.resolve("SessionManager")
             rbac = container.resolve("RBACManager")
         except Exception:  # noqa: BLE001
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Authentication unavailable")
             return
 
-        identity = session_mgr.validate_session(token)
-        if identity is None:
-            await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Invalid or expired token")
-            return
         if not rbac.has_permission(identity, "read") or not rbac.can_access_workspace(identity, workspace_id, external_api=True):
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Access denied")
             return
@@ -797,7 +1020,7 @@ def _authenticate_permission_token(
 ) -> Optional[UserIdentity]:
     if not _is_auth_enabled():
         return None
-    token = _extract_bearer_token(authorization)
+    token, _ = _resolve_request_auth_token(authorization)
     if not token:
         raise HTTPException(
             status_code=401,
@@ -1127,13 +1350,17 @@ def get_system_status(
 @app.post("/api/v1/auth/login")
 def login_access_token(
     payload: LoginPayload,
+    request: Request,
+    response: Response,
     container: Any = Depends(get_container),
 ):
-    """Emite un token Bearer temporal validando credenciales vía AuthenticationManager (scrypt + IdentityProvider)."""
+    """Emite token Bearer + Cookie HttpOnly; SameSite=Strict + X-CSRF-Token validando vía AuthenticationManager."""
     username = payload.username.strip()
+    client_ip = (request.client.host if request.client else "unknown") or "unknown"
     rate_limiter = get_rate_limiter()
     try:
-        rate_limiter.acquire(f"gateway:login:{username}")
+        rate_limiter.acquire(f"gateway:login:user:{username}")
+        rate_limiter.acquire(f"gateway:login:ip:{client_ip}")
     except Exception as exc:
         if isinstance(exc, RateLimiterExceededException) or type(exc).__name__ == "RateLimiterExceededException":
             raise HTTPException(status_code=429, detail="Rate limit exceeded for login attempts")
@@ -1152,16 +1379,146 @@ def login_access_token(
             detail="Invalid username or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    return {"access_token": token, "token_type": "bearer"}
+
+    csrf_token = _issue_csrf_token_for_session(token)
+    secure_cookie = _is_cookie_secure(request)
+    response.set_cookie(
+        key=_SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="strict",
+        secure=secure_cookie,
+        path="/",
+        max_age=3600,
+    )
+    response.set_cookie(
+        key=_CSRF_COOKIE_NAME,
+        value=csrf_token,
+        httponly=False,
+        samesite="strict",
+        secure=secure_cookie,
+        path="/",
+        max_age=3600,
+    )
+    return {"access_token": token, "token_type": "bearer", "csrf_token": csrf_token}
+
+
+def _resolve_session_status(
+    authorization: Optional[str],
+    container: Any,
+) -> dict[str, Any]:
+    if not _is_auth_enabled():
+        return {
+            "authenticated": True,
+            "auth_enabled": False,
+            "user_id": "anonymous_dev",
+            "username": "dev",
+            "role": "ADMIN",
+            "permissions": ["*"],
+            "csrf_token": "",
+        }
+    token, _ = _resolve_request_auth_token(authorization)
+    if not token:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    try:
+        session_mgr = container.resolve("SessionManager")
+    except Exception as exc:  # noqa: BLE001
+        _logger.error("SessionManager unavailable: %s", exc)
+        raise HTTPException(status_code=503, detail="Security service unavailable")
+
+    identity = session_mgr.validate_session(token)
+    if identity is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    csrf_tok = _get_csrf_token_for_session(token) or _issue_csrf_token_for_session(token)
+    return {
+        "authenticated": True,
+        "auth_enabled": True,
+        "user_id": identity.user_id,
+        "username": identity.username,
+        "role": identity.role.value,
+        "permissions": list(identity.permissions),
+        "csrf_token": csrf_tok,
+    }
+
+
+@app.get("/api/v1/auth/session")
+def get_auth_session(
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Consulta la sesión web activa (Cookie HttpOnly o Bearer) y devuelve estado + CSRF token."""
+    return _resolve_session_status(authorization, container)
+
+
+@app.post("/api/v1/auth/session")
+def verify_auth_session(
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Valida la sesión web activa (Cookie HttpOnly + X-CSRF-Token o Bearer)."""
+    return _resolve_session_status(authorization, container)
+
+
+@app.post("/api/v1/auth/ws-ticket")
+def issue_websocket_ticket(
+    payload: Optional[WsTicketPayload] = None,
+    x_workspace_id: Optional[str] = Header(None, alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Emite un ticket efímero single-use (TTL 30 s) para autenticar WebSockets sin ?token= en URL."""
+    ws_id = ((payload.workspace_id if payload else None) or x_workspace_id or "").strip()
+    if not ws_id:
+        raise HTTPException(status_code=400, detail="workspace_id or X-Workspace-ID header is required")
+    if ws_id in _RESERVED_WORKSPACES:
+        raise HTTPException(status_code=403, detail="Access denied: reserved workspace")
+
+    identity = _authenticate_http_request(authorization, ws_id, "read", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    if identity is None:
+        from jarvis.security.contracts import Role
+
+        identity = UserIdentity(
+            user_id="anonymous_dev",
+            username="dev",
+            role=Role.ADMIN,
+            permissions=["*"],
+            metadata={"workspaces": [ws_id]},
+        )
+
+    mission_id = (payload.mission_id.strip() if (payload and payload.mission_id) else None) or None
+    ticket = _issue_ws_ticket(
+        identity=identity,
+        workspace_id=ws_id,
+        mission_id=mission_id,
+        ttl_seconds=_WS_TICKET_TTL_SECONDS,
+    )
+    return {
+        "ticket": ticket,
+        "expires_in": int(_WS_TICKET_TTL_SECONDS),
+        "workspace_id": ws_id,
+        "mission_id": mission_id,
+    }
 
 
 @app.post("/api/v1/auth/logout")
 def logout_access_token(
+    response: Response,
     authorization: Optional[str] = Header(None, alias="Authorization"),
     container: Any = Depends(get_container),
 ):
-    """Revoca el token Bearer activo en SessionManager."""
-    token = _extract_bearer_token(authorization)
+    """Revoca la sesión activa (Bearer o Cookie HttpOnly + X-CSRF-Token) y limpia cookies."""
+    token, _ = _resolve_request_auth_token(authorization)
     if _is_auth_enabled():
         if not token:
             raise HTTPException(
@@ -1182,6 +1539,9 @@ def logout_access_token(
                 headers={"WWW-Authenticate": "Bearer"},
             )
         session_mgr.revoke_session(token)
+        _revoke_csrf_token_for_session(token)
+        response.delete_cookie(_SESSION_COOKIE_NAME, path="/")
+        response.delete_cookie(_CSRF_COOKIE_NAME, path="/")
         return {"status": "revoked"}
 
     if token:
@@ -1190,6 +1550,9 @@ def logout_access_token(
             session_mgr.revoke_session(token)
         except Exception as exc:  # noqa: BLE001
             _logger.debug("SessionManager unavailable during disabled-auth logout: %s", exc)
+        _revoke_csrf_token_for_session(token)
+    response.delete_cookie(_SESSION_COOKIE_NAME, path="/")
+    response.delete_cookie(_CSRF_COOKIE_NAME, path="/")
     return {"status": "revoked"}
 
 
@@ -1719,14 +2082,15 @@ def get_google_integration_status(
     authorization: Optional[str] = Header(None, alias="Authorization"),
     container: Any = Depends(get_container),
 ):
-    """Retorna el estado de autenticación Google (OAuth Vault, env, CLI)."""
+    """Retorna el estado de autenticación Google particionado por (workspace_id, user_id)."""
     ws_id = x_workspace_id.strip()
-    _authenticate_http_request(authorization, ws_id, "read", container)
+    identity = _authenticate_http_request(authorization, ws_id, "read", container)
     if not WorkspaceRegistry.is_authorized(ws_id):
         raise HTTPException(status_code=403, detail="Workspace not authorized")
 
+    uid = identity.user_id if identity is not None else "default_user"
     oauth_mgr = container.resolve("GoogleOAuthManager")
-    return {"workspace_id": ws_id, **oauth_mgr.get_status()}
+    return {"workspace_id": ws_id, **oauth_mgr.get_status(workspace_id=ws_id, user_id=uid)}
 
 
 @app.post("/api/v1/integrations/google/oauth/config")
@@ -1736,18 +2100,24 @@ def save_google_oauth_config(
     authorization: Optional[str] = Header(None, alias="Authorization"),
     container: Any = Depends(get_container),
 ):
-    """Guarda CLIENT_ID y CLIENT_SECRET de Google OAuth2 en la bóveda cifrada."""
+    """Guarda CLIENT_ID y CLIENT_SECRET de Google OAuth2 en la bóveda cifrada por (workspace_id, user_id)."""
     ws_id = x_workspace_id.strip()
-    _authenticate_http_request(authorization, ws_id, "write", container)
+    identity = _authenticate_http_request(authorization, ws_id, "write", container)
     if not WorkspaceRegistry.is_authorized(ws_id):
         raise HTTPException(status_code=403, detail="Workspace not authorized")
 
+    uid = identity.user_id if identity is not None else "default_user"
     oauth_mgr = container.resolve("GoogleOAuthManager")
     try:
-        res = oauth_mgr.save_client_credentials(payload.client_id, payload.client_secret)
+        res = oauth_mgr.save_client_credentials(
+            payload.client_id,
+            payload.client_secret,
+            workspace_id=ws_id,
+            user_id=uid,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    return {"workspace_id": ws_id, **res, **oauth_mgr.get_status()}
+    return {"workspace_id": ws_id, **res, **oauth_mgr.get_status(workspace_id=ws_id, user_id=uid)}
 
 
 @app.get("/api/v1/integrations/google/oauth/start")
@@ -1759,13 +2129,14 @@ def start_google_oauth(
 ):
     """Inicia flujo OAuth2 + PKCE para Google y devuelve URL de autorización."""
     ws_id = x_workspace_id.strip()
-    _authenticate_http_request(authorization, ws_id, "write", container)
+    identity = _authenticate_http_request(authorization, ws_id, "write", container)
     if not WorkspaceRegistry.is_authorized(ws_id):
         raise HTTPException(status_code=403, detail="Workspace not authorized")
 
+    uid = identity.user_id if identity is not None else "default_user"
     oauth_mgr = container.resolve("GoogleOAuthManager")
     try:
-        res = oauth_mgr.start_authorization(workspace_id=ws_id, redirect_uri=redirect_uri)
+        res = oauth_mgr.start_authorization(workspace_id=ws_id, redirect_uri=redirect_uri, user_id=uid)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return {"workspace_id": ws_id, **res}
@@ -1778,7 +2149,7 @@ async def google_oauth_callback(
     error: Optional[str] = Query(default=None),
     container: Any = Depends(get_container),
 ):
-    """Callback OAuth2 de Google (popup) que intercambia el código y notifica a window.opener."""
+    """Callback OAuth2 de Google (popup) que intercambia el código y notifica a window.opener con origen restringido."""
     if error:
         safe_err = html.escape(error)
         return HTMLResponse(
@@ -1825,7 +2196,11 @@ async def google_oauth_callback(
             "workspace_id": result.get("workspace_id", "default_workspace"),
         }
     )
-    return HTMLResponse(
+    allowed_origins = _get_cors_origins()
+    target_origin = allowed_origins[0]
+    target_origin_js = json.dumps(target_origin)
+    script_nonce = secrets.token_urlsafe(16)
+    resp = HTMLResponse(
         content=(
             "<!doctype html><html lang='es'><head><meta charset='utf-8'>"
             "<title>Google Conectado — JARVIS</title></head>"
@@ -1833,13 +2208,17 @@ async def google_oauth_callback(
             "<h2>Google conectado correctamente</h2>"
             f"<p style='color:#e6f4ff;'>Cuenta: {safe_email_html}</p>"
             "<p style='color:#9fb4c7;'>Puedes cerrar esta ventana.</p>"
-            "<script>"
-            f"try{{if(window.opener){{window.opener.postMessage({msg_payload},'*');}}}}catch(e){{}}"
+            f"<script nonce='{script_nonce}'>"
+            f"try{{if(window.opener){{window.opener.postMessage({msg_payload},{target_origin_js});}}}}catch(e){{}}"
             "setTimeout(function(){window.close();},400);"
             "</script></body></html>"
         ),
         status_code=200,
     )
+    resp.headers["Content-Security-Policy"] = (
+        f"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{script_nonce}'; frame-ancestors 'none'"
+    )
+    return resp
 
 
 @app.post("/api/v1/integrations/google/oauth/disconnect")
@@ -1848,15 +2227,16 @@ def disconnect_google_oauth(
     authorization: Optional[str] = Header(None, alias="Authorization"),
     container: Any = Depends(get_container),
 ):
-    """Elimina tokens OAuth2 de Google de la bóveda cifrada."""
+    """Elimina tokens OAuth2 de Google de la bóveda cifrada para (workspace_id, user_id)."""
     ws_id = x_workspace_id.strip()
-    _authenticate_http_request(authorization, ws_id, "write", container)
+    identity = _authenticate_http_request(authorization, ws_id, "write", container)
     if not WorkspaceRegistry.is_authorized(ws_id):
         raise HTTPException(status_code=403, detail="Workspace not authorized")
 
+    uid = identity.user_id if identity is not None else "default_user"
     oauth_mgr = container.resolve("GoogleOAuthManager")
-    res = oauth_mgr.disconnect()
-    return {"workspace_id": ws_id, **res, **oauth_mgr.get_status()}
+    res = oauth_mgr.disconnect(workspace_id=ws_id, user_id=uid)
+    return {"workspace_id": ws_id, **res, **oauth_mgr.get_status(workspace_id=ws_id, user_id=uid)}
 
 
 @app.get("/api/v1/integrations/gmail/messages")
@@ -1885,7 +2265,7 @@ async def list_gmail_messages_quick(
         parameters={"action": "list_messages", "query": resolved_query, "max_results": max_results},
         execution_context=ExecutionContext(
             workspace_id=ws_id,
-            user_id=identity.user_id if identity is not None else "api_user",
+            user_id=identity.user_id if identity is not None else "default_user",
         ),
     )
     res = await anyio.to_thread.run_sync(gmail_cap.execute, req)
@@ -1944,7 +2324,7 @@ async def list_gdrive_files_quick(
         },
         execution_context=ExecutionContext(
             workspace_id=ws_id,
-            user_id=identity.user_id if identity is not None else "api_user",
+            user_id=identity.user_id if identity is not None else "default_user",
         ),
     )
     res = await anyio.to_thread.run_sync(drive_cap.execute, req)

@@ -4,7 +4,7 @@ recorte de ventana de contexto y contabilidad de uso por workspace (ADR-004).
 """
 
 import threading
-from typing import Dict, Iterator, List, Optional, Sequence
+from typing import Dict, Iterator, List, Sequence
 
 from jarvis.resilience.circuit_breaker import CircuitBreaker, CircuitBreakerOpenException
 from .base import BaseLLMAdapter

@@ -1,12 +1,10 @@
 import os
 import time
-import uuid
 import tempfile
-import pytest
 
 from jarvis.bootstrap.configuration import SystemConfiguration
 from jarvis.bootstrap.container import DependencyContainer
-from jarvis.observability.contracts import TraceContext, LogLevel
+from jarvis.observability.contracts import LogLevel
 from jarvis.observability.tracing import DistributedTracing
 
 def test_telemetry_durability_and_isolation():

@@ -1,9 +1,9 @@
 import unittest
 import dataclasses
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 
 from jarvis.bootstrap.container import DependencyContainer
-from jarvis.memory.contracts import MemoryType, MemoryItem, KnowledgeNode, KnowledgeEdge, MemoryQuery
+from jarvis.memory.contracts import MemoryType, MemoryItem, KnowledgeNode, MemoryQuery
 from jarvis.core.contracts import CoreRequest
 
 from jarvis.events.workspace_registry import WorkspaceRegistry

@@ -1,23 +1,13 @@
 import unittest
-import time
-import os
 import shutil
 import tempfile
 from pathlib import Path
-import sys
 
 # Asegurarse de que el directorio de código está en el path
-codigo_path = Path(__file__).resolve().parent.parent / "codigo"
-if str(codigo_path) not in sys.path:
-    sys.path.insert(0, str(codigo_path))
 
 from jarvis.runtime.engine import RuntimeEngine
-from jarvis.core.engine import CoreEngine, CoreState
-from jarvis.gateway.engine import GatewayEngine
 from jarvis.agents.contracts import AgentTaskRequest, ExecutionContext
-from jarvis.agents.capabilities.exceptions import UnknownCapabilityException
 from jarvis.events.workspace_registry import WorkspaceRegistry
-from jarvis.bootstrap import DependencyContainer
 
 class TestPhase3CIntegration(unittest.TestCase):
     def setUp(self):

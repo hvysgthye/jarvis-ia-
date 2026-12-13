@@ -3,25 +3,14 @@ Pruebas de Integración Enterprise de la Fase III de JARVIS AI.
 Verifica la unificación de Seguridad, Observabilidad, Plugins, Persistencia, Resiliencia y Performance.
 """
 
-import sys
 import unittest
-import time
-from pathlib import Path
 
-# Añadir directorio 'codigo' al path
-codigo_path = Path(__file__).resolve().parent.parent / "codigo"
-if str(codigo_path) not in sys.path:
-    sys.path.insert(0, str(codigo_path))
 
 from jarvis.runtime import RuntimeEngine, RuntimeState
 from jarvis.security import (
-    AuthenticationManager,
-    CredentialStore,
     EventSigner,
-    IdentityProvider,
     RBACManager,
     Role,
-    SessionManager,
     UserIdentity,
 )
 from jarvis.observability import (
@@ -31,9 +20,9 @@ from jarvis.observability import (
     MetricsEngine,
 )
 from jarvis.plugins import PluginLoader, PluginManifest, PluginMetadata, PluginRegistry, PluginSignature
-from jarvis.persistence import BackupManager, MissionPersistenceManager, SnapshotEngine
-from jarvis.resilience import CircuitBreaker, RateLimiter, RetryEngine
-from jarvis.performance import MissionScheduler, ToolCache
+from jarvis.persistence import MissionPersistenceManager, SnapshotEngine
+from jarvis.resilience import CircuitBreaker
+from jarvis.performance import ToolCache
 
 
 class TestPhase3EnterpriseIntegration(unittest.TestCase):

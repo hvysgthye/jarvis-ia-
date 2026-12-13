@@ -2,7 +2,6 @@ import unittest
 import sys
 import os
 sys.path.insert(0, os.path.abspath('codigo'))
-import time
 from typing import List, Optional
 from jarvis.events.contracts import SystemEvent
 from jarvis.events.event_store import EventStore

@@ -1,7 +1,7 @@
 import unittest
 import tempfile
 import os
-from jarvis.bootstrap.constitution_validator import ConstitutionValidator, ConstitutionViolationException
+from jarvis.bootstrap.constitution_validator import ConstitutionValidator
 
 class TestArb6ConstitutionImmutabilityBypass(unittest.TestCase):
     def setUp(self):

@@ -7,7 +7,6 @@ import json
 import sys
 import time
 import uuid
-from pathlib import Path
 from typing import List
 import httpx
 from fastapi.testclient import TestClient
@@ -57,7 +56,7 @@ def test_adr002_confirm_approve_and_reject_e2e(tmp_path, monkeypatch):
                 "/api/v1/missions",
                 json={
                     "intent": "Ejecuta script python de validación",
-                    "metadata": {"target": "execute_python", "code": "print(6 * 7)"},
+                    "metadata": {"code": "print(6 * 7)"},
                 },
                 headers={"X-Workspace-ID": ws_id},
             )

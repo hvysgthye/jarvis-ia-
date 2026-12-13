@@ -259,11 +259,13 @@ class SystemProviders:
         metrics_engine=None,
         snapshot_engine=None,
         conversation_store=None,
+        confirmation_store=None,
     ) -> CoreEngine:
         services = CoreServices.create_default(
             event_bus=event_bus,
             snapshot_engine=snapshot_engine,
             conversation_store=conversation_store,
+            confirmation_store=confirmation_store,
         )
         engine = CoreEngine(services=services)
         engine._logger_ext = logger

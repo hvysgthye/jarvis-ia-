@@ -3,7 +3,6 @@ Programador Orientado a Rendimiento (MissionScheduler).
 Fase III — Programa F.
 """
 
-import time
 import heapq
 from typing import List, Optional
 from .contracts import ScheduledTask

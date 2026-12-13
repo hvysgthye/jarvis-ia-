@@ -1,16 +1,13 @@
 import tempfile
 import unittest
 import os
-import time
-from types import MappingProxyType
 from jarvis.events.contracts import SystemEvent
-from jarvis.events.exceptions import WorkspaceAccessDeniedException, EventStorageException
+from jarvis.events.exceptions import WorkspaceAccessDeniedException
 from jarvis.events.workspace_registry import WorkspaceRegistry
 from jarvis.events.persistent_event_store import PersistentEventStore
 
 class TestPhase11APersistence(unittest.TestCase):
     def setUp(self):
-        import uuid
         self.temp_dir = tempfile.TemporaryDirectory()
         self.db_path = os.path.join(self.temp_dir.name, "test.db")
             

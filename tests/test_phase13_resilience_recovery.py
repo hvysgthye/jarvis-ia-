@@ -1,18 +1,15 @@
-import pytest
 import time
 import uuid
 from fastapi.testclient import TestClient
 
-from jarvis.gateway.api import app, get_container
+from jarvis.gateway.api import app
 from jarvis.bootstrap.container import DependencyContainer
-from jarvis.core.contracts import CoreRequest, CoreStatus
-from jarvis.core.engine import CoreEngine
 from jarvis.runtime.engine import RuntimeEngine
 from jarvis.agents.contracts import AgentTaskRequest, ExecutionContext
 from jarvis.agents.capabilities.llm import LLMCapability, DummyLLMClient
-from jarvis.resilience.circuit_breaker import CircuitBreaker, CircuitBreakerOpenException
+from jarvis.resilience.circuit_breaker import CircuitBreaker
 from jarvis.resilience.contracts import CircuitState
-from jarvis.resilience.rate_limiter import RateLimiter, RateLimiterExceededException
+from jarvis.resilience.rate_limiter import RateLimiter
 from jarvis.observability.metrics import MetricsEngine
 
 from jarvis.events.contracts import SystemEvent

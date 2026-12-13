@@ -389,7 +389,7 @@ def test_gateway_metrics_and_system_status_wire_router_and_mcp(tmp_path, monkeyp
     from jarvis.adapters.mock_adapter import MockLLMAdapter
     from jarvis.adapters.model_router import ModelRouter
     from jarvis.mcp.client import MCPClient
-    from jarvis.mcp.contracts import MCPCallResult, MCPServerConfig, MCPToolSpec
+    from jarvis.mcp.contracts import MCPServerConfig
     from jarvis.mcp.transports import BaseMCPTransport
 
     class _FakeTransport(BaseMCPTransport):
@@ -891,9 +891,16 @@ def test_live_gemini_adapter_e2e_preserves_output_and_json_mode(tmp_path, monkey
                 assert "Procesado exitosamente" not in found["last_output"]
 
                 if idx == 1:
+                    ticket_resp = client.post(
+                        "/api/v1/auth/ws-ticket",
+                        json={"workspace_id": "ws_gemini_live", "mission_id": mission_id},
+                        headers=headers,
+                    )
+                    assert ticket_resp.status_code == 200
+                    ws_ticket = ticket_resp.json()["ticket"]
                     ws_events = []
                     with client.websocket_connect(
-                        f"/api/v1/ws/missions/{mission_id}?workspace_id=ws_gemini_live&token=gemini_e2e_token_secret_12345"
+                        f"/api/v1/ws/missions/{mission_id}?workspace_id=ws_gemini_live&ticket={ws_ticket}"
                     ) as ws:
                         while True:
                             frame = ws.receive_json()

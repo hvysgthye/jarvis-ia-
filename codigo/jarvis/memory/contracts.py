@@ -1,6 +1,6 @@
 from dataclasses import dataclass, field
-from enum import Enum, auto
-from typing import Any, Dict, List, Optional, Tuple, Mapping
+from enum import Enum
+from typing import Any, Optional, Tuple, Mapping
 from types import MappingProxyType
 
 class MemoryType(Enum):

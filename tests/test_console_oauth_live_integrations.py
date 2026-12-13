@@ -138,10 +138,16 @@ def test_google_oauth_manager_pkce_status_and_lifecycle(tmp_path, monkeypatch):
     assert mgr.get_status()["auth_source"] == "env"
     monkeypatch.delenv("GOOGLE_ACCESS_TOKEN", raising=False)
 
-    # 2. Guardar credenciales y flujo PKCE
-    cfg_res = mgr.save_client_credentials("cid-123.apps.googleusercontent.com", "csec-999")
+    # 2. Guardar credenciales y flujo PKCE particionado por (workspace_id, user_id)
+    cfg_res = mgr.save_client_credentials(
+        "cid-123.apps.googleusercontent.com",
+        "csec-999",
+        workspace_id="ws_alpha",
+    )
     assert cfg_res["ok"] is True
-    assert mgr.get_status()["has_client_credentials"] is True
+    assert mgr.get_status(workspace_id="ws_alpha")["has_client_credentials"] is True
+    # Aislamiento cross-workspace: ws_beta no ve las credenciales de ws_alpha
+    assert mgr.get_status(workspace_id="ws_beta")["has_client_credentials"] is False
 
     start_res = mgr.start_authorization(workspace_id="ws_alpha")
     parsed_url = urllib.parse.urlparse(start_res["authorization_url"])
@@ -160,30 +166,37 @@ def test_google_oauth_manager_pkce_status_and_lifecycle(tmp_path, monkeypatch):
     ):
         assert required_scope in qs["scope"][0]
 
-    # 3. Callback intercambia code + code_verifier y persiste en bóveda
+    # 3. Callback intercambia code + code_verifier y persiste en bóveda bajo clave particionada
     cb_res = mgr.handle_callback(code="auth-code-abc", state=start_res["state"])
-    assert cb_res == {"ok": True, "connected_email": "stark@jarvis.ai", "workspace_id": "ws_alpha"}
+    assert cb_res == {
+        "ok": True,
+        "connected_email": "stark@jarvis.ai",
+        "workspace_id": "ws_alpha",
+        "user_id": "default_user",
+    }
     assert len(token_requests) == 1
     assert token_requests[0]["code"] == ["auth-code-abc"]
     assert len(token_requests[0]["code_verifier"][0]) >= 43
-    assert vault.get_secret("GOOGLE_ACCESS_TOKEN") == "ya29.oauth_access_123"
-    assert vault.get_secret("GOOGLE_REFRESH_TOKEN") == "1//oauth_refresh_456"
-    assert vault.get_secret("GOOGLE_CONNECTED_EMAIL") == "stark@jarvis.ai"
+    assert vault.get_secret("oauth:google:ws_alpha:default_user:GOOGLE_ACCESS_TOKEN") == "ya29.oauth_access_123"
+    assert vault.get_secret("oauth:google:ws_alpha:default_user:GOOGLE_REFRESH_TOKEN") == "1//oauth_refresh_456"
+    assert vault.get_secret("oauth:google:ws_alpha:default_user:GOOGLE_CONNECTED_EMAIL") == "stark@jarvis.ai"
 
-    st_vault = mgr.get_status()
+    st_vault = mgr.get_status(workspace_id="ws_alpha")
     assert st_vault["auth_source"] == "oauth_vault"
     assert st_vault["connected_email"] == "stark@jarvis.ai"
+    assert mgr.get_status(workspace_id="ws_beta")["auth_source"] != "oauth_vault"
+    assert mgr.get_access_token(workspace_id="ws_beta") is None
 
     # Single-use state: reutilizar debe fallar
     with pytest.raises(ValueError):
         mgr.handle_callback(code="auth-code-abc", state=start_res["state"])
 
-    # 4. Disconnect limpia tokens de la bóveda
-    disc = mgr.disconnect()
+    # 4. Disconnect limpia tokens de la bóveda para ws_alpha
+    disc = mgr.disconnect(workspace_id="ws_alpha")
     assert disc["ok"] is True
-    assert vault.has_secret("GOOGLE_ACCESS_TOKEN") is False
-    assert vault.has_secret("GOOGLE_REFRESH_TOKEN") is False
-    assert vault.has_secret("GOOGLE_CONNECTED_EMAIL") is False
+    assert vault.has_secret("oauth:google:ws_alpha:default_user:GOOGLE_ACCESS_TOKEN") is False
+    assert vault.has_secret("oauth:google:ws_alpha:default_user:GOOGLE_REFRESH_TOKEN") is False
+    assert vault.has_secret("oauth:google:ws_alpha:default_user:GOOGLE_CONNECTED_EMAIL") is False
 
 
 def test_gmail_capability_cli_alignment(monkeypatch):
@@ -353,8 +366,8 @@ def test_gdrive_capability_refresh_token_and_cli_alignment(tmp_path, monkeypatch
         )
     )
     assert res_rest.success is True
-    assert vault.get_secret("GDRIVE_ACCESS_TOKEN") == "ya29.refreshed_drive"
-    assert vault.get_secret("GOOGLE_ACCESS_TOKEN") == "ya29.refreshed_drive"
+    assert vault.get_secret("oauth:google:default_workspace:op:GDRIVE_ACCESS_TOKEN") == "ya29.refreshed_drive"
+    assert vault.get_secret("oauth:google:default_workspace:op:GOOGLE_ACCESS_TOKEN") == "ya29.refreshed_drive"
 
     # 2. CLI alignment (list_files, search_files, read_file_content fallback, sync_knowledge_folder)
     calls: List[List[str]] = []

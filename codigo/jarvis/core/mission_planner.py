@@ -14,8 +14,8 @@ Dependencias Permitidas:
 
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Dict, List
-from .contracts import EnrichedContext, ExecutionPlan, ParsedIntent
+from typing import List
+from .contracts import EnrichedContext, ParsedIntent
 from jarvis.agents.contracts import AgentTaskRequest, ExecutionContext as AgentExecutionContext
 
 

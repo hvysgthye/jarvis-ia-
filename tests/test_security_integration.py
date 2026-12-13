@@ -184,9 +184,25 @@ def test_authorized_mission_lifecycle_and_websocket_stream(secured_gateway):
             pass
     assert exc_cross.value.code == status.WS_1008_POLICY_VIOLATION
 
-    # WebSocket autenticado y autorizado -> replay histórico hasta MissionCompleted
+    # WebSocket con ?token= en URL debe ser rechazado (P0: fuga de tokens en logs)
+    with pytest.raises(WebSocketDisconnect) as exc_query_tok:
+        with client.websocket_connect(
+            f"/api/v1/ws/missions/{mission_id}?token={tokens['dev']}",
+            headers={"x-workspace-id": ws_allowed},
+        ):
+            pass
+    assert exc_query_tok.value.code == status.WS_1008_POLICY_VIOLATION
+
+    # WebSocket autenticado vía ticket efímero single-use (/api/v1/auth/ws-ticket) -> replay histórico hasta MissionCompleted
+    t_resp = client.post(
+        "/api/v1/auth/ws-ticket",
+        json={"workspace_id": ws_allowed, "mission_id": mission_id},
+        headers=headers,
+    )
+    assert t_resp.status_code == 200
+    ws_ticket = t_resp.json()["ticket"]
     with client.websocket_connect(
-        f"/api/v1/ws/missions/{mission_id}?token={tokens['dev']}",
+        f"/api/v1/ws/missions/{mission_id}?ticket={ws_ticket}",
         headers={"x-workspace-id": ws_allowed},
     ) as ws:
         received_types = []

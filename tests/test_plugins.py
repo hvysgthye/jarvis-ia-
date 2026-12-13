@@ -3,14 +3,8 @@ Pruebas Unitarias del Sistema Oficial de Plugins (codigo/plugins/).
 Fase III — Programa C.
 """
 
-import sys
 import unittest
-from pathlib import Path
 
-# Añadir directorio 'codigo' al path
-codigo_path = Path(__file__).resolve().parent.parent / "codigo"
-if str(codigo_path) not in sys.path:
-    sys.path.insert(0, str(codigo_path))
 
 from jarvis.plugins import (
     PluginLoader,

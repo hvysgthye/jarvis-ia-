@@ -1,7 +1,7 @@
 import unittest
 import os
 import shutil
-from jarvis.bootstrap.constitution_validator import ConstitutionValidator, ConstitutionViolationException
+from jarvis.bootstrap.constitution_validator import ConstitutionValidator
 
 class TestConstitutionAdversarial(unittest.TestCase):
     def setUp(self):

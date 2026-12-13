@@ -1,6 +1,6 @@
 import unittest
 from jarvis.events.contracts import SystemEvent
-from jarvis.events.event_bus import SystemEventBus, EventStorageException, CRITICAL_EVENTS
+from jarvis.events.event_bus import SystemEventBus, EventStorageException
 from jarvis.events.event_store import InMemoryEventStore
 from jarvis.events.subscribers import EventSubscriber
 import time

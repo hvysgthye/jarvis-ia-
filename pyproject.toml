@@ -33,7 +33,7 @@ include = ["jarvis*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["codigo"]
+pythonpath = ["codigo", "desktop"]
 python_files = "test_*.py"
 addopts = "--tb=short"
 
@@ -42,9 +42,8 @@ line-length = 120
 
 [tool.ruff.lint]
 select = ["E", "F", "W"]
-# W291/W292/W293 (whitespace-only en 46 archivos legacy) diferidos a Fase C/G
-# para evitar churn masivo fuera de alcance en Fase A; errores E/F/W reales bloquean CI.
-ignore = ["E501", "E402", "F401", "F811", "W291", "W292", "W293"]
+# W291/W292/W293 (whitespace-only) y E501 (longitud de línea); F401, E402 y F811 activos en modo estricto.
+ignore = ["E501", "W291", "W292", "W293"]
 
 [tool.coverage.run]
 source = ["jarvis"]

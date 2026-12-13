@@ -8,7 +8,6 @@ import time
 import uuid
 from typing import Callable, Optional, Dict, Any, List
 
-_core_logger = logging.getLogger(__name__)
 from jarvis.events import SystemEvent
 from jarvis.events.exceptions import (
     EventStorageException,
@@ -22,21 +21,24 @@ from .contracts import (
     CoreRequest,
     CoreResponse,
     CoreStatus,
+    IntentType,
+    ParsedIntent,
+)
+from .confirmation_store import (
+    PendingConfirmationStore,
+    sign_server_confirmation_proof,
+    strip_untrusted_confirmation_keys,
 )
 from .exceptions import (
     CoreException,
     UserConfirmationRequiredException,
 )
-from .context_manager import ContextManager
-from .gatekeeper import UserGatekeeper
-from .intent_analyzer import IntentAnalyzer
-from .lifecycle import CoreState, LifecycleManager
-from .orchestrator import Orchestrator
-from .task_router import TaskRouter
+from .lifecycle import CoreState
 from .services import CoreServices
 from jarvis.events.subscribers import EventSubscriber, SubscriberPool
-from jarvis.observability.contracts import TraceContext
 from jarvis.observability.tracing import DistributedTracing
+
+_core_logger = logging.getLogger(__name__)
 
 
 class CoreEngine(EventSubscriber):
@@ -75,6 +77,7 @@ class CoreEngine(EventSubscriber):
         self._event_bus = services.event_bus
         self._snapshot_engine = getattr(services, "snapshot_engine", None)
         self._conversation_store = getattr(services, "conversation_store", None)
+        self._confirmation_store = getattr(services, "confirmation_store", None) or PendingConfirmationStore()
 
     def _publish_event(self, event_type: str, correlation_id: str, payload: Dict[str, Any] = None, causation_id: Optional[str] = None, workspace_id: str = None, event_id: str = None) -> SystemEvent:
         if not workspace_id:
@@ -151,11 +154,25 @@ class CoreEngine(EventSubscriber):
                 timestamp=timestamp_now
             )
 
+        # ADR-002 fail-closed: purgar cualquier clave de confirmación inyectada en request.metadata
+        sanitized_meta = strip_untrusted_confirmation_keys(request.metadata)
+        sanitized_request = CoreRequest(
+            request_id=request.request_id,
+            channel_id=request.channel_id,
+            user_id=request.user_id,
+            workspace_id=request.workspace_id,
+            message=request.message,
+            metadata=sanitized_meta,
+            timestamp=request.timestamp,
+        )
+
         current_causation = req_id
+        resolved_intent: Optional[ParsedIntent] = None
+        resolved_plan: Optional[Any] = None
         try:
             
             try:
-                evt = self._publish_event("MissionAccepted", correlation_id=req_id, causation_id=current_causation, payload={"intent": request.message}, workspace_id=request.workspace_id, event_id=f"MA_{req_id}")
+                evt = self._publish_event("MissionAccepted", correlation_id=req_id, causation_id=current_causation, payload={"intent": sanitized_request.message}, workspace_id=sanitized_request.workspace_id, event_id=f"MA_{req_id}")
             except EventStorageException as e:
                 cause = e.__cause__
                 if cause and ("EventAlreadyExistsException" in str(type(cause)) or "EventAlreadyExistsException" in str(cause)):
@@ -173,20 +190,21 @@ class CoreEngine(EventSubscriber):
                 current_causation = evt.event_id
             
             # 1. Análisis de intención
-            intent = self._intent_analyzer.analyze(request)
+            intent = self._intent_analyzer.analyze(sanitized_request)
+            resolved_intent = intent
 
             # 2. Resolución de contexto inmutable (+ historial multi-turno si aplica)
-            session_id = (request.metadata or {}).get("session_id")
+            session_id = sanitized_meta.get("session_id")
             conv_history = ()
             if session_id and self._conversation_store is not None:
                 try:
                     conv_history = tuple(
-                        self._conversation_store.get_history(request.workspace_id, str(session_id))
+                        self._conversation_store.get_history(sanitized_request.workspace_id, str(session_id))
                     )
                 except Exception as conv_exc:  # noqa: BLE001
                     _core_logger.debug("No se pudo cargar historial de sesión '%s': %s", session_id, conv_exc)
 
-            context = self._context_manager.resolve_context(request, intent).with_metadata(
+            context = self._context_manager.resolve_context(sanitized_request, intent).with_metadata(
                 correlation_id=req_id,
                 causation_id=current_causation,
                 trace_context=trace_ctx,
@@ -195,6 +213,7 @@ class CoreEngine(EventSubscriber):
 
             # 3. Enrutamiento a plan de ejecución
             plan = self._task_router.resolve_route(intent, context)
+            resolved_plan = plan
 
             # 4. Verificación ADR-002 (Gatekeeper)
             self._gatekeeper.verify_authorization(plan)
@@ -259,6 +278,38 @@ class CoreEngine(EventSubscriber):
             )
 
         except UserConfirmationRequiredException as e:
+            frozen_target = (
+                (resolved_plan.assigned_target if resolved_plan is not None else None)
+                or (resolved_intent.target_capability if resolved_intent is not None else None)
+                or str((e.details or {}).get("capability_name") or "system_action")
+            )
+            frozen_intent_type = (
+                resolved_intent.intent_type.name
+                if resolved_intent is not None
+                else IntentType.ACTION_EXECUTION.name
+            )
+            frozen_params = {
+                k: v
+                for k, v in sanitized_meta.items()
+                if k not in ("target", "session_id", "correlation_id", "causation_id", "trace_context")
+            }
+            if self._confirmation_store is not None:
+                try:
+                    self._confirmation_store.save_pending_plan(
+                        mission_id=req_id,
+                        workspace_id=sanitized_request.workspace_id,
+                        user_id=sanitized_request.user_id,
+                        channel_id=sanitized_request.channel_id,
+                        message=sanitized_request.message,
+                        target_capability=frozen_target,
+                        intent_type=frozen_intent_type,
+                        parameters=frozen_params,
+                        metadata=sanitized_meta,
+                        reason=e.confirmation_reason or e.message,
+                    )
+                except Exception as conf_exc:  # noqa: BLE001
+                    _core_logger.warning("No se pudo guardar plan congelado ADR-002 para '%s': %s", req_id, conf_exc)
+
             if self._snapshot_engine is not None:
                 try:
                     self._snapshot_engine.create_snapshot(
@@ -266,11 +317,13 @@ class CoreEngine(EventSubscriber):
                         state_name="AWAITING_CONFIRMATION",
                         payload={
                             "mission_id": req_id,
-                            "workspace_id": request.workspace_id,
-                            "user_id": request.user_id,
-                            "channel_id": request.channel_id,
-                            "message": request.message,
-                            "metadata": dict(request.metadata or {}),
+                            "workspace_id": sanitized_request.workspace_id,
+                            "user_id": sanitized_request.user_id,
+                            "channel_id": sanitized_request.channel_id,
+                            "message": sanitized_request.message,
+                            "target_capability": frozen_target,
+                            "intent_type": frozen_intent_type,
+                            "metadata": sanitized_meta,
                             "reason": e.confirmation_reason or e.message,
                             "details": dict(e.details or {}),
                         },
@@ -379,12 +432,43 @@ class CoreEngine(EventSubscriber):
             raise WorkspaceAccessDeniedException("WORKSPACE INVALID: workspace_id requerido.")
 
         ws_id = workspace_id.strip()
+        frozen_plan = None
+        if self._confirmation_store is not None:
+            try:
+                frozen_plan = self._confirmation_store.consume_and_verify(
+                    mission_id=mission_id,
+                    workspace_id=ws_id,
+                    approved=approved,
+                    decided_by=user_id,
+                    decided_reason=reason or ("approved" if approved else "USER_REJECTED"),
+                )
+            except PermissionError as exc:
+                msg = str(exc)
+                if "Integrity violation" in msg:
+                    raise CoreException(msg, code="CONFIRMATION_INTEGRITY_ERROR") from exc
+                raise WorkspaceAccessDeniedException(msg) from exc
+            except ValueError as exc:
+                raise CoreException(str(exc), code="MISSION_ALREADY_TERMINATED") from exc
+
         snap = None
         if self._snapshot_engine is not None and hasattr(self._snapshot_engine, "get_latest_snapshot_by_runtime"):
             snap = self._snapshot_engine.get_latest_snapshot_by_runtime(mission_id)
 
         checkpoint_payload: Dict[str, Any] = {}
-        if snap is not None and snap.state_name == "AWAITING_CONFIRMATION":
+        if frozen_plan is not None:
+            checkpoint_payload = {
+                "mission_id": frozen_plan.mission_id,
+                "workspace_id": frozen_plan.workspace_id,
+                "user_id": frozen_plan.user_id,
+                "channel_id": frozen_plan.channel_id,
+                "message": frozen_plan.message,
+                "target_capability": frozen_plan.target_capability,
+                "intent_type": frozen_plan.intent_type,
+                "metadata": frozen_plan.metadata_dict(),
+                "parameters": frozen_plan.parameters_dict(),
+                "reason": frozen_plan.reason,
+            }
+        elif snap is not None and snap.state_name == "AWAITING_CONFIRMATION":
             checkpoint_payload = dict(snap.payload or {})
             snap_ws = checkpoint_payload.get("workspace_id")
             if snap_ws and snap_ws != ws_id:
@@ -412,7 +496,7 @@ class CoreEngine(EventSubscriber):
                     if p.get("intent"):
                         checkpoint_payload["message"] = p.get("intent")
                     if isinstance(p.get("metadata"), dict):
-                        checkpoint_payload["metadata"] = dict(p["metadata"])
+                        checkpoint_payload["metadata"] = strip_untrusted_confirmation_keys(p["metadata"])
             checkpoint_payload.setdefault("workspace_id", ws_id)
             checkpoint_payload.setdefault("user_id", user_id)
             checkpoint_payload.setdefault("channel_id", "api")
@@ -456,8 +540,9 @@ class CoreEngine(EventSubscriber):
         )
         current_causation = app_evt.event_id if app_evt else last_causation
 
-        orig_metadata = dict(checkpoint_payload.get("metadata") or {})
-        orig_metadata["user_confirmed"] = True
+        orig_metadata = strip_untrusted_confirmation_keys(checkpoint_payload.get("metadata") or {})
+        orig_params = strip_untrusted_confirmation_keys(checkpoint_payload.get("parameters") or {})
+        merged_resume_meta = {**orig_metadata, **orig_params}
         resume_msg = str(checkpoint_payload.get("message") or "Ejecutar acción confirmada")
         resume_req = CoreRequest(
             request_id=mission_id,
@@ -465,7 +550,7 @@ class CoreEngine(EventSubscriber):
             user_id=user_id,
             workspace_id=ws_id,
             message=resume_msg,
-            metadata=orig_metadata,
+            metadata=merged_resume_meta,
             timestamp=time.time(),
         )
 
@@ -473,11 +558,38 @@ class CoreEngine(EventSubscriber):
         if not self._lifecycle.begin_mission(token):
             raise CoreException("Core no se encuentra READY para reanudar misión.", code="CORE_NOT_READY")
         try:
-            intent_obj = self._intent_analyzer.analyze(resume_req)
+            # Reanudar exactamente el plan congelado y firmado (sin re-enrutar a LLM_CAPABILITY)
+            frozen_target = str(checkpoint_payload.get("target_capability") or "").strip()
+            frozen_intent_name = str(checkpoint_payload.get("intent_type") or "ACTION_EXECUTION").strip()
+            if frozen_target:
+                try:
+                    resolved_intent_enum = IntentType[frozen_intent_name]
+                except KeyError:
+                    resolved_intent_enum = IntentType.ACTION_EXECUTION
+                intent_obj = ParsedIntent(
+                    intent_type=resolved_intent_enum,
+                    confidence=1.0,
+                    target_capability=frozen_target,
+                    requires_confirmation=False,
+                    entities={"raw_message": resume_msg},
+                )
+            else:
+                intent_obj = self._intent_analyzer.analyze(resume_req)
+                frozen_target = intent_obj.target_capability
+
+            proof_sig = sign_server_confirmation_proof(
+                mission_id=mission_id,
+                workspace_id=ws_id,
+                target_capability=frozen_target,
+                approved_by=user_id,
+            )
             context = self._context_manager.resolve_context(resume_req, intent_obj).with_metadata(
                 correlation_id=mission_id,
                 causation_id=current_causation,
-                user_confirmed=True,
+                target=frozen_target,
+                confirmed_by=user_id,
+                confirmed_target=frozen_target,
+                confirmation_proof=proof_sig,
             )
             plan = self._task_router.resolve_route(intent_obj, context)
             result = self._orchestrator.execute_plan(plan, context)

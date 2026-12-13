@@ -13,7 +13,7 @@ Dependencias Prohibidas:
 - Dependencias con Core, Gateway, Memory, LLMs o modelos de IA reales.
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 from .base_agent import BaseAgent
 from .contracts import AgentTaskRequest, AgentTaskResult
 from .exceptions import AgentExecutionError
