@@ -141,6 +141,13 @@ export default function JarvisConsolePage() {
     setAppliedConfig(draftConfig);
   }, [draftConfig]);
 
+  const syncAuthenticatedUserId = useCallback((serverUserId?: string) => {
+    const cleanUid = (serverUserId || "").trim();
+    if (!cleanUid) return;
+    setDraftConfig((prev) => (prev.userId === cleanUid ? prev : { ...prev, userId: cleanUid }));
+    setAppliedConfig((prev) => (prev.userId === cleanUid ? prev : { ...prev, userId: cleanUid }));
+  }, []);
+
   // Restore web session on F5 / initial mount via HttpOnly cookie (GET /api/v1/auth/session)
   const checkAuthSession = useCallback(
     async (signal?: AbortSignal): Promise<boolean> => {
@@ -149,6 +156,9 @@ export default function JarvisConsolePage() {
         setAuthSession(sess);
         const isAuthed = Boolean(sess.authenticated || !sess.auth_enabled);
         setAuthenticated(isAuthed);
+        if (sess.authenticated && sess.auth_enabled !== false && sess.user_id?.trim()) {
+          syncAuthenticatedUserId(sess.user_id);
+        }
         return isAuthed;
       } catch (err) {
         if ((err as Error).name === "AbortError") {
@@ -158,7 +168,7 @@ export default function JarvisConsolePage() {
         return false;
       }
     },
-    [appliedConfig.apiUrl, appliedConfig.bearerToken, authenticated]
+    [appliedConfig.apiUrl, appliedConfig.bearerToken, authenticated, syncAuthenticatedUserId]
   );
 
   const refreshSessions = useCallback(
@@ -423,6 +433,9 @@ export default function JarvisConsolePage() {
       const res = await loginWithCredentials(appliedConfig.apiUrl, authUsername, authPassword);
       setAuthPassword("");
       setAuthenticated(true);
+      if (res.user_id?.trim()) {
+        syncAuthenticatedUserId(res.user_id);
+      }
       await checkAuthSession();
       setAdminNotice(`Sesión web HttpOnly iniciada (${res.token_type}).`);
     } catch (err) {
