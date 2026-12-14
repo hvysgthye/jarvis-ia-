@@ -41,6 +41,9 @@ class RuntimeEngine:
         self._start_time: float = 0.0
         self._started_bus: bool = False
         self._started_core: bool = False
+        self._bound_gateway_tokens: list[str] = []
+        self._bound_sync_ws: Optional[str] = None
+        self._autonomy_daemon: Optional[Any] = None
 
     def _publish_event(self, event_type: str, payload: dict = None):
         if self._event_bus:
@@ -75,6 +78,109 @@ class RuntimeEngine:
             return self._container.resolve(token)
         except Exception:  # noqa: BLE001
             return None
+
+    def _bind_gateway_singletons(self) -> None:
+        """Conecta en FastAPI las instancias únicas compartidas del DependencyContainer (Fase 3)."""
+        from jarvis.gateway import api as gateway_api
+
+        rag_store = self._resolve_optional("LocalRAGStore")
+        if rag_store is not None and gateway_api._rag_store_override is None:
+            gateway_api.register_rag_store(rag_store)
+            self._bound_gateway_tokens.append("LocalRAGStore")
+
+        igw = self._resolve_optional("IntelligenceGateway")
+        if igw is not None and gateway_api._intelligence_gateway_override is None:
+            gateway_api.register_intelligence_gateway(igw)
+            self._bound_gateway_tokens.append("IntelligenceGateway")
+
+        cockpit = self._resolve_optional("CockpitTelemetryService")
+        if cockpit is not None and gateway_api._cockpit_service_override is None:
+            gateway_api.register_cockpit_service(cockpit)
+            self._bound_gateway_tokens.append("CockpitTelemetryService")
+
+        voice_pipe = self._resolve_optional("LocalVoicePipeline")
+        if voice_pipe is not None and gateway_api._voice_pipeline_override is None:
+            gateway_api.register_voice_pipeline(voice_pipe)
+            self._bound_gateway_tokens.append("LocalVoicePipeline")
+
+        sync_ep = self._resolve_optional("SyncNodeEndpoint")
+        if sync_ep is not None:
+            ws = getattr(sync_ep, "workspace_id", "")
+            if ws and ws not in gateway_api._sync_endpoints_registry:
+                gateway_api.register_sync_endpoint(ws, sync_ep)
+                self._bound_sync_ws = ws
+
+    def _unbind_gateway_singletons(self) -> None:
+        """Limpia únicamente las vinculaciones instaladas por este RuntimeEngine."""
+        from jarvis.gateway import api as gateway_api
+
+        for token in self._bound_gateway_tokens:
+            if token == "IntelligenceGateway":
+                gateway_api.register_intelligence_gateway(None)
+            elif token == "LocalRAGStore":
+                gateway_api.register_rag_store(None)
+            elif token == "CockpitTelemetryService":
+                gateway_api.register_cockpit_service(None)
+            elif token == "LocalVoicePipeline":
+                gateway_api.register_voice_pipeline(None)
+        self._bound_gateway_tokens.clear()
+
+        if self._bound_sync_ws:
+            gateway_api.register_sync_endpoint(self._bound_sync_ws, None)
+            self._bound_sync_ws = None
+
+    def _start_autonomy_daemon(self) -> None:
+        """Instancia, registra y arranca `AutonomyDaemonRunner` acoplado al `CockpitTelemetryService`."""
+        cfg = self._container.config
+        env_flag = os.environ.get("JARVIS_AUTONOMY_DAEMON_ENABLED", "").strip().lower()
+        should_start = (
+            env_flag in ("1", "true", "yes", "on")
+            if env_flag
+            else (cfg.infrastructure_mode == "real")
+        )
+        if not should_start:
+            return
+
+        from pathlib import Path
+        import tempfile
+        from .autonomy_daemon import AutonomyDaemonRunner
+
+        existing = self._resolve_optional("AutonomyDaemonRunner")
+        if existing is not None:
+            daemon = existing
+        else:
+            explicit_db = os.environ.get("JARVIS_AUTONOMY_DB_PATH", "").strip()
+            if explicit_db:
+                autonomy_db = explicit_db
+            elif (
+                cfg.infrastructure_mode == "real"
+                and cfg.db_path
+                and cfg.db_path != ":memory:"
+                and not str(cfg.db_path).startswith("file:")
+                and os.path.dirname(cfg.db_path)
+            ):
+                autonomy_db = str(Path(cfg.db_path).parent / "autonomy.db")
+            elif cfg.infrastructure_mode == "real":
+                autonomy_db = str(Path("data") / "autonomy.db")
+            else:
+                autonomy_db = str(
+                    Path(tempfile.gettempdir()) / "jarvis_runtime_ephemeral" / f"autonomy_{self._runtime_id}.db"
+                )
+
+            cockpit = self._resolve_optional("CockpitTelemetryService")
+            trace_sink = cockpit.record_tool_trace if cockpit is not None else None
+            ws_id = (getattr(cfg, "default_workspace_id", "default_workspace") or "default_workspace").strip()
+            daemon = AutonomyDaemonRunner(
+                workspace_id=ws_id,
+                db_path=autonomy_db,
+                owner_id=f"rt_{self._runtime_id}",
+                trace_sink=trace_sink,
+            )
+            self._container.register_instance("AutonomyDaemonRunner", daemon)
+
+        if daemon.state.value in ("INIT", "STOPPED"):
+            daemon.bootstrap()
+        self._autonomy_daemon = daemon
 
     def _register_deep_probes(
         self,
@@ -161,6 +267,30 @@ class RuntimeEngine:
         self._supervisor.register_checker(CallableProbeHealthChecker("ModelRouterProbe", _probe_model_router))
         self._supervisor.register_checker(CallableProbeHealthChecker("MCPRegistryProbe", _probe_mcp_registry))
 
+        igw = self._resolve_optional("IntelligenceGateway")
+        if igw is not None:
+            def _probe_igw() -> Dict[str, Any]:
+                st = igw.health()
+                return {
+                    "status": "healthy" if st.status in ("healthy", "offline_ready", "degraded") else "degraded",
+                    "gateway_status": st.status,
+                    "local_valid": st.local_provider_loopback_valid,
+                    "remote_configured": st.remote_provider_configured,
+                }
+
+            self._supervisor.register_checker(CallableProbeHealthChecker("IntelligenceGateway", _probe_igw))
+
+        daemon = self._autonomy_daemon or self._resolve_optional("AutonomyDaemonRunner")
+        if daemon is not None:
+            def _probe_autonomy() -> Dict[str, Any]:
+                return {
+                    "status": "healthy" if daemon.state.value in ("RUNNING", "PAUSED") else "degraded",
+                    "daemon_state": daemon.state.value,
+                    "workspace_id": daemon.workspace_id,
+                }
+
+            self._supervisor.register_checker(CallableProbeHealthChecker("AutonomyDaemonRunner", _probe_autonomy))
+
     def bootstrap_and_start(self) -> None:
         """Proceso completo de arranque: Bootstrap -> Validator -> Containers -> Start Core & Gateway -> RUNNING."""
         from jarvis.core.lifecycle import CoreState
@@ -194,6 +324,10 @@ class RuntimeEngine:
         event_store = self._resolve_optional("EventStore")
         model_router = self._resolve_optional("ModelRouter")
         mcp_registry = self._resolve_optional("MCPRegistry")
+
+        # Unificar singletons DI en FastAPI y arrancar AutonomyDaemonRunner (Fase 3)
+        self._bind_gateway_singletons()
+        self._start_autonomy_daemon()
 
         # Registrar auditores de salud y sondas profundas I/O
         self._supervisor.register_checker(GenericComponentHealthChecker("GatewayEngine", gateway_engine))
@@ -255,6 +389,15 @@ class RuntimeEngine:
         except (EventStorageException, InvalidEventPayloadException):
             pass # We are shutting down anyway
 
+        if self._autonomy_daemon is not None:
+            try:
+                self._autonomy_daemon.shutdown()
+            except Exception as _exc:  # noqa: BLE001
+                _logger.debug("AutonomyDaemonRunner.shutdown() raised during RuntimeEngine teardown: %s", _exc)
+            self._autonomy_daemon = None
+
+        self._unbind_gateway_singletons()
+
         try:
             core_engine = self._container.resolve("CoreEngine")
             if core_engine.state != CoreState.SHUTDOWN:
@@ -283,6 +426,8 @@ class RuntimeEngine:
         if not isinstance(registrations, dict):
             return
         for token in (
+            "AutonomyDaemonRunner",
+            "LocalToolSandbox",
             "Logger",
             "MetricsEngine",
             "MemoryEngine",

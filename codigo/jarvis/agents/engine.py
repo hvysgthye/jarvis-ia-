@@ -13,9 +13,9 @@ Dependencias Prohibidas:
 - Dependencias con Core, Gateway, Memory, LLMs o modelos de IA reales.
 """
 
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 from .base_agent import BaseAgent
-from .contracts import AgentTaskRequest, AgentTaskResult
+from .contracts import AgentTaskRequest, AgentTaskResult, ToolExecutionTrace
 from .exceptions import AgentExecutionError
 from .executor import AgentExecutor
 from .tool_registry import BaseTool, ToolRegistry
@@ -27,12 +27,32 @@ from .capabilities.tool_adapter import ToolCapabilityAdapter
 class AgentEngine:
     """Facade central de la Capa de Agentes Oficial."""
 
-    def __init__(self, event_bus: Optional[SystemEventBus] = None, tool_cache: Optional[Any] = None):
+    def __init__(
+        self,
+        event_bus: Optional[SystemEventBus] = None,
+        tool_cache: Optional[Any] = None,
+        trace_sink: Optional[Callable[[ToolExecutionTrace], None]] = None,
+    ):
         self._tool_registry = ToolRegistry()
         self._capability_registry = CapabilityRegistry()
         self._agents: Dict[str, BaseAgent] = {}
         self._tool_cache = tool_cache
-        self._executor = AgentExecutor(self._tool_registry, self._capability_registry, event_bus, tool_cache=tool_cache)
+        self._trace_sink = trace_sink
+        self._executor = AgentExecutor(
+            self._tool_registry,
+            self._capability_registry,
+            event_bus,
+            tool_cache=tool_cache,
+            trace_sink=trace_sink,
+        )
+
+    @property
+    def trace_sink(self) -> Optional[Callable[[ToolExecutionTrace], None]]:
+        return self._trace_sink
+
+    def set_trace_sink(self, trace_sink: Optional[Callable[[ToolExecutionTrace], None]]) -> None:
+        self._trace_sink = trace_sink
+        self._executor.set_trace_sink(trace_sink)
 
     @property
     def tool_registry(self) -> ToolRegistry:

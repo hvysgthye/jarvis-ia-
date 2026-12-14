@@ -36,7 +36,7 @@ from jarvis.adapters.openai_compatible import (
     OpenAICompatibleAdapter,
     OpenAICompatibleRequest,
     PrivacyEgressViolationError,
-    is_loopback_base_url,
+    is_trusted_local_base_url,
 )
 from jarvis.rag import (
     LocalRAGStore,
@@ -443,11 +443,11 @@ class IntelligenceGateway:
     def _local_is_valid_loopback(self) -> bool:
         adapter_ok = (
             self._local_adapter is not None
-            and is_loopback_base_url(self._local_adapter.config.base_url)
+            and is_trusted_local_base_url(self._local_adapter.config.base_url)
         )
         runtime_ok = (
             self._local_runtime_provider is not None
-            and is_loopback_base_url(self._local_runtime_provider.base_url)
+            and is_trusted_local_base_url(self._local_runtime_provider.base_url)
         )
         return adapter_ok or runtime_ok
 
@@ -673,14 +673,14 @@ class IntelligenceGateway:
         # Ruta online (PRIVATE / WORKSPACE): local-first con fallback controlado a remoto
         candidates: List[Tuple[str, OpenAICompatibleAdapter]] = []
         if request.prefer_local:
-            if self._local_adapter is not None and is_loopback_base_url(self._local_adapter.config.base_url):
+            if self._local_adapter is not None and is_trusted_local_base_url(self._local_adapter.config.base_url):
                 candidates.append(("local", self._local_adapter))
             if self._remote_adapter is not None:
                 candidates.append(("remote", self._remote_adapter))
         else:
             if self._remote_adapter is not None:
                 candidates.append(("remote", self._remote_adapter))
-            if self._local_adapter is not None and is_loopback_base_url(self._local_adapter.config.base_url):
+            if self._local_adapter is not None and is_trusted_local_base_url(self._local_adapter.config.base_url):
                 candidates.append(("local", self._local_adapter))
 
         if not candidates:
@@ -807,13 +807,13 @@ class IntelligenceGateway:
             selected_model = request.model or adapter.config.model
             provider_label = "local"
         else:
-            if request.prefer_local and self._local_adapter is not None and is_loopback_base_url(self._local_adapter.config.base_url):
+            if request.prefer_local and self._local_adapter is not None and is_trusted_local_base_url(self._local_adapter.config.base_url):
                 adapter = self._local_adapter
                 provider_label = "local"
             elif self._remote_adapter is not None:
                 adapter = self._remote_adapter
                 provider_label = "remote"
-            elif self._local_adapter is not None and is_loopback_base_url(self._local_adapter.config.base_url):
+            elif self._local_adapter is not None and is_trusted_local_base_url(self._local_adapter.config.base_url):
                 adapter = self._local_adapter
                 provider_label = "local"
             else:

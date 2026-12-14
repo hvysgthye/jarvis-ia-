@@ -78,6 +78,55 @@ class CoreEngine(EventSubscriber):
         self._snapshot_engine = getattr(services, "snapshot_engine", None)
         self._conversation_store = getattr(services, "conversation_store", None)
         self._confirmation_store = getattr(services, "confirmation_store", None) or PendingConfirmationStore()
+        self._trace_sink: Optional[Callable[[Any], None]] = None
+
+    def set_trace_sink(self, trace_sink: Optional[Callable[[Any], None]]) -> None:
+        self._trace_sink = trace_sink
+
+    def _emit_mission_trace(
+        self,
+        *,
+        mission_id: str,
+        workspace_id: str,
+        user_id: str,
+        target: str,
+        verdict: str,
+        exit_status: int,
+        duration_ms: float,
+        is_mutating: bool = False,
+        approval_request_id: Optional[str] = None,
+    ) -> None:
+        if self._trace_sink is None:
+            return
+        try:
+            import hashlib
+            from jarvis.agents.contracts import ToolEffectClass, ToolExecutionTrace
+
+            ws = (workspace_id or "default_workspace").strip() or "default_workspace"
+            uid = (user_id or "system").strip() or "system"
+            tgt = (target or "core_mission").strip() or "core_mission"
+            digest = hashlib.sha256(f"{mission_id}:{ws}:{tgt}:{verdict}".encode("utf-8")).hexdigest()
+            self._trace_sink(
+                ToolExecutionTrace(
+                    tool_call_id=f"core_{uuid.uuid4().hex[:12]}",
+                    mission_id=str(mission_id),
+                    worker_id="CoreEngine",
+                    tool_name=tgt,
+                    effect_class=ToolEffectClass.IS_MUTATING if is_mutating else ToolEffectClass.READ_ONLY,
+                    workspace_id=ws,
+                    user_id=uid,
+                    sanitized_args={"target": tgt, "verdict": verdict},
+                    args_digest=digest,
+                    sandbox_verdict=verdict,
+                    approval_request_id=approval_request_id,
+                    exit_status=int(exit_status),
+                    duration_ms=round(max(0.0, float(duration_ms)), 3),
+                    budget_delta_tool_calls=1,
+                    recorded_at=time.time(),
+                )
+            )
+        except Exception:
+            pass
 
     def _publish_event(self, event_type: str, correlation_id: str, payload: Dict[str, Any] = None, causation_id: Optional[str] = None, workspace_id: str = None, event_id: str = None) -> SystemEvent:
         if not workspace_id:
@@ -250,6 +299,15 @@ class CoreEngine(EventSubscriber):
                     )
                 except (EventStorageException, InvalidEventPayloadException, WorkspaceAccessDeniedException, SecurityPolicyException):
                     pass
+                self._emit_mission_trace(
+                    mission_id=req_id,
+                    workspace_id=request.workspace_id,
+                    user_id=request.user_id,
+                    target=str(result.data.get("target") if isinstance(result.data, dict) else plan.assigned_target),
+                    verdict="EXECUTION_ERROR",
+                    exit_status=1,
+                    duration_ms=(time.time() - request.timestamp) * 1000.0,
+                )
                 return CoreResponse(
                     request_id=req_id,
                     status=CoreStatus.ERROR,
@@ -268,6 +326,15 @@ class CoreEngine(EventSubscriber):
                 )
 
             self._publish_event("MissionCompleted", correlation_id=req_id, causation_id=current_causation, payload={"execution_id": result.execution_id, "text_output": result.output_text}, workspace_id=request.workspace_id)
+            self._emit_mission_trace(
+                mission_id=req_id,
+                workspace_id=request.workspace_id,
+                user_id=request.user_id,
+                target=str(plan.assigned_target),
+                verdict="ALLOWED_OK",
+                exit_status=0,
+                duration_ms=(time.time() - request.timestamp) * 1000.0,
+            )
             return CoreResponse(
                 request_id=req_id,
                 status=CoreStatus.SUCCESS,
@@ -344,6 +411,17 @@ class CoreEngine(EventSubscriber):
                 )
             except (EventStorageException, InvalidEventPayloadException, WorkspaceAccessDeniedException, SecurityPolicyException):
                 pass
+            self._emit_mission_trace(
+                mission_id=req_id,
+                workspace_id=sanitized_request.workspace_id,
+                user_id=sanitized_request.user_id,
+                target=frozen_target,
+                verdict="BLOCKED_ADR002",
+                exit_status=1,
+                duration_ms=(time.time() - request.timestamp) * 1000.0,
+                is_mutating=True,
+                approval_request_id=req_id,
+            )
             return CoreResponse(
                 request_id=req_id,
                 status=CoreStatus.REQUIRES_USER_CONFIRMATION,
@@ -359,6 +437,19 @@ class CoreEngine(EventSubscriber):
                 self._publish_event("MissionFailed", correlation_id=req_id, causation_id=current_causation if current_causation else req_id, payload={"code": e.code, "message": e.message}, workspace_id=request.workspace_id)
             except (EventStorageException, InvalidEventPayloadException, WorkspaceAccessDeniedException, SecurityPolicyException):
                 pass
+            self._emit_mission_trace(
+                mission_id=req_id,
+                workspace_id=request.workspace_id,
+                user_id=request.user_id,
+                target=str(
+                    (resolved_plan.assigned_target if resolved_plan is not None else None)
+                    or (resolved_intent.target_capability if resolved_intent is not None else None)
+                    or "core_mission"
+                ),
+                verdict=str(e.code or "CORE_ERROR"),
+                exit_status=1,
+                duration_ms=(time.time() - request.timestamp) * 1000.0,
+            )
             return CoreResponse(
                 request_id=req_id,
                 status=CoreStatus.ERROR,

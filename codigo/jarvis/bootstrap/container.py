@@ -270,7 +270,57 @@ class DependencyContainer:
         else:
             container.register_factory("SnapshotEngine", lambda c: SnapshotEngine(), Scope.SINGLETON)
 
-        # 2. Registrar Subsistemas
+        # 2. Registrar Subsistemas Unificados (Fase 3 — Cero Split-Brain DI)
+        container.register_factory(
+            "LocalToolSandbox",
+            lambda c: SystemProviders.provide_local_tool_sandbox(c.resolve("SystemConfiguration")),
+            Scope.SINGLETON,
+        )
+        container.register_factory(
+            "CockpitTelemetryService",
+            lambda c: SystemProviders.provide_cockpit_service(),
+            Scope.SINGLETON,
+        )
+        container.register_factory(
+            "LocalRAGStore",
+            lambda c: SystemProviders.provide_rag_store(c.resolve("SystemConfiguration")),
+            Scope.SINGLETON,
+        )
+        container.register_factory(
+            "IntelligenceGateway",
+            lambda c: SystemProviders.provide_intelligence_gateway(
+                c.resolve("SystemConfiguration"),
+                rag_store=c.resolve("LocalRAGStore"),
+            ),
+            Scope.SINGLETON,
+        )
+        container.register_factory(
+            "SyncOutbox",
+            lambda c: SystemProviders.provide_sync_outbox(c.resolve("SystemConfiguration")),
+            Scope.SINGLETON,
+        )
+        container.register_factory(
+            "SyncNodeEndpoint",
+            lambda c: SystemProviders.provide_sync_endpoint(
+                c.resolve("SystemConfiguration"),
+                outbox=c.resolve("SyncOutbox"),
+            ),
+            Scope.SINGLETON,
+        )
+        container.register_factory(
+            "LocalVoicePipeline",
+            lambda c: SystemProviders.provide_voice_pipeline(c.resolve("SystemConfiguration")),
+            Scope.SINGLETON,
+        )
+        container.register_factory(
+            "SwarmDirectorFactory",
+            lambda c: SystemProviders.provide_swarm_director_factory(
+                cockpit_service=c.resolve("CockpitTelemetryService"),
+                tool_sandbox=c.resolve("LocalToolSandbox"),
+                rag_store=c.resolve("LocalRAGStore"),
+            ),
+            Scope.SINGLETON,
+        )
         container.register_factory(
             "MemoryEngine",
             lambda c: SystemProviders.provide_memory_engine(
@@ -301,6 +351,8 @@ class DependencyContainer:
                 memory_engine=c.resolve("MemoryEngine"),
                 tool_cache=c.resolve("ToolCache"),
                 secret_vault=c.resolve("SecretVault"),
+                tool_sandbox=c.resolve("LocalToolSandbox"),
+                trace_sink=c.resolve("CockpitTelemetryService").record_tool_trace,
             ),
             Scope.SINGLETON,
         )
@@ -323,6 +375,7 @@ class DependencyContainer:
                 snapshot_engine=c.resolve("SnapshotEngine"),
                 conversation_store=c.resolve("ConversationStore"),
                 confirmation_store=c.resolve("PendingConfirmationStore"),
+                trace_sink=c.resolve("CockpitTelemetryService").record_tool_trace,
             ),
             Scope.SINGLETON,
         )

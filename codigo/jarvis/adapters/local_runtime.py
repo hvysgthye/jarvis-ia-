@@ -24,7 +24,7 @@ from jarvis.adapters.openai_compatible import (
     OpenAICompatibleAdapter,
     OpenAICompatibleConfig,
     PrivacyEgressViolationError,
-    is_loopback_base_url,
+    is_trusted_local_base_url,
 )
 
 _ROUTE_FAST_DIRECT = "FAST_DIRECT"
@@ -194,10 +194,10 @@ class LocalModelRuntimeProvider:
             raise TypeError("backend debe ser una instancia de LocalRuntimeBackend.")
 
         resolved_url = (base_url or _default_base_url_for_backend(backend)).strip().rstrip("/")
-        if not is_loopback_base_url(resolved_url):
+        if not is_trusted_local_base_url(resolved_url):
             raise PrivacyEgressViolationError(
-                f"Bloqueo fail-closed (ADR-024/ADR-022): LocalModelRuntimeProvider exige endpoint loopback, "
-                f"se recibió '{resolved_url}'.",
+                f"Bloqueo fail-closed (ADR-024/ADR-022): LocalModelRuntimeProvider exige endpoint loopback "
+                f"o host interno confiable (JARVIS_TRUSTED_LOCAL_LLM_HOSTS), se recibió '{resolved_url}'.",
                 base_url=resolved_url,
                 privacy_scope="LOCAL_ONLY",
                 offline_mode=True,
@@ -520,7 +520,7 @@ class LocalModelRuntimeProvider:
         scope_norm = (privacy_scope or "LOCAL_ONLY").strip().upper()
         effective_offline = bool(offline_mode or scope_norm == "LOCAL_ONLY")
 
-        if external_fallback_url is not None and not is_loopback_base_url(external_fallback_url):
+        if external_fallback_url is not None and not is_trusted_local_base_url(external_fallback_url):
             if effective_offline:
                 raise PrivacyEgressViolationError(
                     f"Bloqueo fail-closed (ADR-024/ADR-022): prohibido fallback externo "

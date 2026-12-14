@@ -13,16 +13,20 @@ Dependencias Prohibidas:
 - Dependencias con Core, Gateway, Memory, LLMs o razonamientos descontrolados.
 """
 
+import hashlib
+import json
 import os
 import time
 import uuid
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 from jarvis.events import SystemEvent, SystemEventBus
 from jarvis.events.exceptions import EventStorageException, InvalidEventPayloadException, WorkspaceAccessDeniedException, SecurityPolicyException
 from .contracts import (
     AgentTaskRequest,
     AgentTaskResult,
     ExecutionReport,
+    ToolEffectClass,
+    ToolExecutionTrace,
 )
 from .exceptions import (
     AgentException,
@@ -31,6 +35,7 @@ from .exceptions import (
 from .state import AgentState, ExecutionState
 from .step_engine import StepEngine
 from .tool_registry import ToolRegistry
+from .tool_sandbox import sanitize_tool_value
 from .capabilities.registry import CapabilityRegistry
 from .capabilities.exceptions import UnknownCapabilityException
 from .capabilities.sandbox import CapabilitySandbox
@@ -45,11 +50,65 @@ class AgentExecutor:
         capability_registry: Optional[CapabilityRegistry] = None,
         event_bus: Optional[SystemEventBus] = None,
         tool_cache: Optional[Any] = None,
+        trace_sink: Optional[Callable[[ToolExecutionTrace], None]] = None,
     ):
         self._tool_registry = tool_registry
         self._capability_registry = capability_registry or CapabilityRegistry()
         self._event_bus = event_bus
+        self._trace_sink = trace_sink
         self._step_engine = StepEngine(tool_registry, event_bus, tool_cache=tool_cache)
+
+    def set_trace_sink(self, trace_sink: Optional[Callable[[ToolExecutionTrace], None]]) -> None:
+        self._trace_sink = trace_sink
+
+    def _emit_trace(
+        self,
+        *,
+        request: AgentTaskRequest,
+        tool_name: str,
+        arguments: Dict[str, Any],
+        is_mutating: bool,
+        verdict: str,
+        exit_status: int,
+        duration_ms: float,
+    ) -> None:
+        if self._trace_sink is None:
+            return
+        ws = (request.execution_context.workspace_id or "default_workspace").strip() or "default_workspace"
+        sec_policies = request.execution_context.security_policies or {}
+        raw_uid = (
+            getattr(request.execution_context, "user_id", None)
+            or sec_policies.get("user_id")
+            or sec_policies.get("confirmed_by")
+            or (request.parameters or {}).get("user_id")
+            or "system"
+        )
+        uid = str(raw_uid).strip() or "system"
+        sanitized = sanitize_tool_value(dict(arguments or {}))
+        digest = hashlib.sha256(
+            json.dumps({"tool": tool_name, "args": sanitized}, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
+        trace = ToolExecutionTrace(
+            tool_call_id=f"ae_{uuid.uuid4().hex[:12]}",
+            mission_id=str(request.mission_id or request.task_id or "mission"),
+            worker_id=str(request.agent_type or "AgentExecutor"),
+            tool_name=str(tool_name),
+            effect_class=ToolEffectClass.IS_MUTATING if is_mutating else ToolEffectClass.READ_ONLY,
+            workspace_id=ws,
+            user_id=uid,
+            sanitized_args=sanitized if isinstance(sanitized, dict) else {},
+            args_digest=digest,
+            sandbox_verdict=verdict,
+            approval_request_id=None,
+            exit_status=int(exit_status),
+            duration_ms=round(float(duration_ms), 3),
+            budget_delta_tool_calls=1,
+            recorded_at=time.time(),
+        )
+        try:
+            self._trace_sink(trace)
+        except Exception:
+            pass
 
     def _publish_event(self, event_type: str, correlation_id: str, causation_id: Optional[str], payload: Dict[str, Any], workspace_id: str) -> Optional[SystemEvent]:
         if self._event_bus:
@@ -107,11 +166,22 @@ class AgentExecutor:
                 current_state = AgentState.VALIDATING_POLICY
                 current_state = AgentState.WAITING_TOOL
 
+                t_step = time.perf_counter()
                 step_res, exec_state = self._step_engine.execute_step(
                     request=request,
                     state=exec_state,
                     tool_id=default_tool_id,
                     parameters=default_parameters or {}
+                )
+                tool_obj = getattr(self._tool_registry, "_tools", {}).get(default_tool_id)
+                self._emit_trace(
+                    request=request,
+                    tool_name=default_tool_id,
+                    arguments=default_parameters or {},
+                    is_mutating=bool(getattr(tool_obj, "requires_confirmation", False)),
+                    verdict="ALLOWED_OK" if step_res.success else "EXECUTION_ERROR",
+                    exit_status=0 if step_res.success else 1,
+                    duration_ms=(time.perf_counter() - t_step) * 1000.0,
                 )
 
                 current_state = AgentState.VALIDATING_RESULT
@@ -177,7 +247,18 @@ class AgentExecutor:
                         workspace_id=request.execution_context.workspace_id,
                     )
                     
+                    t_cap = time.perf_counter()
                     cap_result = sandbox.execute_in_sandbox(capability, request)
+                    cap_dur_ms = (time.perf_counter() - t_cap) * 1000.0
+                    self._emit_trace(
+                        request=request,
+                        tool_name=capability.capability_name,
+                        arguments=dict(request.parameters or {}),
+                        is_mutating=needs_confirmation,
+                        verdict="ALLOWED_OK" if cap_result.success else "EXECUTION_ERROR",
+                        exit_status=0 if cap_result.success else 1,
+                        duration_ms=cap_dur_ms,
+                    )
                     
                     if not cap_result.success:
                         self._publish_event("CapabilityExecutionFailed", correlation_id=request.mission_id, causation_id=evt.event_id if evt else current_cause, payload={"error": cap_result.error_message}, workspace_id=request.execution_context.workspace_id)

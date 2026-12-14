@@ -940,6 +940,7 @@ class AutonomyDaemonRunner:
         owner_id: Optional[str] = None,
         clock_fn: Optional[Callable[[], float]] = None,
         sleep_fn: Optional[Callable[[float], None]] = None,
+        trace_sink: Optional[Callable[[Any], None]] = None,
     ) -> None:
         ws = (workspace_id or "").strip()
         if not ws:
@@ -952,6 +953,7 @@ class AutonomyDaemonRunner:
         self.approval_ttl_s = float(approval_ttl_s)
         self._clock_fn: Callable[[], float] = clock_fn or time.time
         self._sleep_fn: Callable[[float], None] = sleep_fn or time.sleep
+        self._trace_sink = trace_sink
 
         self.cadence_store = AutonomyCadenceAndIdempotencyStore(db_path=self.db_path, policy=policy)
         self.daemon_store = AutonomyDaemonStore(db_path=self.db_path)
@@ -1127,10 +1129,10 @@ class AutonomyDaemonRunner:
         # Persistir estado exacto del circuit-breaker tras el tick
         self.daemon_store.save_circuit_state(report.circuit_state, now=ts)
 
-        # Encolar de forma durable cualquier acción bloqueada por ADR-002
+        # Encolar de forma durable cualquier acción bloqueada por ADR-002 y emitir trazas reales al Cockpit
         for outcome in report.outcomes:
+            cand = cand_by_id.get(outcome.action_id)
             if outcome.status == "BLOCKED_ADR002":
-                cand = cand_by_id.get(outcome.action_id)
                 self.daemon_store.enqueue_pending_approval(
                     workspace_id=self.workspace_id,
                     user_id=self.user_id,
@@ -1141,6 +1143,36 @@ class AutonomyDaemonRunner:
                     ttl_seconds=self.approval_ttl_s,
                     now=ts,
                 )
+            if self._trace_sink is not None:
+                try:
+                    import hashlib
+                    from jarvis.agents.contracts import ToolEffectClass, ToolExecutionTrace
+
+                    is_mut = bool(cand.is_mutating) if cand is not None else (outcome.status == "BLOCKED_ADR002")
+                    digest = hashlib.sha256(
+                        f"{outcome.action_id}:{outcome.action_name}:{outcome.step_idempotency_key}".encode("utf-8")
+                    ).hexdigest()
+                    self._trace_sink(
+                        ToolExecutionTrace(
+                            tool_call_id=f"aut_{uuid.uuid4().hex[:12]}",
+                            mission_id=f"autonomy_{self.workspace_id}",
+                            worker_id=f"AutonomyDaemon:{self.owner_id}",
+                            tool_name=outcome.action_name,
+                            effect_class=ToolEffectClass.IS_MUTATING if is_mut else ToolEffectClass.READ_ONLY,
+                            workspace_id=self.workspace_id,
+                            user_id=self.user_id,
+                            sanitized_args={"action_id": outcome.action_id, "status": outcome.status},
+                            args_digest=digest,
+                            sandbox_verdict=str(outcome.status),
+                            approval_request_id=outcome.action_id if outcome.status == "BLOCKED_ADR002" else None,
+                            exit_status=0 if outcome.status in ("EXECUTED", "DUPLICATE_SKIPPED") else 1,
+                            duration_ms=tick_ms,
+                            budget_delta_tool_calls=1 if outcome.status == "EXECUTED" else 0,
+                            recorded_at=ts,
+                        )
+                    )
+                except Exception:
+                    pass
 
         # Actualizar métricas reales
         with self._lock:

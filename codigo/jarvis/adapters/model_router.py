@@ -3,10 +3,12 @@ Enrutador Inteligente de Modelos LLM (ModelRouter) con Failover, CircuitBreaker,
 recorte de ventana de contexto y contabilidad de uso por workspace (ADR-004).
 """
 
+import json
 import threading
 from typing import Dict, Iterator, List, Sequence
 
 from jarvis.resilience.circuit_breaker import CircuitBreaker, CircuitBreakerOpenException
+from jarvis.resilience.contracts import CircuitState
 from .base import BaseLLMAdapter
 from .contracts import ChatMessage, LLMRequest, LLMResponse
 
@@ -190,17 +192,115 @@ class ModelRouter(BaseLLMAdapter):
             error_message="Todos los proveedores LLM fallaron en ModelRouter: " + " | ".join(errors),
         )
 
+    def _estimate_request_prompt_tokens(self, request: LLMRequest) -> int:
+        parts: List[str] = []
+        if request.system_instruction:
+            parts.append(request.system_instruction)
+        if request.messages:
+            parts.extend(m.content for m in request.messages if m.content)
+        elif request.prompt:
+            parts.append(request.prompt)
+        return self._estimate_tokens("\n".join(parts))
+
     def generate_stream(self, request: LLMRequest) -> Iterator[str]:
+        """
+        Streaming protegido por CircuitBreaker y contabilidad de tokens por workspace.
+
+        Garantía de integridad SSE:
+        - Si un adaptador falla ANTES de emitir chunks (`emitted == False`), registra el
+          fallo en su CircuitBreaker y hace failover limpio al siguiente adaptador.
+        - Si ya se emitió al menos un chunk (`emitted == True`) y el stream se interrumpe,
+          NUNCA concatena la salida de otro modelo: registra el fallo en el CircuitBreaker,
+          contabiliza los tokens parciales y emite un evento SSE explícito de error/truncado.
+        """
         bounded_request = self._trim_request_context(request)
+        prompt_tokens = self._estimate_request_prompt_tokens(bounded_request)
         errors: List[str] = []
-        for adapter in self._adapters:
+
+        for idx, adapter in enumerate(self._adapters):
+            breaker = self._breakers[adapter.provider_name]
+            if breaker.state == CircuitState.OPEN:
+                errors.append(f"{adapter.provider_name}: CircuitBreaker en estado OPEN.")
+                continue
+
+            emitted = False
+            emitted_chunks: List[str] = []
             try:
-                emitted = False
-                for chunk in adapter.generate_stream(bounded_request):
+                stream_iter = breaker.execute(lambda target=adapter: target.generate_stream(bounded_request))
+                for chunk in stream_iter:
+                    if not chunk:
+                        continue
                     emitted = True
+                    emitted_chunks.append(chunk)
                     yield chunk
+
                 if emitted:
+                    # Marcar éxito limpio en CircuitBreaker si estaba en HALF_OPEN
+                    if breaker.state == CircuitState.HALF_OPEN:
+                        breaker.execute(lambda: True)
+                    comp_tokens = self._estimate_tokens("".join(emitted_chunks))
+                    self._record_usage(
+                        bounded_request.workspace_id,
+                        LLMResponse(
+                            text_output="",
+                            model_name=adapter.default_model,
+                            provider_name=adapter.provider_name,
+                            success=True,
+                            usage_tokens={
+                                "prompt_tokens": prompt_tokens,
+                                "completion_tokens": comp_tokens,
+                                "total_tokens": prompt_tokens + comp_tokens,
+                            },
+                        ),
+                        failover_occurred=(idx > 0),
+                    )
                     return
-            except Exception as exc:  # noqa: BLE001
+
+                # Stream vacío sin chunks -> registrar fallo y permitir failover
+                try:
+                    breaker.execute(lambda: (_ for _ in ()).throw(RuntimeError("Stream vacío sin chunks")))
+                except Exception as empty_exc:  # noqa: BLE001
+                    errors.append(f"{adapter.provider_name}: {empty_exc}")
+            except CircuitBreakerOpenException as exc:
                 errors.append(f"{adapter.provider_name}: {exc}")
+            except Exception as exc:  # noqa: BLE001
+                # Registrar fallo en el CircuitBreaker del adaptador
+                try:
+                    breaker.execute(lambda err=exc: (_ for _ in ()).throw(err))
+                except Exception:  # noqa: BLE001
+                    pass
+
+                if emitted:
+                    comp_tokens = self._estimate_tokens("".join(emitted_chunks))
+                    self._record_usage(
+                        bounded_request.workspace_id,
+                        LLMResponse(
+                            text_output="",
+                            model_name=adapter.default_model,
+                            provider_name=adapter.provider_name,
+                            success=False,
+                            usage_tokens={
+                                "prompt_tokens": prompt_tokens,
+                                "completion_tokens": comp_tokens,
+                                "total_tokens": prompt_tokens + comp_tokens,
+                            },
+                            error_message=str(exc),
+                        ),
+                        failover_occurred=(idx > 0),
+                    )
+                    payload = json.dumps(
+                        {
+                            "error": "stream_truncated",
+                            "provider": adapter.provider_name,
+                            "model": adapter.default_model,
+                            "truncated": True,
+                            "chunks_emitted": len(emitted_chunks),
+                            "detail": str(exc),
+                        },
+                        ensure_ascii=False,
+                    )
+                    yield f"event: error\ndata: {payload}\n\n"
+                    return
+                errors.append(f"{adapter.provider_name}: {exc}")
+
         raise RuntimeError("Streaming falló en ModelRouter: " + " | ".join(errors))

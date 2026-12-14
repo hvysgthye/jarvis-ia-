@@ -11,16 +11,78 @@ Garantías:
 """
 
 from dataclasses import dataclass, field
+import ipaddress
 import json
+import os
+import re
 import time
 from types import MappingProxyType
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Mapping, Optional, Tuple
 from urllib.parse import urlparse
 
 import httpx
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_SINGLE_LABEL_DNS_RE = re.compile(r"^[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?$")
 _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+
+
+def _is_safe_trusted_local_host(host: str) -> bool:
+    """
+    Valida que un host declarado en `JARVIS_TRUSTED_LOCAL_LLM_HOSTS` sea estrictamente
+    local/privado (loopback, IP RFC1918/ULA/link-local, servicio interno Docker sin puntos,
+    o sufijo `.local` / `.internal`), rechazando IPs o dominios públicos externos.
+    """
+    cleaned = (host or "").strip().lower().strip("[]")
+    if not cleaned:
+        return False
+    if cleaned in _LOOPBACK_HOSTS:
+        return True
+    try:
+        ip = ipaddress.ip_address(cleaned)
+        return bool(ip.is_loopback or ip.is_private or ip.is_link_local)
+    except ValueError:
+        pass
+    if cleaned.endswith(".local") or cleaned.endswith(".internal"):
+        labels = cleaned.split(".")
+        return all(_SINGLE_LABEL_DNS_RE.match(lbl) for lbl in labels if lbl)
+    # Nombre de servicio DNS interno de Docker Compose (una sola etiqueta, sin dominio público)
+    return bool(_SINGLE_LABEL_DNS_RE.match(cleaned))
+
+
+def get_trusted_local_llm_hosts(extra_hosts: Optional[Iterable[str]] = None) -> FrozenSet[str]:
+    """Retorna el conjunto efectivo de hosts locales confiables para `LOCAL_ONLY`."""
+    trusted = set(_LOOPBACK_HOSTS)
+    raw_env = os.environ.get("JARVIS_TRUSTED_LOCAL_LLM_HOSTS", "")
+    for item in raw_env.split(","):
+        cand = item.strip().lower().strip("[]")
+        if cand and _is_safe_trusted_local_host(cand):
+            trusted.add(cand)
+    if extra_hosts is not None:
+        for item in extra_hosts:
+            cand = str(item or "").strip().lower().strip("[]")
+            if cand and _is_safe_trusted_local_host(cand):
+                trusted.add(cand)
+    return frozenset(trusted)
+
+
+def is_trusted_local_base_url(
+    base_url: str,
+    extra_trusted_hosts: Optional[Iterable[str]] = None,
+) -> bool:
+    """
+    Valida que `base_url` use HTTP/HTTPS y apunte a loopback o a un host interno
+    explícitamente declarado en `JARVIS_TRUSTED_LOCAL_LLM_HOSTS` (p. ej. `http://ollama:11434`).
+    """
+    if not isinstance(base_url, str) or not base_url.strip():
+        return False
+    parsed = urlparse(base_url.strip())
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return False
+    return host in get_trusted_local_llm_hosts(extra_hosts=extra_trusted_hosts)
 
 
 class PrivacyEgressViolationError(PermissionError):
@@ -135,14 +197,14 @@ class OpenAICompatibleAdapter:
     def _enforce_egress_guard(self, privacy_scope: str) -> None:
         scope_norm = (privacy_scope or "").strip().upper()
         if scope_norm == "LOCAL_ONLY" or self.config.offline_mode:
-            if not is_loopback_base_url(self.config.base_url):
+            if not is_trusted_local_base_url(self.config.base_url):
                 reason = (
                     "offline_mode=True"
                     if self.config.offline_mode
                     else "privacy_scope='LOCAL_ONLY'"
                 )
                 raise PrivacyEgressViolationError(
-                    f"Bloqueo fail-closed (ADR-022): {reason} prohíbe salida hacia endpoint no loopback '{self.config.base_url}'.",
+                    f"Bloqueo fail-closed (ADR-022): {reason} prohíbe salida hacia endpoint no confiable '{self.config.base_url}'.",
                     base_url=self.config.base_url,
                     privacy_scope=scope_norm,
                     offline_mode=self.config.offline_mode,

@@ -12,14 +12,21 @@ Controles fail-closed:
   y guardia real de `socket` en subprocesos Python vía `sitecustomize.py` temporal).
 """
 
+import atexit
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from typing import Any, Dict, FrozenSet, Iterable, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+try:
+    import resource as _posix_resource
+except ImportError:  # Windows
+    _posix_resource = None  # type: ignore[assignment]
 
 from .contracts import SandboxExecutionRequest, SandboxExecutionResult
 from .exceptions import AgentException
@@ -107,21 +114,191 @@ _DEFAULT_READONLY_GIT_SUBCOMMANDS: FrozenSet[str] = frozenset(
     {"status", "diff", "log", "rev-parse", "branch", "show"}
 )
 
-_NO_NETWORK_SITECUSTOMIZE = """\
+# Flags de intérprete Python prohibidos en LocalToolSandbox porque permiten evadir
+# sitecustomize.py (-S, -I, -E), ejecutar código inline (-c, --command), lanzar
+# módulos arbitrarios (-m) o abrir REPL interactivo (-i).
+_FORBIDDEN_PYTHON_FLAGS: FrozenSet[str] = frozenset(
+    {"-S", "-I", "-E", "-c", "-m", "-i", "--command"}
+)
+_FORBIDDEN_PYTHON_SHORT_CHARS: FrozenSet[str] = frozenset({"S", "I", "E", "c", "m", "i"})
+
+_TRACKED_HOOK_DIRS_LOCK = threading.Lock()
+_TRACKED_HOOK_DIRS: set[str] = set()
+
+
+def _cleanup_all_tracked_hook_dirs() -> None:
+    with _TRACKED_HOOK_DIRS_LOCK:
+        dirs = list(_TRACKED_HOOK_DIRS)
+        _TRACKED_HOOK_DIRS.clear()
+    for d in dirs:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+atexit.register(_cleanup_all_tracked_hook_dirs)
+
+_SANDBOX_SITECUSTOMIZE = """\
 import os
 import socket
+import sys
 
-if os.environ.get("JARVIS_SANDBOX_NO_NETWORK") == "1":
-    _LOOPBACK = {"127.0.0.1", "::1", "localhost", ""}
+_NO_NET = os.environ.get("JARVIS_SANDBOX_NO_NETWORK") == "1"
+_WS_ROOT_RAW = os.environ.get("JARVIS_SANDBOX_WORKSPACE_ROOT", "").strip()
+_BLOCK_SUBPROC = os.environ.get("JARVIS_SANDBOX_NO_SUBPROCESS") == "1"
+_LOOPBACK = {"127.0.0.1", "::1", "localhost", ""}
+
+_realpath = os.path.realpath
+_abspath = os.path.abspath
+_normcase = os.path.normcase
+_fsdecode = os.fsdecode
+_devnull_norm = _normcase(_realpath(_abspath(os.devnull))) if os.devnull else ""
+
+_WS_ROOT = _normcase(_realpath(_abspath(_WS_ROOT_RAW))) if _WS_ROOT_RAW else ""
+_WS_PREFIX = (_WS_ROOT + os.sep) if _WS_ROOT else ""
+
+_ALLOWED_RO_ROOTS = []
+for _cand in (
+    getattr(sys, "prefix", ""),
+    getattr(sys, "base_prefix", ""),
+    getattr(sys, "exec_prefix", ""),
+    getattr(sys, "base_exec_prefix", ""),
+    os.path.dirname(os.__file__),
+    os.path.dirname(__file__),
+    os.path.dirname(getattr(sys, "executable", "") or ""),
+):
+    if _cand:
+        try:
+            _rc = _normcase(_realpath(_abspath(_cand)))
+            if _rc and _rc not in _ALLOWED_RO_ROOTS:
+                _ALLOWED_RO_ROOTS.append(_rc)
+        except Exception:
+            pass
+_ALLOWED_RO_PREFIXES = tuple(r + os.sep for r in _ALLOWED_RO_ROOTS)
+_ALLOWED_RO_SET = frozenset(_ALLOWED_RO_ROOTS)
+
+
+def _is_loopback_addr(address):
+    if isinstance(address, tuple) and address:
+        host = str(address[0]).strip().lower()
+        return host in _LOOPBACK
+    return False
+
+
+def _is_inside_workspace(norm_path):
+    if not _WS_ROOT:
+        return True
+    return norm_path == _WS_ROOT or norm_path.startswith(_WS_PREFIX)
+
+
+def _is_allowed_runtime_ro(norm_path):
+    if _devnull_norm and norm_path == _devnull_norm:
+        return True
+    return norm_path in _ALLOWED_RO_SET or norm_path.startswith(_ALLOWED_RO_PREFIXES)
+
+
+def _normalize_target(raw_path):
+    if isinstance(raw_path, int):
+        return None
+    p = _fsdecode(raw_path)
+    if not p:
+        return None
+    return _normcase(_realpath(_abspath(p)))
+
+
+_in_audit = False
+
+
+def _jarvis_sandbox_audit_hook(event, args):
+    global _in_audit
+    if _in_audit:
+        return
+    _in_audit = True
+    try:
+        if _NO_NET:
+            if event in ("socket.connect", "socket.sendto"):
+                addr = args[1] if len(args) > 1 else None
+                if not _is_loopback_addr(addr):
+                    raise PermissionError(
+                        f"LOCAL_ONLY sandbox blocked outbound network connection to {addr!r}"
+                    )
+            elif event == "socket.getaddrinfo":
+                host = args[0] if args else ""
+                host_str = (
+                    _fsdecode(host).strip().lower()
+                    if isinstance(host, (str, bytes))
+                    else str(host or "").strip().lower()
+                )
+                if host_str and host_str not in _LOOPBACK:
+                    raise PermissionError(
+                        f"LOCAL_ONLY sandbox blocked outbound network connection (DNS) to {host_str!r}"
+                    )
+
+        if _BLOCK_SUBPROC and event in (
+            "subprocess.Popen",
+            "os.system",
+            "os.spawn",
+            "os.posix_spawn",
+            "os.exec",
+        ):
+            raise PermissionError(f"Sandbox blocked nested subprocess call ({event})")
+
+        if _WS_ROOT:
+            if event == "open":
+                raw_path = args[0] if args else None
+                mode = args[1] if len(args) > 1 else None
+                flags = args[2] if len(args) > 2 else 0
+                norm = _normalize_target(raw_path)
+                if norm is None or _is_inside_workspace(norm):
+                    return
+                is_write = False
+                if isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+")):
+                    is_write = True
+                if isinstance(flags, int) and flags:
+                    write_mask = (
+                        getattr(os, "O_WRONLY", 1)
+                        | getattr(os, "O_RDWR", 2)
+                        | getattr(os, "O_CREAT", 0)
+                        | getattr(os, "O_TRUNC", 0)
+                        | getattr(os, "O_APPEND", 0)
+                    )
+                    if flags & write_mask:
+                        is_write = True
+                if not is_write and _is_allowed_runtime_ro(norm):
+                    return
+                raise PermissionError(
+                    f"Sandbox blocked filesystem access outside workspace: {raw_path!r}"
+                )
+            elif event in ("os.listdir", "os.scandir"):
+                raw_path = args[0] if args else "."
+                norm = _normalize_target(raw_path)
+                if norm is not None and not _is_inside_workspace(norm) and not _is_allowed_runtime_ro(norm):
+                    raise PermissionError(
+                        f"Sandbox blocked filesystem access outside workspace: {raw_path!r}"
+                    )
+            elif event in ("os.remove", "os.unlink", "os.rmdir", "os.mkdir", "os.chdir"):
+                raw_path = args[0] if args else None
+                norm = _normalize_target(raw_path)
+                if norm is not None and not _is_inside_workspace(norm):
+                    raise PermissionError(
+                        f"Sandbox blocked filesystem access outside workspace: {raw_path!r}"
+                    )
+            elif event == "os.rename":
+                for raw_path in args[:2]:
+                    norm = _normalize_target(raw_path)
+                    if norm is not None and not _is_inside_workspace(norm):
+                        raise PermissionError(
+                            f"Sandbox blocked filesystem access outside workspace: {raw_path!r}"
+                        )
+    finally:
+        _in_audit = False
+
+
+if _NO_NET or _WS_ROOT or _BLOCK_SUBPROC:
+    sys.addaudithook(_jarvis_sandbox_audit_hook)
+
+if _NO_NET:
     _orig_connect = socket.socket.connect
     _orig_connect_ex = socket.socket.connect_ex
     _orig_create_conn = socket.create_connection
-
-    def _is_loopback_addr(address):
-        if isinstance(address, tuple) and address:
-            host = str(address[0]).strip().lower()
-            return host in _LOOPBACK
-        return False
 
     def _guarded_connect(self, address):
         if not _is_loopback_addr(address):
@@ -142,6 +319,173 @@ if os.environ.get("JARVIS_SANDBOX_NO_NETWORK") == "1":
     socket.socket.connect_ex = _guarded_connect_ex
     socket.create_connection = _guarded_create_connection
 """
+
+
+class SandboxIsolationBackend:
+    """
+    Backend de aislamiento a nivel SO para `LocalToolSandbox` (Fase 3 / ADR-031):
+    - En Linux/Docker: aplica cuotas `resource.setrlimit` (`RLIMIT_AS`, `RLIMIT_CPU`,
+      `RLIMIT_FSIZE`, `RLIMIT_NPROC`) y, cuando `bwrap` o `unshare` con namespaces
+      de usuario están disponibles, envuelve el subproceso con aislamiento real de red
+      y montaje de solo lectura fuera del workspace.
+    - En Windows: activa grupo de procesos aislado (`CREATE_NEW_PROCESS_GROUP`) y
+      refuerzo PEP 578 (`sys.addaudithook`) sobre `_socket` y filesystem.
+    """
+
+    def __init__(
+        self,
+        *,
+        default_memory_mb: int = 512,
+        default_fsize_mb: int = 32,
+        default_nproc: int = 64,
+        prefer_os_namespaces: bool = True,
+    ) -> None:
+        self.default_memory_mb = max(64, int(default_memory_mb))
+        self.default_fsize_mb = max(1, int(default_fsize_mb))
+        self.default_nproc = max(8, int(default_nproc))
+        self._prefer_os_namespaces = bool(prefer_os_namespaces)
+        self._bwrap_path: Optional[str] = shutil.which("bwrap") if sys.platform.startswith("linux") else None
+        self._unshare_path: Optional[str] = shutil.which("unshare") if sys.platform.startswith("linux") else None
+        self._namespace_mode: Optional[str] = None
+        self._probe_lock = threading.Lock()
+
+    def _detect_linux_namespace_mode(self) -> str:
+        if not sys.platform.startswith("linux") or not self._prefer_os_namespaces:
+            return "none"
+        with self._probe_lock:
+            if self._namespace_mode is not None:
+                return self._namespace_mode
+            if self._bwrap_path:
+                try:
+                    probe = subprocess.run(
+                        [self._bwrap_path, "--ro-bind", "/", "/", "--unshare-net", "--", "/bin/true"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=2.0,
+                        check=False,
+                    )
+                    if probe.returncode == 0:
+                        self._namespace_mode = "bwrap"
+                        return self._namespace_mode
+                except Exception:
+                    pass
+            if self._unshare_path:
+                try:
+                    probe = subprocess.run(
+                        [self._unshare_path, "-rn", "/bin/true"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=2.0,
+                        check=False,
+                    )
+                    if probe.returncode == 0:
+                        self._namespace_mode = "unshare"
+                        return self._namespace_mode
+                except Exception:
+                    pass
+            self._namespace_mode = "rlimit"
+            return self._namespace_mode
+
+    @property
+    def backend_name(self) -> str:
+        if sys.platform.startswith("linux"):
+            ns = self._detect_linux_namespace_mode()
+            if ns in ("bwrap", "unshare"):
+                return f"linux_{ns}_rlimit_audit"
+            return "linux_rlimit_audit"
+        if os.name == "nt":
+            return "windows_audit_hook"
+        return "posix_rlimit_audit"
+
+    def wrap_command(
+        self,
+        argv: Sequence[str],
+        *,
+        workspace_root: str,
+        no_network: bool,
+        hook_dir: Optional[str] = None,
+    ) -> List[str]:
+        """Envuelve argv con `bwrap` / `unshare -rn` en Linux cuando hay soporte de namespaces."""
+        cmd = [str(a) for a in argv]
+        if not sys.platform.startswith("linux"):
+            return cmd
+        mode = self._detect_linux_namespace_mode()
+        if mode == "bwrap" and self._bwrap_path:
+            wrapped: List[str] = [
+                self._bwrap_path,
+                "--die-with-parent",
+                "--ro-bind",
+                "/usr",
+                "/usr",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--tmpfs",
+                "/tmp",
+            ]
+            for ro_dir in ("/bin", "/lib", "/lib64", "/sbin"):
+                if os.path.isdir(ro_dir):
+                    wrapped.extend(["--ro-bind", ro_dir, ro_dir])
+            for py_dir in (sys.prefix, sys.base_prefix):
+                real_py = os.path.realpath(py_dir)
+                if os.path.isdir(real_py) and not real_py.startswith("/usr"):
+                    wrapped.extend(["--ro-bind", real_py, real_py])
+            if hook_dir and os.path.isdir(hook_dir):
+                wrapped.extend(["--ro-bind", hook_dir, hook_dir])
+            wrapped.extend(["--bind", workspace_root, workspace_root, "--chdir", workspace_root])
+            if no_network:
+                wrapped.append("--unshare-net")
+            wrapped.append("--")
+            wrapped.extend(cmd)
+            return wrapped
+        if mode == "unshare" and self._unshare_path and no_network:
+            return [self._unshare_path, "-rn", "--", *cmd]
+        return cmd
+
+    def build_preexec_fn(
+        self,
+        *,
+        timeout_s: float,
+        max_memory_mb: Optional[int] = None,
+    ) -> Optional[Callable[[], None]]:
+        """Construye `preexec_fn` POSIX aplicando cuotas `resource.setrlimit` antes de `exec`."""
+        if _posix_resource is None or os.name == "nt":
+            return None
+        mem_bytes = max(64, int(max_memory_mb or self.default_memory_mb)) * 1024 * 1024
+        cpu_secs = max(1, int(timeout_s) + 1)
+        fsize_bytes = self.default_fsize_mb * 1024 * 1024
+        nproc_limit = self.default_nproc
+
+        def _apply_limits() -> None:
+            def _safe_set(limit_name: str, soft: int, hard: int) -> None:
+                res_id = getattr(_posix_resource, limit_name, None)
+                if res_id is None:
+                    return
+                try:
+                    cur_soft, cur_hard = _posix_resource.getrlimit(res_id)
+                    eff_hard = hard if cur_hard in (-1, getattr(_posix_resource, "RLIM_INFINITY", -1)) else min(cur_hard, hard)
+                    eff_soft = min(soft, eff_hard) if eff_hard >= 0 else soft
+                    _posix_resource.setrlimit(res_id, (eff_soft, eff_hard))
+                except (ValueError, OSError):
+                    pass
+
+            _safe_set("RLIMIT_CPU", cpu_secs, cpu_secs)
+            _safe_set("RLIMIT_AS", mem_bytes, mem_bytes)
+            _safe_set("RLIMIT_FSIZE", fsize_bytes, fsize_bytes)
+            _safe_set("RLIMIT_NPROC", nproc_limit, nproc_limit)
+
+        return _apply_limits
+
+    def describe(self) -> Dict[str, Any]:
+        return {
+            "backend": self.backend_name,
+            "platform": sys.platform,
+            "default_memory_mb": self.default_memory_mb,
+            "default_fsize_mb": self.default_fsize_mb,
+            "default_nproc": self.default_nproc,
+            "posix_rlimit_available": _posix_resource is not None,
+        }
 
 
 class SandboxViolationError(AgentException):
@@ -223,6 +567,7 @@ class LocalToolSandbox:
         readonly_git_subcommands: Optional[Iterable[str]] = None,
         default_timeout_s: float = 5.0,
         default_max_output_bytes: int = 32_768,
+        isolation_backend: Optional[SandboxIsolationBackend] = None,
     ) -> None:
         self._lock = threading.RLock()
         self._workspace_roots: Dict[Tuple[str, str], str] = {}
@@ -241,6 +586,27 @@ class LocalToolSandbox:
         self._default_timeout_s = max(0.1, float(default_timeout_s))
         self._default_max_output_bytes = max(256, int(default_max_output_bytes))
         self._no_net_dir: Optional[str] = None
+        self._isolation_backend: SandboxIsolationBackend = isolation_backend or SandboxIsolationBackend()
+
+    @property
+    def isolation_backend(self) -> SandboxIsolationBackend:
+        return self._isolation_backend
+
+    def close(self) -> None:
+        """Limpia el directorio temporal de `sitecustomize.py` evitando fugas en `/tmp`."""
+        with self._lock:
+            hook_dir = self._no_net_dir
+            self._no_net_dir = None
+        if hook_dir:
+            with _TRACKED_HOOK_DIRS_LOCK:
+                _TRACKED_HOOK_DIRS.discard(hook_dir)
+            shutil.rmtree(hook_dir, ignore_errors=True)
+
+    def __enter__(self) -> "LocalToolSandbox":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
 
     def _ensure_no_network_hook_dir(self) -> str:
         with self._lock:
@@ -249,8 +615,10 @@ class LocalToolSandbox:
             hook_dir = tempfile.mkdtemp(prefix="jarvis_sandbox_nonet_")
             hook_file = os.path.join(hook_dir, "sitecustomize.py")
             with open(hook_file, "w", encoding="utf-8") as fh:
-                fh.write(_NO_NETWORK_SITECUSTOMIZE)
+                fh.write(_SANDBOX_SITECUSTOMIZE)
             self._no_net_dir = hook_dir
+            with _TRACKED_HOOK_DIRS_LOCK:
+                _TRACKED_HOOK_DIRS.add(hook_dir)
             return hook_dir
 
     def register_workspace_root(self, workspace_id: str, user_id: str, root_path: str) -> str:
@@ -355,6 +723,9 @@ class LocalToolSandbox:
         privacy_scope: str = "PRIVATE",
         offline_mode: bool = False,
         extra_env: Optional[Mapping[str, str]] = None,
+        workspace_root: Optional[str] = None,
+        enable_python_audit_hook: bool = False,
+        block_nested_subprocess: bool = False,
     ) -> Dict[str, str]:
         """Construye un entorno mínimo saneado eliminando todos los secretos del proceso anfitrión."""
         clean_env: Dict[str, str] = {}
@@ -374,11 +745,18 @@ class LocalToolSandbox:
                 clean_env[str(k)] = str(v)
 
         scope_upper = (privacy_scope or "PRIVATE").strip().upper()
-        if scope_upper == "LOCAL_ONLY" or offline_mode:
-            clean_env["JARVIS_SANDBOX_NO_NETWORK"] = "1"
+        no_net = (scope_upper == "LOCAL_ONLY") or bool(offline_mode)
+        need_hook = no_net or enable_python_audit_hook or bool(workspace_root)
+        if need_hook:
             hook_dir = self._ensure_no_network_hook_dir()
             prev_pypath = clean_env.get("PYTHONPATH", "")
             clean_env["PYTHONPATH"] = f"{hook_dir}{os.pathsep}{prev_pypath}" if prev_pypath else hook_dir
+        if workspace_root:
+            clean_env["JARVIS_SANDBOX_WORKSPACE_ROOT"] = os.path.realpath(os.path.abspath(workspace_root))
+        if block_nested_subprocess:
+            clean_env["JARVIS_SANDBOX_NO_SUBPROCESS"] = "1"
+        if no_net:
+            clean_env["JARVIS_SANDBOX_NO_NETWORK"] = "1"
             # Bloquear proxies ambientales para evitar fugas indirectas
             for proxy_var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
                 clean_env.pop(proxy_var, None)
@@ -435,20 +813,60 @@ class LocalToolSandbox:
                 )
 
         if exe_name in ("python", "python3", _normalize_exe_name(sys.executable)):
-            for arg in args[1:]:
-                if arg in ("-c", "--command"):
+            if len(args) < 2:
+                raise SandboxViolationError(
+                    "Invocación Python interactiva sin script .py verificado bloqueada fail-closed.",
+                    verdict="FORBIDDEN_PYTHON_FLAG",
+                )
+            script_arg: Optional[str] = None
+            for idx, arg in enumerate(args[1:], start=1):
+                if script_arg is not None:
+                    # Argumentos después del script .py pertenecen al propio script (ya sanitizados contra metacaracteres)
+                    break
+                if arg in ("-c", "--command") or arg.startswith("-c") or arg.startswith("--command="):
                     raise SandboxViolationError(
                         "Ejecución inline 'python -c' bloqueada fail-closed en LocalToolSandbox.",
                         verdict="SHELL_INJECTION_BLOCKED",
                     )
-            # Si invoca un archivo .py, debe residir dentro del workspace autorizado
-            if len(args) >= 2 and not args[1].startswith("-"):
-                self.resolve_safe_path(workspace_id, user_id, args[1], must_exist=True)
+                if arg in _FORBIDDEN_PYTHON_FLAGS:
+                    raise SandboxViolationError(
+                        f"Flag peligroso de Python '{arg}' bloqueado fail-closed en LocalToolSandbox.",
+                        verdict="FORBIDDEN_PYTHON_FLAG",
+                        details={"flag": arg},
+                    )
+                if arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
+                    if any(ch in _FORBIDDEN_PYTHON_SHORT_CHARS for ch in arg[1:]):
+                        raise SandboxViolationError(
+                            f"Combinación de flags peligrosos de Python '{arg}' bloqueada fail-closed.",
+                            verdict="FORBIDDEN_PYTHON_FLAG",
+                            details={"flag": arg},
+                        )
+                    continue
+                if arg.startswith("--"):
+                    raise SandboxViolationError(
+                        f"Flag largo de intérprete Python '{arg}' no permitido antes del script.",
+                        verdict="FORBIDDEN_PYTHON_FLAG",
+                        details={"flag": arg},
+                    )
+                script_arg = arg
+
+            if not script_arg or not script_arg.lower().endswith(".py"):
+                raise SandboxViolationError(
+                    "LocalToolSandbox solo permite ejecutar scripts .py verificados dentro del workspace.",
+                    verdict="FORBIDDEN_PYTHON_FLAG",
+                    details={"script": script_arg},
+                )
+            self.resolve_safe_path(workspace_id, user_id, script_arg, must_exist=True)
 
         return args
 
-    def run_whitelisted_command(self, request: SandboxExecutionRequest) -> SandboxExecutionResult:
-        """Ejecuta un comando en lista blanca con `shell=False`, entorno saneado, timeout y truncado."""
+    def run_whitelisted_command(
+        self,
+        request: SandboxExecutionRequest,
+        *,
+        stdin_data: Optional[str] = None,
+    ) -> SandboxExecutionResult:
+        """Ejecuta un comando en lista blanca con `shell=False`, aislamiento SO/audit hook, entorno saneado, timeout y truncado."""
         t0 = time.perf_counter()
         real_root = self.get_workspace_root(request.workspace_id, request.user_id)
         timeout_s = max(0.05, float(request.timeout_s or self._default_timeout_s))
@@ -464,25 +882,50 @@ class LocalToolSandbox:
 
         # Resolver ruta de ejecutable Python actual cuando se invoque "python" / "python3"
         resolved_argv = list(args)
-        if _normalize_exe_name(resolved_argv[0]) in ("python", "python3"):
+        exe_norm = _normalize_exe_name(resolved_argv[0])
+        is_python_exec = exe_norm in ("python", "python3", _normalize_exe_name(sys.executable))
+        if exe_norm in ("python", "python3"):
             resolved_argv[0] = sys.executable
+
+        scope_upper = (request.privacy_scope or "PRIVATE").strip().upper()
+        no_net = (scope_upper == "LOCAL_ONLY") or bool(request.offline_mode)
 
         env = self.build_sanitized_env(
             privacy_scope=request.privacy_scope,
             offline_mode=request.offline_mode,
+            workspace_root=real_root if is_python_exec else None,
+            enable_python_audit_hook=is_python_exec,
+            block_nested_subprocess=is_python_exec,
         )
 
-        proc = subprocess.Popen(
+        final_argv = self._isolation_backend.wrap_command(
             resolved_argv,
-            shell=False,
-            cwd=real_root,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            workspace_root=real_root,
+            no_network=no_net,
+            hook_dir=self._no_net_dir,
         )
+        popen_kwargs: Dict[str, Any] = {
+            "shell": False,
+            "cwd": real_root,
+            "env": env,
+            "stdin": subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+        }
+        preexec = self._isolation_backend.build_preexec_fn(
+            timeout_s=timeout_s,
+            max_memory_mb=request.max_memory_mb,
+        )
+        if preexec is not None:
+            popen_kwargs["preexec_fn"] = preexec
+        elif os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
+        proc = subprocess.Popen(final_argv, **popen_kwargs)
         timed_out = False
+        stdin_bytes = stdin_data.encode("utf-8") if stdin_data is not None else None
         try:
-            raw_out, raw_err = proc.communicate(timeout=timeout_s)
+            raw_out, raw_err = proc.communicate(input=stdin_bytes, timeout=timeout_s)
             exit_code = int(proc.returncode if proc.returncode is not None else 0)
         except subprocess.TimeoutExpired:
             timed_out = True
@@ -507,6 +950,12 @@ class LocalToolSandbox:
             allowed = False
         elif "LOCAL_ONLY sandbox blocked outbound network connection" in stderr_str:
             verdict = "NETWORK_EGRESS_BLOCKED"
+            allowed = False
+        elif "Sandbox blocked filesystem access outside workspace" in stderr_str:
+            verdict = "PATH_TRAVERSAL_BLOCKED"
+            allowed = False
+        elif "Sandbox blocked nested subprocess call" in stderr_str:
+            verdict = "SHELL_INJECTION_BLOCKED"
             allowed = False
         elif exit_code == 0:
             verdict = "ALLOWED_OK"

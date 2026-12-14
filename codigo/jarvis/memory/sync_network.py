@@ -535,11 +535,13 @@ class SyncNodeEndpoint:
         transport: Optional[EncryptedSyncTransport] = None,
         conflict_resolver: Optional[DeterministicConflictResolver] = None,
         hlc_manager: Optional[HLCClockManager] = None,
+        outbox: Optional[SQLiteSyncOutbox] = None,
     ) -> None:
         self.key_manager = key_manager
         self.transport = transport or EncryptedSyncTransport(key_manager)
         self.conflict_resolver = conflict_resolver
         self.hlc_manager = hlc_manager or HLCClockManager(key_manager.identity.device_id)
+        self.outbox = outbox
         self.pairing = InteractiveSASPairingCoordinator(key_manager)
         self._lock = threading.RLock()
         self._archive: List[Tuple[int, SyncEnvelopeBatch]] = []

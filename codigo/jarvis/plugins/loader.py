@@ -96,8 +96,22 @@ class PluginLoader:
             return self.verify_signature(manifest, effective_key)
         return True
 
-    def load_plugin(self, manifest: PluginManifest) -> bool:
-        if not self._sandbox.validate_manifest(manifest):
+    def load_plugin(
+        self,
+        manifest: PluginManifest,
+        *,
+        entrypoint_script: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> bool:
+        effective_key = self._signing_key or os.environ.get("JARVIS_PLUGIN_SIGNING_KEY")
+        if not self._sandbox.validate_manifest(
+            manifest,
+            entrypoint_script=entrypoint_script,
+            workspace_id=workspace_id,
+            user_id=user_id,
+            signing_key=effective_key,
+        ):
             return False
         if not self._validate_signature(manifest):
             return False

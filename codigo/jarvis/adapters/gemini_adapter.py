@@ -13,7 +13,13 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 import httpx
 
 from .base import BaseLLMAdapter
-from .contracts import LLMRequest, LLMResponse, ToolCallRequest, unfreeze_value
+from .contracts import ChatMessage, LLMRequest, LLMResponse, ToolCallRequest, unfreeze_value
+from .openai_compatible import (
+    OpenAICompatibleConfig,
+    OpenAICompatibleRequest,
+    OpenAICompatibleResponse,
+    PrivacyEgressViolationError,
+)
 
 
 _API_KEY_PATTERN = re.compile(r"(?:AIza[0-9A-Za-z_-]+|AQ\.[0-9A-Za-z._-]+)")
@@ -310,3 +316,82 @@ class GeminiAdapter(BaseLLMAdapter):
                     for part in parts:
                         if isinstance(part, dict) and part.get("text"):
                             yield str(part["text"])
+
+
+class GeminiOpenAICompatibleBridge:
+    """
+    Puente ligero que adapta `GeminiAdapter` al contrato `OpenAICompatibleAdapter`
+    consumido por `IntelligenceGateway` como proveedor remoto (con guardia LOCAL_ONLY).
+    """
+
+    def __init__(self, adapter: GeminiAdapter, *, offline_mode: bool = False) -> None:
+        self._adapter = adapter
+        self.config = OpenAICompatibleConfig(
+            base_url=getattr(adapter, "_base_url", GeminiAdapter._BASE_URL),
+            api_key=getattr(adapter, "_api_key", ""),
+            model=adapter.default_model,
+            timeout_s=float(getattr(adapter, "_timeout", 60.0)),
+            max_retries=int(getattr(adapter, "_max_retries", 2)),
+            offline_mode=bool(offline_mode),
+        )
+
+    @property
+    def gemini_adapter(self) -> GeminiAdapter:
+        return self._adapter
+
+    def _enforce_egress_guard(self, privacy_scope: str) -> None:
+        scope_norm = (privacy_scope or "").strip().upper()
+        if scope_norm == "LOCAL_ONLY" or self.config.offline_mode:
+            raise PrivacyEgressViolationError(
+                f"Bloqueo fail-closed (ADR-022): proveedor remoto Gemini prohibido bajo privacy_scope='{scope_norm}'.",
+                base_url=self.config.base_url,
+                privacy_scope=scope_norm,
+                offline_mode=self.config.offline_mode,
+            )
+
+    def _to_llm_request(self, request: OpenAICompatibleRequest, *, stream: bool) -> LLMRequest:
+        msgs = tuple(ChatMessage(role=m.role, content=m.content) for m in request.messages)
+        last_user = ""
+        for m in reversed(msgs):
+            if m.role == "user" and m.content:
+                last_user = m.content
+                break
+        params: Dict[str, Any] = {}
+        if request.model:
+            params["model"] = request.model
+        return LLMRequest(
+            prompt=last_user or (msgs[-1].content if msgs else ""),
+            messages=msgs,
+            temperature=float(request.temperature),
+            max_tokens=int(request.max_tokens) if request.max_tokens is not None else 1024,
+            parameters=params,
+            workspace_id=request.workspace_id,
+            stream=stream,
+        )
+
+    def chat_complete(self, request: OpenAICompatibleRequest) -> OpenAICompatibleResponse:
+        self._enforce_egress_guard(request.privacy_scope)
+        llm_req = self._to_llm_request(request, stream=False)
+        res = self._adapter.generate(llm_req)
+        if not res.success:
+            raise RuntimeError(res.error_message or "Fallo en GeminiAdapter remoto.")
+        usage = res.usage_tokens or {}
+        pt = int(usage.get("prompt_tokens", 0) or 0)
+        ct = int(usage.get("completion_tokens", 0) or 0)
+        tt = int(usage.get("total_tokens", pt + ct) or 0)
+        return OpenAICompatibleResponse(
+            model=res.model_name or self.config.model,
+            content=res.text_output,
+            finish_reason=res.finish_reason or "stop",
+            prompt_tokens=pt,
+            completion_tokens=ct,
+            total_tokens=tt,
+            latency_ms=float(res.latency_ms or 0.0),
+            status_code=200,
+            attempts=1,
+        )
+
+    def stream_chat_complete(self, request: OpenAICompatibleRequest) -> Iterator[str]:
+        self._enforce_egress_guard(request.privacy_scope)
+        llm_req = self._to_llm_request(request, stream=True)
+        return self._adapter.generate_stream(llm_req)

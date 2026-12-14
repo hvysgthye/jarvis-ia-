@@ -17,6 +17,9 @@ services:
       JARVIS_DB_PATH: /app/data/jarvis.db
       JARVIS_VECTOR_DB_PATH: /app/data/vector.db
       JARVIS_TELEMETRY_DB_PATH: /app/data/telemetry.db
+      JARVIS_RAG_DB_PATH: /app/data/rag_local.db
+      JARVIS_AUTONOMY_DB_PATH: /app/data/autonomy.db
+      JARVIS_SYNC_OUTBOX_DB_PATH: /app/data/sync_outbox.db
       JARVIS_SKILLS_DIR: /app/skills
       JARVIS_MCP_CONFIG: /app/config/mcp_servers.json
       JARVIS_MCP_ENABLED: "true"
@@ -24,6 +27,8 @@ services:
       WA_MEDIA_STAGING_DIR: /app/media_staging
       JARVIS_AUTO_BACKUP_ENABLED: "true"
       OLLAMA_BASE_URL: http://ollama:11434
+      JARVIS_OLLAMA_MODEL: ${JARVIS_OLLAMA_MODEL:-llama3}
+      JARVIS_TRUSTED_LOCAL_LLM_HOSTS: 127.0.0.1,localhost,::1,ollama,host.docker.internal
     volumes:
       - jarvis_data:/app/data
       - whatsapp_media_staging:/app/media_staging

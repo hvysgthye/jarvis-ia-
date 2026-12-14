@@ -30,7 +30,7 @@ from jarvis.adapters.openai_compatible import (
     ChatCompletionMessage,
     OpenAICompatibleAdapter,
     OpenAICompatibleConfig,
-    is_loopback_base_url,
+    is_trusted_local_base_url,
 )
 from jarvis.agents.contracts import AgentTaskRequest, ExecutionContext
 from jarvis.gateway.cockpit_service import (
@@ -252,10 +252,25 @@ def register_voice_pipeline(pipeline: Optional[LocalVoicePipeline]) -> None:
     _voice_pipeline_override = pipeline
 
 
+def _resolve_from_active_container(token: str) -> Any:
+    """Resuelve un singleton ya registrado en el DependencyContainer activo sin romper overrides de test."""
+    try:
+        c = get_container()
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        return c.resolve(token)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def get_voice_pipeline() -> LocalVoicePipeline:
-    """Retorna el `LocalVoicePipeline` activo (por defecto evalúa binarios/pesos reales sin mocks)."""
+    """Retorna el `LocalVoicePipeline` activo (override explícito -> DI singleton -> fallback real)."""
     if _voice_pipeline_override is not None:
         return _voice_pipeline_override
+    from_di = _resolve_from_active_container("LocalVoicePipeline")
+    if isinstance(from_di, LocalVoicePipeline):
+        return from_di
     return LocalVoicePipeline(
         stt_provider=WhisperCppSTTProvider(),
         tts_provider=PiperTTSProvider(),
@@ -277,6 +292,9 @@ def get_rag_store() -> LocalRAGStore:
         return _rag_store_override
     if _intelligence_gateway_override is not None and _intelligence_gateway_override.rag_store is not None:
         return _intelligence_gateway_override.rag_store
+    from_di = _resolve_from_active_container("LocalRAGStore")
+    if isinstance(from_di, LocalRAGStore):
+        return from_di
     if _default_rag_store is None:
         db_path = os.environ.get("JARVIS_RAG_DB_PATH", os.path.join("data", "rag_local.db")).strip()
         _default_rag_store = LocalRAGStore(db_path)
@@ -293,6 +311,9 @@ def get_cockpit_service() -> CockpitTelemetryService:
     """Retorna el `CockpitTelemetryService` activo para endpoints del Cockpit."""
     if _cockpit_service_override is not None:
         return _cockpit_service_override
+    from_di = _resolve_from_active_container("CockpitTelemetryService")
+    if isinstance(from_di, CockpitTelemetryService):
+        return from_di
     return _default_cockpit_service
 
 
@@ -306,8 +327,13 @@ def register_sync_endpoint(workspace_id: str, endpoint: Optional[SyncNodeEndpoin
 
 
 def get_sync_endpoint(workspace_id: str) -> SyncNodeEndpoint:
-    """Obtiene el `SyncNodeEndpoint` registrado para el workspace o rechaza con 503."""
-    ep = _sync_endpoints_registry.get(workspace_id.strip())
+    """Obtiene el `SyncNodeEndpoint` registrado para el workspace (override o DI) o rechaza con 503."""
+    ws = workspace_id.strip()
+    ep = _sync_endpoints_registry.get(ws)
+    if ep is None:
+        from_di = _resolve_from_active_container("SyncNodeEndpoint")
+        if isinstance(from_di, SyncNodeEndpoint) and from_di.workspace_id == ws:
+            ep = from_di
     if ep is None:
         raise HTTPException(
             status_code=503,
@@ -323,14 +349,21 @@ def register_intelligence_gateway(gateway: Optional[IntelligenceGateway]) -> Non
 
 
 def get_intelligence_gateway() -> IntelligenceGateway:
-    """Obtiene el IntelligenceGateway activo (o construye uno local-first por entorno)."""
+    """Obtiene el IntelligenceGateway activo (override explícito -> singleton DI -> fallback local-first)."""
     if _intelligence_gateway_override is not None:
         return _intelligence_gateway_override
+    from_di = _resolve_from_active_container("IntelligenceGateway")
+    if isinstance(from_di, IntelligenceGateway):
+        return from_di
 
     offline_raw = os.environ.get("JARVIS_OFFLINE_MODE", "false").strip().lower()
     offline_mode = offline_raw in ("true", "1", "yes", "on")
     local_url = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip()
-    local_model = os.environ.get("OLLAMA_MODEL", "llama3").strip() or "llama3"
+    local_model = (
+        os.environ.get("JARVIS_OLLAMA_MODEL")
+        or os.environ.get("OLLAMA_MODEL")
+        or "llama3"
+    ).strip() or "llama3"
     local_adapter = (
         OpenAICompatibleAdapter(
             OpenAICompatibleConfig(
@@ -339,7 +372,7 @@ def get_intelligence_gateway() -> IntelligenceGateway:
                 offline_mode=offline_mode,
             )
         )
-        if is_loopback_base_url(local_url)
+        if is_trusted_local_base_url(local_url)
         else None
     )
     return IntelligenceGateway(

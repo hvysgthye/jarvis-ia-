@@ -4,6 +4,7 @@ Implementa la ejecución de solicitudes a un modelo de lenguaje.
 Garantiza el aislamiento, protección de CircuitBreaker e integración con BaseLLMAdapter (TASK-D1).
 """
 
+import os
 from typing import Any, Optional, Union
 from .base import BaseCapability
 from .contracts import CapabilityResult
@@ -56,7 +57,19 @@ class LLMCapability(BaseCapability):
         client: Optional[Union[DummyLLMClient, BaseLLMAdapter, Any]] = None,
         circuit_breaker: Optional[CircuitBreaker] = None,
         adapter: Optional[BaseLLMAdapter] = None,
+        allow_dummy: Optional[bool] = None,
     ):
+        infra_real = os.environ.get("JARVIS_INFRA_MODE", "").strip().lower() == "real"
+        llm_prov = os.environ.get("JARVIS_LLM_PROVIDER", "").strip().lower()
+        is_prod = os.environ.get("JARVIS_ENV", "").strip().lower() == "production"
+        forbid_dummy = (
+            allow_dummy is False
+            or (
+                allow_dummy is None
+                and infra_real
+                and (is_prod or (llm_prov not in ("", "mock")))
+            )
+        )
         if adapter is not None:
             self._adapter: Optional[BaseLLMAdapter] = adapter
             self._client: Optional[Any] = None
@@ -64,6 +77,10 @@ class LLMCapability(BaseCapability):
             self._adapter = client
             self._client = None
         else:
+            if forbid_dummy and (client is None or isinstance(client, DummyLLMClient)):
+                raise ValueError(
+                    "DummyLLMClient prohibido en JARVIS_INFRA_MODE=real; proporcione un BaseLLMAdapter real."
+                )
             self._adapter = None
             self._client = client or DummyLLMClient()
         self._circuit_breaker = circuit_breaker or CircuitBreaker(failure_threshold=5, reset_timeout_seconds=5.0)
