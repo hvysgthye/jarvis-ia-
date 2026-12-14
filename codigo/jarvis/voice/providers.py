@@ -12,13 +12,17 @@ Reglas críticas:
 """
 
 from abc import ABC, abstractmethod
+from array import array
+import io
 import math
 import os
 import shutil
 import struct
+import subprocess
 import threading
 import time
-from typing import Optional, Sequence
+from typing import Any, Callable, List, Optional, Sequence
+import wave
 
 from .contracts import (
     PCMFrame,
@@ -28,6 +32,90 @@ from .contracts import (
     VoiceAvailabilityStatus,
 )
 from .exceptions import VoiceUnavailableError
+
+try:
+    import numpy as _np  # type: ignore[import-not-found]
+except ImportError:
+    _np = None
+
+
+def pcm_frames_to_wav_bytes(frames: Sequence[PCMFrame]) -> bytes:
+    """Empaqueta frames PCM 16-bit LE en un flujo WAV completo 100 % en RAM (0 archivos en disco)."""
+    if not frames:
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16_000)
+            wf.writeframes(b"")
+        return buf.getvalue()
+
+    first = frames[0]
+    channels = max(1, int(first.channels))
+    sample_width = max(1, int(first.sample_width_bytes))
+    sample_rate = max(8_000, int(first.sample_rate_hz))
+    raw_pcm = b"".join(f.samples_bytes for f in frames if f.samples_bytes)
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(sample_width)
+        wf.setframerate(sample_rate)
+        wf.writeframes(raw_pcm)
+    return buf.getvalue()
+
+
+def pcm_frames_to_float32_16k(frames: Sequence[PCMFrame]) -> Any:
+    """
+    Convierte frames PCM int16 little-endian a señal mono float32 normalizada [-1.0, 1.0]
+    a 16 kHz 100 % en RAM (usa numpy si está instalado; fallback stdlib array('f')).
+    """
+    if not frames:
+        return _np.zeros(0, dtype=_np.float32) if _np is not None else array("f")
+
+    first = frames[0]
+    src_rate = max(8_000, int(first.sample_rate_hz))
+    channels = max(1, int(first.channels))
+    raw_pcm = b"".join(f.samples_bytes for f in frames if f.samples_bytes)
+    usable_len = (len(raw_pcm) // (2 * channels)) * (2 * channels)
+    if usable_len == 0:
+        return _np.zeros(0, dtype=_np.float32) if _np is not None else array("f")
+    raw_pcm = raw_pcm[:usable_len]
+
+    if _np is not None:
+        arr = _np.frombuffer(raw_pcm, dtype=_np.int16).astype(_np.float32) / 32768.0
+        if channels > 1:
+            arr = arr.reshape(-1, channels).mean(axis=1).astype(_np.float32)
+        if src_rate != 16_000 and len(arr) > 1:
+            target_len = max(1, int(round(len(arr) * 16_000 / float(src_rate))))
+            x_old = _np.linspace(0.0, 1.0, num=len(arr), dtype=_np.float32)
+            x_new = _np.linspace(0.0, 1.0, num=target_len, dtype=_np.float32)
+            arr = _np.interp(x_new, x_old, arr).astype(_np.float32)
+        return arr
+
+    # Fallback puro stdlib (sin numpy)
+    n_total = usable_len // 2
+    unpacked = struct.unpack(f"<{n_total}h", raw_pcm)
+    if channels > 1:
+        mono = [
+            sum(unpacked[i : i + channels]) / (channels * 32768.0)
+            for i in range(0, n_total, channels)
+        ]
+    else:
+        mono = [s / 32768.0 for s in unpacked]
+
+    if src_rate != 16_000 and len(mono) > 1:
+        target_len = max(1, int(round(len(mono) * 16_000 / float(src_rate))))
+        last_idx = len(mono) - 1
+        resampled = array("f")
+        for j in range(target_len):
+            pos = (j * last_idx) / max(1, target_len - 1)
+            lo = int(math.floor(pos))
+            hi = min(last_idx, lo + 1)
+            frac = pos - lo
+            resampled.append(float(mono[lo] * (1.0 - frac) + mono[hi] * frac))
+        return resampled
+    return array("f", mono)
 
 
 class LocalSTTProvider(ABC):
@@ -67,7 +155,7 @@ class LocalTTSProvider(ABC):
 
 
 class WhisperCppSTTProvider(LocalSTTProvider):
-    """Adaptador local para `whisper.cpp` (evalúa binario real y modelo GGUF/GGML en disco)."""
+    """Adaptador local para `whisper.cpp` (ejecución real en RAM por stdin/stdout WAV, 0 archivos temporales)."""
 
     provider_name = "whisper.cpp"
     is_remote = False
@@ -77,9 +165,11 @@ class WhisperCppSTTProvider(LocalSTTProvider):
         *,
         binary_path: Optional[str] = None,
         model_path: Optional[str] = None,
+        timeout_s: float = 30.0,
     ) -> None:
         self._binary_path = binary_path or os.environ.get("JARVIS_WHISPER_CPP_BIN", "").strip()
         self._model_path = model_path or os.environ.get("JARVIS_WHISPER_CPP_MODEL", "").strip()
+        self._timeout_s = max(1.0, float(timeout_s))
 
     def _resolve_binary(self) -> Optional[str]:
         if self._binary_path and os.path.isfile(self._binary_path):
@@ -122,28 +212,108 @@ class WhisperCppSTTProvider(LocalSTTProvider):
         rep = self.check_availability()
         if rep.status != VoiceAvailabilityStatus.PASS:
             raise VoiceUnavailableError(rep.detail, reason_code=rep.reason_code)
-        raise VoiceUnavailableError(
-            "Ejecución nativa de whisper.cpp requiere canal de audio real configurado.",
-            reason_code="VOICE_DEVICE_UNAVAILABLE",
+        binary = self._resolve_binary()
+        if not binary:
+            raise VoiceUnavailableError(
+                "Binario whisper.cpp no encontrado.",
+                reason_code="LOCAL_VOICE_MODEL_UNAVAILABLE",
+            )
+        t0 = time.perf_counter()
+        if not frames:
+            return TranscriptionResult(
+                text="",
+                language=language,
+                confidence=0.0,
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 4),
+                provider_name=self.provider_name,
+                routed_local=True,
+            )
+
+        wav_bytes = pcm_frames_to_wav_bytes(frames)
+        cmd = [
+            binary,
+            "-m",
+            self._model_path,
+            "-l",
+            (language or "es").strip() or "es",
+            "-nt",
+            "-",
+        ]
+        try:
+            completed = subprocess.run(
+                cmd,
+                input=wav_bytes,
+                capture_output=True,
+                check=False,
+                timeout=self._timeout_s,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise VoiceUnavailableError(
+                f"whisper.cpp excedió el timeout de {self._timeout_s:.1f}s.",
+                reason_code="LOCAL_VOICE_TIMEOUT",
+            ) from exc
+        except OSError as exc:
+            raise VoiceUnavailableError(
+                f"No se pudo invocar whisper.cpp: {exc}",
+                reason_code="LOCAL_VOICE_MODEL_UNAVAILABLE",
+            ) from exc
+
+        if completed.returncode != 0:
+            err_msg = completed.stderr.decode("utf-8", errors="replace").strip()[:240]
+            raise VoiceUnavailableError(
+                f"whisper.cpp terminó con código {completed.returncode}: {err_msg}",
+                reason_code="LOCAL_VOICE_MODEL_UNAVAILABLE",
+            )
+
+        raw_out = completed.stdout.decode("utf-8", errors="replace")
+        lines = [ln.strip() for ln in raw_out.splitlines() if ln.strip()]
+        text = " ".join(lines).strip()
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 4)
+        return TranscriptionResult(
+            text=text,
+            language=language,
+            confidence=0.92 if text else 0.0,
+            latency_ms=latency_ms,
+            provider_name=self.provider_name,
+            routed_local=True,
         )
 
 
 class FasterWhisperSTTProvider(LocalSTTProvider):
-    """Adaptador local para `faster-whisper` (evalúa librería instalada y pesos locales)."""
+    """Adaptador local para `faster-whisper` con carga lazy thread-safe y audio 100 % en RAM."""
 
     provider_name = "faster-whisper"
     is_remote = False
 
-    def __init__(self, *, model_path: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        *,
+        model_path: Optional[str] = None,
+        device: Optional[str] = None,
+        compute_type: Optional[str] = None,
+        beam_size: int = 1,
+        model_factory: Optional[Callable[[str, str, str], Any]] = None,
+    ) -> None:
         self._model_path = model_path or os.environ.get("JARVIS_FASTER_WHISPER_MODEL", "").strip()
+        self._device = (device or os.environ.get("JARVIS_FASTER_WHISPER_DEVICE", "cpu")).strip() or "cpu"
+        self._compute_type = (
+            compute_type or os.environ.get("JARVIS_FASTER_WHISPER_COMPUTE_TYPE", "int8")
+        ).strip() or "int8"
+        self._beam_size = max(1, int(beam_size))
+        self._model_factory = model_factory
+        self._model_lock = threading.Lock()
+        self._model: Any = None
 
     def check_availability(self) -> VoiceAvailabilityReport:
-        try:
-            import faster_whisper  # type: ignore[import-not-found]  # noqa: F401
-
+        if self._model_factory is not None:
             pkg_found = True
-        except ImportError:
-            pkg_found = False
+        else:
+            try:
+                import faster_whisper  # type: ignore[import-not-found]  # noqa: F401
+
+                pkg_found = True
+            except ImportError:
+                pkg_found = False
         model_found = bool(self._model_path and os.path.exists(self._model_path))
         if pkg_found and model_found:
             return VoiceAvailabilityReport(
@@ -170,18 +340,99 @@ class FasterWhisperSTTProvider(LocalSTTProvider):
             model_found=model_found,
         )
 
+    def _ensure_model(self) -> Any:
+        if self._model is not None:
+            return self._model
+        with self._model_lock:
+            if self._model is not None:
+                return self._model
+            if self._model_factory is not None:
+                self._model = self._model_factory(self._model_path, self._device, self._compute_type)
+                return self._model
+            try:
+                from faster_whisper import WhisperModel  # type: ignore[import-not-found]
+            except ImportError as exc:
+                raise VoiceUnavailableError(
+                    "Paquete faster_whisper no instalado en el entorno.",
+                    reason_code="LOCAL_VOICE_MODEL_UNAVAILABLE",
+                ) from exc
+            self._model = WhisperModel(
+                self._model_path,
+                device=self._device,
+                compute_type=self._compute_type,
+            )
+            return self._model
+
     def transcribe(self, frames: Sequence[PCMFrame], *, language: str = "es") -> TranscriptionResult:
         rep = self.check_availability()
         if rep.status != VoiceAvailabilityStatus.PASS:
             raise VoiceUnavailableError(rep.detail, reason_code=rep.reason_code)
-        raise VoiceUnavailableError(
-            "faster-whisper requiere carga explícita de pesos cuantizados en host.",
-            reason_code="LOCAL_VOICE_MODEL_UNAVAILABLE",
+        t0 = time.perf_counter()
+        if not frames:
+            return TranscriptionResult(
+                text="",
+                language=language,
+                confidence=0.0,
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 4),
+                provider_name=self.provider_name,
+                routed_local=True,
+            )
+
+        model = self._ensure_model()
+        audio_f32 = pcm_frames_to_float32_16k(frames)
+        if len(audio_f32) == 0:
+            return TranscriptionResult(
+                text="",
+                language=language,
+                confidence=0.0,
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 4),
+                provider_name=self.provider_name,
+                routed_local=True,
+            )
+
+        try:
+            segments, _info = model.transcribe(
+                audio_f32,
+                language=(language or "es").strip() or "es",
+                beam_size=self._beam_size,
+                vad_filter=False,
+            )
+            texts: List[str] = []
+            logprobs: List[float] = []
+            for seg in segments:
+                seg_text = str(getattr(seg, "text", "") or "").strip()
+                if seg_text:
+                    texts.append(seg_text)
+                avg_lp = getattr(seg, "avg_logprob", None)
+                if isinstance(avg_lp, (int, float)):
+                    logprobs.append(float(avg_lp))
+        except VoiceUnavailableError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise VoiceUnavailableError(
+                f"Error ejecutando faster-whisper en RAM: {exc}",
+                reason_code="LOCAL_VOICE_MODEL_UNAVAILABLE",
+            ) from exc
+
+        final_text = " ".join(texts).strip()
+        if final_text and logprobs:
+            mean_lp = sum(logprobs) / float(len(logprobs))
+            confidence = max(0.0, min(1.0, math.exp(mean_lp)))
+        else:
+            confidence = 0.92 if final_text else 0.0
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 4)
+        return TranscriptionResult(
+            text=final_text,
+            language=language,
+            confidence=round(confidence, 4),
+            latency_ms=latency_ms,
+            provider_name=self.provider_name,
+            routed_local=True,
         )
 
 
 class PiperTTSProvider(LocalTTSProvider):
-    """Adaptador local para `Piper` TTS (evalúa binario piper y modelo ONNX local)."""
+    """Adaptador local para `Piper` TTS (streaming raw PCM en RAM vía stdin/stdout con barge-in inmediato)."""
 
     provider_name = "piper"
     is_remote = False
@@ -191,9 +442,15 @@ class PiperTTSProvider(LocalTTSProvider):
         *,
         binary_path: Optional[str] = None,
         voice_model_path: Optional[str] = None,
+        sample_rate_hz: int = 22_050,
+        timeout_s: float = 30.0,
+        poll_interval_s: float = 0.01,
     ) -> None:
         self._binary_path = binary_path or os.environ.get("JARVIS_PIPER_BIN", "").strip()
         self._voice_model_path = voice_model_path or os.environ.get("JARVIS_PIPER_MODEL", "").strip()
+        self._sample_rate_hz = max(8_000, int(sample_rate_hz))
+        self._timeout_s = max(1.0, float(timeout_s))
+        self._poll_interval_s = max(0.002, float(poll_interval_s))
 
     def _resolve_binary(self) -> Optional[str]:
         if self._binary_path and os.path.isfile(self._binary_path):
@@ -238,9 +495,162 @@ class PiperTTSProvider(LocalTTSProvider):
         rep = self.check_availability()
         if rep.status != VoiceAvailabilityStatus.PASS:
             raise VoiceUnavailableError(rep.detail, reason_code=rep.reason_code)
-        raise VoiceUnavailableError(
-            "Piper TTS requiere dispositivo de salida de audio configurado.",
-            reason_code="VOICE_DEVICE_UNAVAILABLE",
+        binary = self._resolve_binary()
+        if not binary:
+            raise VoiceUnavailableError(
+                "Binario piper no encontrado.",
+                reason_code="LOCAL_VOICE_MODEL_UNAVAILABLE",
+            )
+
+        t0 = time.perf_counter()
+        if cancel_event is not None and cancel_event.is_set():
+            return SynthesizedAudioChunk(
+                clause_index=clause_index,
+                clause_text=clause_text,
+                pcm_bytes=b"",
+                sample_rate_hz=self._sample_rate_hz,
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 4),
+                provider_name=self.provider_name,
+            )
+
+        clean_clause = (clause_text or "").strip()
+        if not clean_clause:
+            return SynthesizedAudioChunk(
+                clause_index=clause_index,
+                clause_text=clause_text,
+                pcm_bytes=b"",
+                sample_rate_hz=self._sample_rate_hz,
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 4),
+                provider_name=self.provider_name,
+            )
+
+        cmd = [binary, "--model", self._voice_model_path, "--output-raw"]
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        except OSError as exc:
+            raise VoiceUnavailableError(
+                f"No se pudo lanzar binario Piper: {exc}",
+                reason_code="LOCAL_VOICE_MODEL_UNAVAILABLE",
+            ) from exc
+
+        pcm_chunks: List[bytes] = []
+        stderr_chunks: List[bytes] = []
+
+        def _drain_stream(stream: Any, target: List[bytes]) -> None:
+            if stream is None:
+                return
+            try:
+                while True:
+                    block = stream.read(4096)
+                    if not block:
+                        break
+                    target.append(block)
+            except Exception:  # noqa: BLE001
+                pass
+
+        out_thread = threading.Thread(
+            target=_drain_stream,
+            args=(proc.stdout, pcm_chunks),
+            name=f"jarvis-piper-out-{clause_index}",
+            daemon=True,
+        )
+        err_thread = threading.Thread(
+            target=_drain_stream,
+            args=(proc.stderr, stderr_chunks),
+            name=f"jarvis-piper-err-{clause_index}",
+            daemon=True,
+        )
+        out_thread.start()
+        err_thread.start()
+
+        try:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.write((clean_clause + "\n").encode("utf-8"))
+                    proc.stdin.flush()
+                except BrokenPipeError:
+                    pass
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            deadline = t0 + self._timeout_s
+            cancelled = False
+            timed_out = False
+            while proc.poll() is None:
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    break
+                if time.perf_counter() >= deadline:
+                    timed_out = True
+                    break
+                if cancel_event is not None:
+                    cancel_event.wait(timeout=self._poll_interval_s)
+                else:
+                    time.sleep(self._poll_interval_s)
+
+            if cancelled or timed_out:
+                try:
+                    proc.terminate()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    proc.wait(timeout=0.15)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
+                        proc.wait(timeout=1.0)
+                    except Exception:  # noqa: BLE001
+                        pass
+        finally:
+            out_thread.join(timeout=1.0)
+            err_thread.join(timeout=1.0)
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        if cancelled or (cancel_event is not None and cancel_event.is_set()):
+            return SynthesizedAudioChunk(
+                clause_index=clause_index,
+                clause_text=clause_text,
+                pcm_bytes=b"",
+                sample_rate_hz=self._sample_rate_hz,
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 4),
+                provider_name=self.provider_name,
+            )
+        if timed_out:
+            raise VoiceUnavailableError(
+                f"Piper TTS excedió el timeout de {self._timeout_s:.1f}s.",
+                reason_code="LOCAL_VOICE_TIMEOUT",
+            )
+        if proc.returncode != 0:
+            err_msg = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()[:240]
+            raise VoiceUnavailableError(
+                f"Piper TTS terminó con código {proc.returncode}: {err_msg}",
+                reason_code="LOCAL_VOICE_MODEL_UNAVAILABLE",
+            )
+
+        pcm_raw = b"".join(pcm_chunks)
+        return SynthesizedAudioChunk(
+            clause_index=clause_index,
+            clause_text=clause_text,
+            pcm_bytes=pcm_raw,
+            sample_rate_hz=self._sample_rate_hz,
+            latency_ms=round((time.perf_counter() - t0) * 1000.0, 4),
+            provider_name=self.provider_name,
         )
 
 

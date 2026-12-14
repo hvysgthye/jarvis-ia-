@@ -1,6 +1,6 @@
 """Paquete cliente desacoplado JARVIS Desktop (Fase 14.3 — ADR-030)."""
 
-from .app import JarvisDesktopApp
+from .app import JarvisDesktopApp, focus_or_open_pwa_window
 from .contracts import (
     DesktopClientConfig,
     DesktopSSEEvent,
@@ -25,6 +25,7 @@ from .lifecycle import (
     SingleInstanceGuard,
     VoiceOverlayController,
     compute_tray_state,
+    is_pid_alive,
 )
 
 __all__ = [
@@ -48,5 +49,7 @@ __all__ = [
     "VoiceOverlayController",
     "VoiceOverlayState",
     "compute_tray_state",
+    "focus_or_open_pwa_window",
     "is_loopback_url",
+    "is_pid_alive",
 ]

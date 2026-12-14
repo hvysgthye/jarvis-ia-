@@ -186,6 +186,24 @@ export interface OmnichannelCheckResponse {
 export interface LoginResponse {
   access_token: string;
   token_type: string;
+  csrf_token?: string;
+}
+
+export interface AuthSessionResponse {
+  authenticated: boolean;
+  auth_enabled: boolean;
+  user_id?: string;
+  username?: string;
+  role?: string;
+  permissions?: string[];
+  csrf_token?: string;
+}
+
+export interface WsTicketResponse {
+  ticket: string;
+  expires_in: number;
+  workspace_id: string;
+  mission_id?: string | null;
 }
 
 export interface LogoutResponse {
@@ -306,6 +324,47 @@ export interface DriveFilesResponse {
   error?: string;
 }
 
+let _cachedCsrfToken = "";
+
+export function setCsrfToken(token: string | null | undefined): void {
+  _cachedCsrfToken = (token || "").trim();
+}
+
+export function getCsrfToken(): string {
+  if (_cachedCsrfToken) return _cachedCsrfToken;
+  if (typeof document !== "undefined" && document.cookie) {
+    const match = document.cookie
+      .split(";")
+      .map((c) => c.trim())
+      .find((c) => c.startsWith("jarvis_csrf="));
+    if (match) {
+      return decodeURIComponent(match.slice("jarvis_csrf=".length));
+    }
+  }
+  return "";
+}
+
+export function isSafeHttpUrl(raw: string | null | undefined): boolean {
+  const value = (raw || "").trim();
+  if (!value) return false;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+export function getUrlOriginSafe(raw: string | null | undefined): string | null {
+  const value = (raw || "").trim();
+  if (!value) return null;
+  try {
+    return new URL(value).origin;
+  } catch {
+    return null;
+  }
+}
+
 async function readJsonOrThrow<T>(resp: Response): Promise<T> {
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
@@ -315,7 +374,11 @@ async function readJsonOrThrow<T>(resp: Response): Promise<T> {
   return data as T;
 }
 
-function buildHeaders(cfg: JarvisConnectionConfig, extra?: Record<string, string>): Record<string, string> {
+function buildHeaders(
+  cfg: JarvisConnectionConfig,
+  extra?: Record<string, string>,
+  includeCsrf = false
+): Record<string, string> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     "X-Workspace-ID": cfg.workspaceId.trim(),
@@ -329,15 +392,46 @@ function buildHeaders(cfg: JarvisConnectionConfig, extra?: Record<string, string
   if (token) {
     headers["Authorization"] = `Bearer ${token}`;
   }
+  if (includeCsrf && !headers["X-CSRF-Token"]) {
+    const csrf = getCsrfToken();
+    if (csrf) {
+      headers["X-CSRF-Token"] = csrf;
+    }
+  }
   return headers;
+}
+
+function apiFetch(
+  url: string,
+  init: RequestInit = {},
+  cfg?: JarvisConnectionConfig,
+  extraHeaders?: Record<string, string>
+): Promise<Response> {
+  const method = (init.method || "GET").toUpperCase();
+  const isMutating = method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
+  const headers = cfg
+    ? buildHeaders(cfg, extraHeaders, isMutating)
+    : {
+        ...(init.headers as Record<string, string> | undefined),
+        ...(isMutating && getCsrfToken() ? { "X-CSRF-Token": getCsrfToken() } : {}),
+      };
+  return fetch(url, {
+    ...init,
+    headers,
+    credentials: "include",
+  });
 }
 
 export function normalizeBaseUrl(url: string): string {
   return url.trim().replace(/\/+$/, "");
 }
 
-export async function fetchReadiness(apiUrl: string): Promise<ReadinessResponse> {
-  const resp = await fetch(`${normalizeBaseUrl(apiUrl)}/readyz`, { cache: "no-store" });
+export async function fetchReadiness(apiUrl: string, signal?: AbortSignal): Promise<ReadinessResponse> {
+  const resp = await fetch(`${normalizeBaseUrl(apiUrl)}/readyz`, {
+    cache: "no-store",
+    credentials: "include",
+    signal,
+  });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     throw new Error(typeof data.detail === "string" ? data.detail : `HTTP ${resp.status}`);
@@ -345,19 +439,73 @@ export async function fetchReadiness(apiUrl: string): Promise<ReadinessResponse>
   return data as ReadinessResponse;
 }
 
-export async function fetchSystemStatus(cfg: JarvisConnectionConfig): Promise<SystemStatusResponse> {
-  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/system/status`, {
-    headers: buildHeaders(cfg),
+export async function fetchAuthSession(
+  apiUrl: string,
+  bearerToken = "",
+  signal?: AbortSignal
+): Promise<AuthSessionResponse> {
+  const headers: Record<string, string> = {};
+  if (bearerToken.trim()) {
+    headers["Authorization"] = `Bearer ${bearerToken.trim()}`;
+  }
+  const resp = await fetch(`${normalizeBaseUrl(apiUrl)}/api/v1/auth/session`, {
+    headers,
     cache: "no-store",
+    credentials: "include",
+    signal,
   });
+  if (resp.status === 401) {
+    setCsrfToken("");
+    return { authenticated: false, auth_enabled: true };
+  }
+  const body = await readJsonOrThrow<AuthSessionResponse>(resp);
+  if (body.csrf_token) {
+    setCsrfToken(body.csrf_token);
+  }
+  return body;
+}
+
+export async function requestWsTicket(
+  cfg: JarvisConnectionConfig,
+  missionId?: string,
+  signal?: AbortSignal
+): Promise<WsTicketResponse> {
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/auth/ws-ticket`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        workspace_id: cfg.workspaceId.trim(),
+        mission_id: missionId?.trim() || undefined,
+      }),
+      signal,
+    },
+    cfg
+  );
+  return readJsonOrThrow<WsTicketResponse>(resp);
+}
+
+export async function fetchSystemStatus(
+  cfg: JarvisConnectionConfig,
+  signal?: AbortSignal
+): Promise<SystemStatusResponse> {
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/system/status`,
+    { cache: "no-store", signal },
+    cfg
+  );
   return readJsonOrThrow<SystemStatusResponse>(resp);
 }
 
-export async function fetchMissions(cfg: JarvisConnectionConfig): Promise<MissionSummary[]> {
-  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/missions?limit=30`, {
-    headers: buildHeaders(cfg),
-    cache: "no-store",
-  });
+export async function fetchMissions(
+  cfg: JarvisConnectionConfig,
+  signal?: AbortSignal
+): Promise<MissionSummary[]> {
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/missions?limit=30`,
+    { cache: "no-store", signal },
+    cfg
+  );
   const body = await readJsonOrThrow<{ missions?: MissionSummary[] }>(resp);
   return body.missions ?? [];
 }
@@ -373,13 +521,16 @@ export async function submitMission(
     metadata.session_id = sessionId.trim();
   }
   if (targetCapability && targetCapability.trim()) {
-    metadata.target = targetCapability.trim();
+    metadata.requested_capability = targetCapability.trim();
   }
-  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/missions`, {
-    method: "POST",
-    headers: buildHeaders(cfg),
-    body: JSON.stringify({ intent, metadata }),
-  });
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/missions`,
+    {
+      method: "POST",
+      body: JSON.stringify({ intent, metadata }),
+    },
+    cfg
+  );
   return readJsonOrThrow<{ status: string; correlation_id: string }>(resp);
 }
 
@@ -389,11 +540,14 @@ export async function confirmMission(
   approved: boolean,
   reason?: string
 ): Promise<{ status: string; mission_id: string; text_output?: string }> {
-  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/missions/${encodeURIComponent(missionId)}/confirm`, {
-    method: "POST",
-    headers: buildHeaders(cfg),
-    body: JSON.stringify({ approved, reason }),
-  });
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/missions/${encodeURIComponent(missionId)}/confirm`,
+    {
+      method: "POST",
+      body: JSON.stringify({ approved, reason }),
+    },
+    cfg
+  );
   return readJsonOrThrow<{ status: string; mission_id: string; text_output?: string }>(resp);
 }
 
@@ -405,24 +559,29 @@ export async function loginWithCredentials(
   const resp = await fetch(`${normalizeBaseUrl(apiUrl)}/api/v1/auth/login`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
+    credentials: "include",
     body: JSON.stringify({ username: username.trim(), password }),
   });
-  return readJsonOrThrow<LoginResponse>(resp);
+  const data = await readJsonOrThrow<LoginResponse>(resp);
+  if (data.csrf_token) {
+    setCsrfToken(data.csrf_token);
+  }
+  return data;
 }
 
 export async function logoutSession(cfg: JarvisConnectionConfig): Promise<LogoutResponse> {
-  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/auth/logout`, {
-    method: "POST",
-    headers: buildHeaders(cfg),
-  });
-  return readJsonOrThrow<LogoutResponse>(resp);
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/auth/logout`,
+    { method: "POST" },
+    cfg
+  );
+  const res = await readJsonOrThrow<LogoutResponse>(resp);
+  setCsrfToken("");
+  return res;
 }
 
 export async function fetchWorkspaces(cfg: JarvisConnectionConfig): Promise<string[]> {
-  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/workspaces`, {
-    headers: buildHeaders(cfg),
-    cache: "no-store",
-  });
+  const resp = await apiFetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/workspaces`, { cache: "no-store" }, cfg);
   const body = await readJsonOrThrow<{ workspaces?: string[] }>(resp);
   return body.workspaces ?? [];
 }
@@ -431,11 +590,14 @@ export async function registerWorkspace(
   cfg: JarvisConnectionConfig,
   workspaceId: string
 ): Promise<WorkspaceRegisterResponse> {
-  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/workspaces`, {
-    method: "POST",
-    headers: buildHeaders(cfg),
-    body: JSON.stringify({ workspace_id: workspaceId.trim() }),
-  });
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/workspaces`,
+    {
+      method: "POST",
+      body: JSON.stringify({ workspace_id: workspaceId.trim() }),
+    },
+    cfg
+  );
   return readJsonOrThrow<WorkspaceRegisterResponse>(resp);
 }
 
@@ -444,10 +606,11 @@ export async function fetchWhatsAppStatus(
   probeBridge = false
 ): Promise<WhatsAppStatusResponse> {
   const query = probeBridge ? "?probe_bridge=true" : "";
-  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/channels/whatsapp/status${query}`, {
-    headers: buildHeaders(cfg),
-    cache: "no-store",
-  });
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/channels/whatsapp/status${query}`,
+    { cache: "no-store" },
+    cfg
+  );
   return readJsonOrThrow<WhatsAppStatusResponse>(resp);
 }
 
@@ -455,10 +618,11 @@ export async function controlWhatsAppBridge(
   cfg: JarvisConnectionConfig,
   action: "reconnect" | "logout"
 ): Promise<WhatsAppBridgeControlResponse> {
-  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/channels/whatsapp/bridge/${action}`, {
-    method: "POST",
-    headers: buildHeaders(cfg),
-  });
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/channels/whatsapp/bridge/${action}`,
+    { method: "POST" },
+    cfg
+  );
   return readJsonOrThrow<WhatsAppBridgeControlResponse>(resp);
 }
 
@@ -466,11 +630,11 @@ export async function updateWhatsAppPolicy(
   cfg: JarvisConnectionConfig,
   policy: Partial<WhatsAppPolicy>
 ): Promise<{ workspace_id: string; policy: WhatsAppPolicy }> {
-  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/channels/whatsapp/policy`, {
-    method: "POST",
-    headers: buildHeaders(cfg),
-    body: JSON.stringify(policy),
-  });
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/channels/whatsapp/policy`,
+    { method: "POST", body: JSON.stringify(policy) },
+    cfg
+  );
   return readJsonOrThrow<{ workspace_id: string; policy: WhatsAppPolicy }>(resp);
 }
 
@@ -481,13 +645,10 @@ export async function decideWhatsAppPending(
   reason = "",
   autoSend = true
 ): Promise<{ workspace_id: string; decision: Record<string, unknown>; pending: WhatsAppPendingItem[] }> {
-  const resp = await fetch(
+  const resp = await apiFetch(
     `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/channels/whatsapp/pending/${encodeURIComponent(itemId)}/decision`,
-    {
-      method: "POST",
-      headers: buildHeaders(cfg),
-      body: JSON.stringify({ approved, reason, auto_send: autoSend }),
-    }
+    { method: "POST", body: JSON.stringify({ approved, reason, auto_send: autoSend }) },
+    cfg
   );
   return readJsonOrThrow<{ workspace_id: string; decision: Record<string, unknown>; pending: WhatsAppPendingItem[] }>(resp);
 }
@@ -496,11 +657,11 @@ export async function runOmnichannelCheck(
   cfg: JarvisConnectionConfig,
   payload: { drive_folder_id?: string; gmail_query?: string; notify_owner?: boolean; max_emails?: number } = {}
 ): Promise<OmnichannelCheckResponse> {
-  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/integrations/omnicanal/check`, {
-    method: "POST",
-    headers: buildHeaders(cfg),
-    body: JSON.stringify(payload),
-  });
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/integrations/omnicanal/check`,
+    { method: "POST", body: JSON.stringify(payload) },
+    cfg
+  );
   return readJsonOrThrow<OmnichannelCheckResponse>(resp);
 }
 
@@ -508,54 +669,45 @@ export async function controlProactiveMonitor(
   cfg: JarvisConnectionConfig,
   action: "start" | "stop"
 ): Promise<ProactiveMonitorStatusResponse> {
-  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/integrations/omnicanal/monitor/${action}`, {
-    method: "POST",
-    headers: buildHeaders(cfg),
-  });
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/integrations/omnicanal/monitor/${action}`,
+    { method: "POST" },
+    cfg
+  );
   return readJsonOrThrow<ProactiveMonitorStatusResponse>(resp);
 }
 
 export async function fetchSystemBackups(cfg: JarvisConnectionConfig): Promise<SystemBackupsResponse> {
-  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/system/backups`, {
-    headers: buildHeaders(cfg),
-    cache: "no-store",
-  });
+  const resp = await apiFetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/system/backups`, { cache: "no-store" }, cfg);
   return readJsonOrThrow<SystemBackupsResponse>(resp);
 }
 
 export async function createSystemBackup(cfg: JarvisConnectionConfig): Promise<CreateBackupResponse> {
-  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/system/backups`, {
-    method: "POST",
-    headers: buildHeaders(cfg),
-  });
+  const resp = await apiFetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/system/backups`, { method: "POST" }, cfg);
   return readJsonOrThrow<CreateBackupResponse>(resp);
 }
 
 export async function fetchDeepHealth(cfg: JarvisConnectionConfig): Promise<DeepHealthResponse> {
-  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/system/health/deep`, {
-    headers: buildHeaders(cfg),
-    cache: "no-store",
-  });
+  const resp = await apiFetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/system/health/deep`, { cache: "no-store" }, cfg);
   return readJsonOrThrow<DeepHealthResponse>(resp);
 }
 
-export async function fetchSessions(cfg: JarvisConnectionConfig): Promise<SessionSummary[]> {
-  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/sessions`, {
-    headers: buildHeaders(cfg),
-    cache: "no-store",
-  });
+export async function fetchSessions(cfg: JarvisConnectionConfig, signal?: AbortSignal): Promise<SessionSummary[]> {
+  const resp = await apiFetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/sessions`, { cache: "no-store", signal }, cfg);
   const body = await readJsonOrThrow<{ sessions?: SessionSummary[] } | SessionSummary[]>(resp);
   if (Array.isArray(body)) return body;
   return body.sessions ?? [];
 }
 
-export async function fetchSessionHistory(cfg: JarvisConnectionConfig, sessionId: string): Promise<SessionTurn[]> {
-  const resp = await fetch(
+export async function fetchSessionHistory(
+  cfg: JarvisConnectionConfig,
+  sessionId: string,
+  signal?: AbortSignal
+): Promise<SessionTurn[]> {
+  const resp = await apiFetch(
     `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/sessions/${encodeURIComponent(sessionId)}/history`,
-    {
-      headers: buildHeaders(cfg),
-      cache: "no-store",
-    }
+    { cache: "no-store", signal },
+    cfg
   );
   const body = await readJsonOrThrow<{
     turns?: SessionTurn[];
@@ -570,10 +722,11 @@ export async function deleteSession(
   cfg: JarvisConnectionConfig,
   sessionId: string
 ): Promise<{ status?: string; deleted?: boolean; session_id?: string }> {
-  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/sessions/${encodeURIComponent(sessionId)}`, {
-    method: "DELETE",
-    headers: buildHeaders(cfg),
-  });
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/sessions/${encodeURIComponent(sessionId)}`,
+    { method: "DELETE" },
+    cfg
+  );
   return readJsonOrThrow<{ status?: string; deleted?: boolean; session_id?: string }>(resp);
 }
 
@@ -587,10 +740,11 @@ export async function searchMemory(
     query,
     limit: String(limit),
   });
-  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/memory/search?${params.toString()}`, {
-    headers: buildHeaders(cfg),
-    cache: "no-store",
-  });
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/memory/search?${params.toString()}`,
+    { cache: "no-store" },
+    cfg
+  );
   const body = await readJsonOrThrow<{ items?: MemoryEntry[]; memories?: MemoryEntry[]; results?: MemoryEntry[] } | MemoryEntry[]>(
     resp
   );
@@ -603,11 +757,11 @@ export async function createMemoryNote(
   content: string,
   memoryType = "SEMANTIC"
 ): Promise<{ status?: string; memory_id?: string; verdict?: string; item?: MemoryEntry }> {
-  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/memory`, {
-    method: "POST",
-    headers: buildHeaders(cfg),
-    body: JSON.stringify({ content, memory_type: memoryType }),
-  });
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/memory`,
+    { method: "POST", body: JSON.stringify({ content, memory_type: memoryType }) },
+    cfg
+  );
   return readJsonOrThrow<{ status?: string; memory_id?: string; verdict?: string; item?: MemoryEntry }>(resp);
 }
 
@@ -615,18 +769,16 @@ export async function deleteMemoryItem(
   cfg: JarvisConnectionConfig,
   memoryId: string
 ): Promise<{ status?: string; memory_id?: string }> {
-  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/memory/${encodeURIComponent(memoryId)}`, {
-    method: "DELETE",
-    headers: buildHeaders(cfg),
-  });
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/memory/${encodeURIComponent(memoryId)}`,
+    { method: "DELETE" },
+    cfg
+  );
   return readJsonOrThrow<{ status?: string; memory_id?: string }>(resp);
 }
 
 export async function fetchSkillsCatalog(cfg: JarvisConnectionConfig): Promise<SkillsCatalogResponse> {
-  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/skills/catalog`, {
-    headers: buildHeaders(cfg),
-    cache: "no-store",
-  });
+  const resp = await apiFetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/skills/catalog`, { cache: "no-store" }, cfg);
   const body = await readJsonOrThrow<SkillsCatalogResponse>(resp);
   return {
     skills: Array.isArray(body.skills) ? body.skills : [],
@@ -637,10 +789,11 @@ export async function fetchSkillsCatalog(cfg: JarvisConnectionConfig): Promise<S
 }
 
 export async function fetchGoogleStatus(cfg: JarvisConnectionConfig): Promise<GoogleStatusResponse> {
-  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/integrations/google/status`, {
-    headers: buildHeaders(cfg),
-    cache: "no-store",
-  });
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/integrations/google/status`,
+    { cache: "no-store" },
+    cfg
+  );
   return readJsonOrThrow<GoogleStatusResponse>(resp);
 }
 
@@ -649,11 +802,11 @@ export async function saveGoogleOAuthConfig(
   clientId: string,
   clientSecret: string
 ): Promise<{ status?: string; has_client_credentials?: boolean; [key: string]: unknown }> {
-  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/integrations/google/oauth/config`, {
-    method: "POST",
-    headers: buildHeaders(cfg),
-    body: JSON.stringify({ client_id: clientId.trim(), client_secret: clientSecret.trim() }),
-  });
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/integrations/google/oauth/config`,
+    { method: "POST", body: JSON.stringify({ client_id: clientId.trim(), client_secret: clientSecret.trim() }) },
+    cfg
+  );
   return readJsonOrThrow<{ status?: string; has_client_credentials?: boolean; [key: string]: unknown }>(resp);
 }
 
@@ -666,21 +819,20 @@ export async function startGoogleOAuth(
     params.set("redirect_uri", redirectUri.trim());
   }
   const qs = params.toString();
-  const resp = await fetch(
+  const resp = await apiFetch(
     `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/integrations/google/oauth/start${qs ? `?${qs}` : ""}`,
-    {
-      headers: buildHeaders(cfg),
-      cache: "no-store",
-    }
+    { cache: "no-store" },
+    cfg
   );
   return readJsonOrThrow<GoogleOAuthStartResponse>(resp);
 }
 
 export async function disconnectGoogleOAuth(cfg: JarvisConnectionConfig): Promise<{ status?: string; ok?: boolean }> {
-  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/integrations/google/oauth/disconnect`, {
-    method: "POST",
-    headers: buildHeaders(cfg),
-  });
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/integrations/google/oauth/disconnect`,
+    { method: "POST" },
+    cfg
+  );
   return readJsonOrThrow<{ status?: string; ok?: boolean }>(resp);
 }
 
@@ -694,10 +846,11 @@ export async function fetchGmailMessages(
     query,
     max_results: String(maxResults),
   });
-  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/integrations/gmail/messages?${params.toString()}`, {
-    headers: buildHeaders(cfg),
-    cache: "no-store",
-  });
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/integrations/gmail/messages?${params.toString()}`,
+    { cache: "no-store" },
+    cfg
+  );
   const body = await readJsonOrThrow<GmailMessagesResponse | GmailMessageItem[]>(resp);
   if (Array.isArray(body)) {
     return { messages: body, count: body.length };
@@ -724,10 +877,11 @@ export async function fetchDriveFiles(
   if (folderId.trim()) {
     params.set("folder_id", folderId.trim());
   }
-  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/integrations/gdrive/files?${params.toString()}`, {
-    headers: buildHeaders(cfg),
-    cache: "no-store",
-  });
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/integrations/gdrive/files?${params.toString()}`,
+    { cache: "no-store" },
+    cfg
+  );
   const body = await readJsonOrThrow<DriveFilesResponse | DriveFileItem[]>(resp);
   if (Array.isArray(body)) {
     return { files: body, count: body.length };
@@ -741,16 +895,18 @@ export async function fetchDriveFiles(
 export function openMissionWebSocket(
   cfg: JarvisConnectionConfig,
   missionId: string,
+  ticket: string,
   onEvent: (frame: MissionEventFrame) => void,
-  onError: (msg: string) => void
+  onError: (msg: string) => void,
+  onClose?: (evt: CloseEvent) => void
 ): WebSocket {
   const base = normalizeBaseUrl(cfg.apiUrl);
   const wsBase = base.startsWith("https://")
     ? base.replace(/^https:\/\//, "wss://")
     : base.replace(/^http:\/\//, "ws://");
   const params = new URLSearchParams({ workspace_id: cfg.workspaceId.trim() });
-  if (cfg.bearerToken.trim()) {
-    params.set("token", cfg.bearerToken.trim());
+  if (ticket.trim()) {
+    params.set("ticket", ticket.trim());
   }
   const socket = new WebSocket(`${wsBase}/api/v1/ws/missions/${encodeURIComponent(missionId)}?${params.toString()}`);
   socket.onmessage = (evt) => {
@@ -764,6 +920,9 @@ export function openMissionWebSocket(
   socket.onerror = () => {
     onError("Error de conexión WebSocket con el stream de misión");
   };
+  if (onClose) {
+    socket.onclose = onClose;
+  }
   return socket;
 }
 
@@ -908,15 +1067,19 @@ export async function streamIntelligenceChat(
   onEvent: (ev: IntelligenceStreamEvent) => void,
   signal?: AbortSignal
 ): Promise<void> {
-  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/v1/intelligence/chat/stream`, {
-    method: "POST",
-    headers: buildHeaders(cfg, { Accept: "text/event-stream" }),
-    body: JSON.stringify({
-      ...payload,
-      user_id: cfg.userId?.trim() || undefined,
-    }),
-    signal,
-  });
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/v1/intelligence/chat/stream`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        ...payload,
+        user_id: cfg.userId?.trim() || undefined,
+      }),
+      signal,
+    },
+    cfg,
+    { Accept: "text/event-stream" }
+  );
 
   if (!resp.ok) {
     const errBody = await resp.json().catch(() => ({}));
@@ -976,10 +1139,7 @@ export async function fetchIntelligenceBudgets(
   missionId?: string
 ): Promise<IntelligenceBudgetResponse> {
   const qs = missionId?.trim() ? `?mission_id=${encodeURIComponent(missionId.trim())}` : "";
-  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/v1/intelligence/budget${qs}`, {
-    headers: buildHeaders(cfg),
-    cache: "no-store",
-  });
+  const resp = await apiFetch(`${normalizeBaseUrl(cfg.apiUrl)}/v1/intelligence/budget${qs}`, { cache: "no-store" }, cfg);
   return readJsonOrThrow<IntelligenceBudgetResponse>(resp);
 }
 
@@ -987,12 +1147,10 @@ export async function fetchIntelligenceApprovals(
   cfg: JarvisConnectionConfig,
   includeResolved = true
 ): Promise<IntelligenceApprovalsResponse> {
-  const resp = await fetch(
+  const resp = await apiFetch(
     `${normalizeBaseUrl(cfg.apiUrl)}/v1/intelligence/approvals?include_resolved=${includeResolved ? "true" : "false"}`,
-    {
-      headers: buildHeaders(cfg),
-      cache: "no-store",
-    }
+    { cache: "no-store" },
+    cfg
   );
   return readJsonOrThrow<IntelligenceApprovalsResponse>(resp);
 }
@@ -1005,17 +1163,18 @@ export async function resolveIntelligenceApproval(
   idempotencyKey?: string
 ): Promise<CockpitApprovalAuditRecord> {
   const key = idempotencyKey?.trim() || generateIdempotencyKey("adr002");
-  const resp = await fetch(
+  const resp = await apiFetch(
     `${normalizeBaseUrl(cfg.apiUrl)}/v1/intelligence/approvals/${encodeURIComponent(actionId)}/resolve`,
     {
       method: "POST",
-      headers: buildHeaders(cfg, { "X-Idempotency-Key": key }),
       body: JSON.stringify({
         approved,
         reason,
         user_id: cfg.userId?.trim() || undefined,
       }),
-    }
+    },
+    cfg,
+    { "X-Idempotency-Key": key }
   );
   return readJsonOrThrow<CockpitApprovalAuditRecord>(resp);
 }
@@ -1023,9 +1182,206 @@ export async function resolveIntelligenceApproval(
 export async function fetchIntelligenceDeletions(
   cfg: JarvisConnectionConfig
 ): Promise<IntelligenceDeletionsResponse> {
-  const resp = await fetch(`${normalizeBaseUrl(cfg.apiUrl)}/v1/intelligence/deletions`, {
-    headers: buildHeaders(cfg),
-    cache: "no-store",
-  });
+  const resp = await apiFetch(`${normalizeBaseUrl(cfg.apiUrl)}/v1/intelligence/deletions`, { cache: "no-store" }, cfg);
   return readJsonOrThrow<IntelligenceDeletionsResponse>(resp);
+}
+
+/* ============================================================================
+ * Fase 14 — Documentos RAG (ADR-029), Trazas de Herramientas (ADR-031) y Voz Local (ADR-028)
+ * ============================================================================ */
+
+export interface RAGDocumentIngestRequest {
+  relative_path: string;
+  content: string;
+  doc_format?: "markdown" | "code" | "pdf";
+  privacy_classification?: "LOCAL_ONLY" | "PRIVATE" | "WORKSPACE";
+}
+
+export interface RAGDocumentIngestResponse {
+  document_id: string;
+  workspace_id: string;
+  user_id: string;
+  relative_path: string;
+  doc_format: string;
+  doc_sha256: string;
+  chunker_version: string;
+  privacy_classification: string;
+  chunk_count: number;
+  source_ids: string[];
+  injection_alerts: string[];
+  created_at: number;
+}
+
+export interface RAGSourceResolutionResponse {
+  valid: boolean;
+  source_id: string;
+  workspace_id: string;
+  user_id: string;
+  document_id: string;
+  relative_path: string;
+  chunk_sha256: string;
+  line_start?: number | null;
+  line_end?: number | null;
+  page_start?: number | null;
+  page_end?: number | null;
+  excerpt: string;
+  reason?: string;
+}
+
+export interface RAGDocumentDeleteResponse {
+  audit_id: string;
+  document_id: string;
+  workspace_id: string;
+  verified_clean: boolean;
+  tombstone_emitted: boolean;
+  tombstone_epoch: number;
+  deduplicated?: boolean;
+}
+
+export interface ToolExecutionTraceItem {
+  tool_call_id: string;
+  mission_id: string;
+  worker_id: string;
+  tool_name: string;
+  effect_class: string;
+  workspace_id: string;
+  user_id: string;
+  sanitized_args: Record<string, unknown>;
+  args_digest: string;
+  sandbox_verdict: string;
+  approval_request_id?: string | null;
+  exit_status: string;
+  duration_ms: number;
+  budget_delta_tool_calls: number;
+  source_ids: string[];
+  recorded_at: number;
+}
+
+export interface ToolTracesResponse {
+  workspace_id: string;
+  user_id: string;
+  traces: ToolExecutionTraceItem[];
+}
+
+export interface VoiceProviderStatus {
+  status: string;
+  provider_name: string;
+  reason_code: string;
+  detail: string;
+  binary_found: boolean;
+  model_found: boolean;
+}
+
+export interface VoiceStatusResponse {
+  workspace_id: string;
+  user_id: string;
+  state: string;
+  availability: string;
+  stt: VoiceProviderStatus;
+  tts: VoiceProviderStatus;
+  active_turn_id?: string | null;
+  active_turns_count: number;
+  local_only_guard_active: boolean;
+  volatile_ram_buffer_bytes: number;
+  captured_at: number;
+}
+
+export interface VoiceBargeInResponse {
+  workspace_id: string;
+  user_id: string;
+  cancelled_turns: number;
+  barge_in_stop_ms: number;
+  state: string;
+}
+
+export async function ingestRagDocument(
+  cfg: JarvisConnectionConfig,
+  payload: RAGDocumentIngestRequest
+): Promise<RAGDocumentIngestResponse> {
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/v1/intelligence/documents`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        relative_path: payload.relative_path.trim(),
+        content: payload.content,
+        doc_format: payload.doc_format ?? "markdown",
+        privacy_classification: payload.privacy_classification ?? "PRIVATE",
+        user_id: cfg.userId?.trim() || undefined,
+      }),
+    },
+    cfg
+  );
+  return readJsonOrThrow<RAGDocumentIngestResponse>(resp);
+}
+
+export async function resolveRagSource(
+  cfg: JarvisConnectionConfig,
+  sourceId: string
+): Promise<RAGSourceResolutionResponse> {
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/v1/intelligence/sources/${encodeURIComponent(sourceId.trim())}`,
+    { cache: "no-store" },
+    cfg
+  );
+  return readJsonOrThrow<RAGSourceResolutionResponse>(resp);
+}
+
+export async function deleteRagDocument(
+  cfg: JarvisConnectionConfig,
+  documentId: string,
+  idempotencyKey?: string
+): Promise<RAGDocumentDeleteResponse> {
+  const key = idempotencyKey?.trim() || generateIdempotencyKey("rag_del");
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/v1/intelligence/documents/${encodeURIComponent(documentId.trim())}`,
+    { method: "DELETE" },
+    cfg,
+    { "X-Idempotency-Key": key }
+  );
+  return readJsonOrThrow<RAGDocumentDeleteResponse>(resp);
+}
+
+export async function fetchToolTraces(
+  cfg: JarvisConnectionConfig,
+  missionId?: string,
+  limit = 50
+): Promise<ToolTracesResponse> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (missionId?.trim()) {
+    params.set("mission_id", missionId.trim());
+  }
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/v1/intelligence/tools/traces?${params.toString()}`,
+    { cache: "no-store" },
+    cfg
+  );
+  return readJsonOrThrow<ToolTracesResponse>(resp);
+}
+
+export async function fetchVoiceStatus(cfg: JarvisConnectionConfig): Promise<VoiceStatusResponse> {
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/v1/intelligence/voice/status`,
+    { cache: "no-store" },
+    cfg
+  );
+  return readJsonOrThrow<VoiceStatusResponse>(resp);
+}
+
+export async function triggerVoiceBargeIn(
+  cfg: JarvisConnectionConfig,
+  turnId?: string
+): Promise<VoiceBargeInResponse> {
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/v1/intelligence/voice/barge-in`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        turn_id: turnId?.trim() || undefined,
+        user_id: cfg.userId?.trim() || undefined,
+      }),
+    },
+    cfg
+  );
+  return readJsonOrThrow<VoiceBargeInResponse>(resp);
 }

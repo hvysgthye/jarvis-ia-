@@ -3,11 +3,11 @@ Keystore Nativo del Sistema Operativo para JARVIS Desktop (Fase 14.3 — ADR-030
 
 Garantías:
 - En Windows cifra y descifra blobs usando Windows DPAPI nativo (`CryptProtectData` /
-  `CryptUnprotectData` vía `ctypes`, ámbito usuario actual `CRYPTPROTECT_UI_FORBIDDEN`)
-  con entropía específica de aplicación.
+  `CryptUnprotectData` vía `ctypes` con prototipos explícitos de 64 bits y limpieza de
+  buffers con `ctypes.memset`, ámbito usuario actual `CRYPTPROTECT_UI_FORBIDDEN`).
 - Cero secretos en texto plano en disco, `localStorage`, configuración o logs.
-- En plataformas no Windows (CI headless Linux/macOS), utiliza almacenamiento cifrado
-  con clave efímera protegida por proceso y nunca escribe tokens en claro a disco.
+- En plataformas no Windows (CI headless Linux/macOS), utiliza cifrado autenticado
+  `AESGCM` en memoria (o `keyring` del SO cuando esté disponible) sin XOR casero.
 """
 
 import ctypes
@@ -19,13 +19,17 @@ import secrets
 import sys
 import threading
 import time
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
+
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .contracts import DesktopSessionCredential
 from .exceptions import KeystoreSecurityError
 
 _APP_ENTROPY = b"JARVIS_DESKTOP_DPAPI_V1_SCOPE"
 _CRYPTPROTECT_UI_FORBIDDEN = 0x01
+_DPAPI_PROTOS_LOCK = threading.Lock()
+_DPAPI_PROTOS_READY = False
 
 
 class _DATA_BLOB(ctypes.Structure):
@@ -35,68 +39,123 @@ class _DATA_BLOB(ctypes.Structure):
     ]
 
 
+def _configure_dpapi_prototypes(crypt32: Any, kernel32: Any) -> None:
+    """Declara explícitamente argtypes y restype de 64 bits para evitar truncado de punteros Win64."""
+    global _DPAPI_PROTOS_READY
+    with _DPAPI_PROTOS_LOCK:
+        crypt32.CryptProtectData.argtypes = [
+            ctypes.POINTER(_DATA_BLOB),
+            wintypes.LPCWSTR,
+            ctypes.POINTER(_DATA_BLOB),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(_DATA_BLOB),
+        ]
+        crypt32.CryptProtectData.restype = wintypes.BOOL
+
+        crypt32.CryptUnprotectData.argtypes = [
+            ctypes.POINTER(_DATA_BLOB),
+            ctypes.POINTER(wintypes.LPWSTR),
+            ctypes.POINTER(_DATA_BLOB),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(_DATA_BLOB),
+        ]
+        crypt32.CryptUnprotectData.restype = wintypes.BOOL
+
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+        _DPAPI_PROTOS_READY = True
+
+
+def _zero_buffer(buf: Any, size: int) -> None:
+    """Sobreescribe con ceros un buffer de ctypes para minimizar vida en RAM de secretos."""
+    if not buf or size <= 0:
+        return
+    try:
+        ctypes.memset(buf, 0, int(size))
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _dpapi_protect(plaintext: bytes) -> bytes:
-    """Cifra bytes con Windows DPAPI (CryptProtectData) en ámbito usuario actual."""
+    """Cifra bytes con Windows DPAPI (CryptProtectData) en ámbito usuario actual (Win64-safe)."""
     if sys.platform != "win32":
         raise KeystoreSecurityError("Windows DPAPI solo está disponible en plataformas win32.")
 
     crypt32 = ctypes.windll.crypt32  # type: ignore[attr-defined]
     kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    _configure_dpapi_prototypes(crypt32, kernel32)
 
-    in_buf = ctypes.create_string_buffer(plaintext, len(plaintext))
-    ent_buf = ctypes.create_string_buffer(_APP_ENTROPY, len(_APP_ENTROPY))
+    in_len = len(plaintext)
+    ent_len = len(_APP_ENTROPY)
+    in_buf = ctypes.create_string_buffer(plaintext, in_len)
+    ent_buf = ctypes.create_string_buffer(_APP_ENTROPY, ent_len)
 
-    in_blob = _DATA_BLOB(len(plaintext), ctypes.cast(in_buf, ctypes.POINTER(ctypes.c_char)))
-    ent_blob = _DATA_BLOB(len(_APP_ENTROPY), ctypes.cast(ent_buf, ctypes.POINTER(ctypes.c_char)))
+    in_blob = _DATA_BLOB(in_len, ctypes.cast(in_buf, ctypes.POINTER(ctypes.c_char)))
+    ent_blob = _DATA_BLOB(ent_len, ctypes.cast(ent_buf, ctypes.POINTER(ctypes.c_char)))
     out_blob = _DATA_BLOB()
 
-    ok = crypt32.CryptProtectData(
-        ctypes.byref(in_blob),
-        "JARVIS_Desktop_Credential",
-        ctypes.byref(ent_blob),
-        None,
-        None,
-        _CRYPTPROTECT_UI_FORBIDDEN,
-        ctypes.byref(out_blob),
-    )
-    if not ok:
-        raise KeystoreSecurityError("CryptProtectData falló al proteger credencial en Windows DPAPI.")
     try:
+        ok = crypt32.CryptProtectData(
+            ctypes.byref(in_blob),
+            "JARVIS_Desktop_Credential",
+            ctypes.byref(ent_blob),
+            None,
+            None,
+            _CRYPTPROTECT_UI_FORBIDDEN,
+            ctypes.byref(out_blob),
+        )
+        if not ok:
+            raise KeystoreSecurityError("CryptProtectData falló al proteger credencial en Windows DPAPI.")
         return ctypes.string_at(out_blob.pbData, out_blob.cbData)
     finally:
-        kernel32.LocalFree(out_blob.pbData)
+        _zero_buffer(in_buf, in_len)
+        _zero_buffer(ent_buf, ent_len)
+        if out_blob.pbData:
+            _zero_buffer(out_blob.pbData, int(out_blob.cbData))
+            kernel32.LocalFree(ctypes.cast(out_blob.pbData, ctypes.c_void_p))
 
 
 def _dpapi_unprotect(ciphertext: bytes) -> bytes:
-    """Descifra bytes protegidos con Windows DPAPI (CryptUnprotectData)."""
+    """Descifra bytes protegidos con Windows DPAPI (CryptUnprotectData, Win64-safe)."""
     if sys.platform != "win32":
         raise KeystoreSecurityError("Windows DPAPI solo está disponible en plataformas win32.")
 
     crypt32 = ctypes.windll.crypt32  # type: ignore[attr-defined]
     kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    _configure_dpapi_prototypes(crypt32, kernel32)
 
-    in_buf = ctypes.create_string_buffer(ciphertext, len(ciphertext))
-    ent_buf = ctypes.create_string_buffer(_APP_ENTROPY, len(_APP_ENTROPY))
+    in_len = len(ciphertext)
+    ent_len = len(_APP_ENTROPY)
+    in_buf = ctypes.create_string_buffer(ciphertext, in_len)
+    ent_buf = ctypes.create_string_buffer(_APP_ENTROPY, ent_len)
 
-    in_blob = _DATA_BLOB(len(ciphertext), ctypes.cast(in_buf, ctypes.POINTER(ctypes.c_char)))
-    ent_blob = _DATA_BLOB(len(_APP_ENTROPY), ctypes.cast(ent_buf, ctypes.POINTER(ctypes.c_char)))
+    in_blob = _DATA_BLOB(in_len, ctypes.cast(in_buf, ctypes.POINTER(ctypes.c_char)))
+    ent_blob = _DATA_BLOB(ent_len, ctypes.cast(ent_buf, ctypes.POINTER(ctypes.c_char)))
     out_blob = _DATA_BLOB()
 
-    ok = crypt32.CryptUnprotectData(
-        ctypes.byref(in_blob),
-        None,
-        ctypes.byref(ent_blob),
-        None,
-        None,
-        _CRYPTPROTECT_UI_FORBIDDEN,
-        ctypes.byref(out_blob),
-    )
-    if not ok:
-        raise KeystoreSecurityError("CryptUnprotectData falló al descifrar credencial desde Windows DPAPI.")
     try:
+        ok = crypt32.CryptUnprotectData(
+            ctypes.byref(in_blob),
+            None,
+            ctypes.byref(ent_blob),
+            None,
+            None,
+            _CRYPTPROTECT_UI_FORBIDDEN,
+            ctypes.byref(out_blob),
+        )
+        if not ok:
+            raise KeystoreSecurityError("CryptUnprotectData falló al descifrar credencial desde Windows DPAPI.")
         return ctypes.string_at(out_blob.pbData, out_blob.cbData)
     finally:
-        kernel32.LocalFree(out_blob.pbData)
+        _zero_buffer(in_buf, in_len)
+        _zero_buffer(ent_buf, ent_len)
+        if out_blob.pbData:
+            _zero_buffer(out_blob.pbData, int(out_blob.cbData))
+            kernel32.LocalFree(ctypes.cast(out_blob.pbData, ctypes.c_void_p))
 
 
 def _default_keystore_dir() -> str:
@@ -109,17 +168,18 @@ def _default_keystore_dir() -> str:
 class DesktopKeystore:
     """Almacén seguro de credenciales Bearer en keystore del SO (0 secretos en texto plano)."""
 
-    def __init__(self, keystore_dir: Optional[str] = None) -> None:
+    def __init__(self, keystore_dir: Optional[str] = None, *, force_aesgcm_fallback: bool = False) -> None:
         self._lock = threading.RLock()
         self._keystore_dir = os.path.abspath(keystore_dir) if keystore_dir else _default_keystore_dir()
-        self._use_dpapi = sys.platform == "win32"
-        # Fallback estrictamente en memoria (0 archivos planos) para entornos headless no-Windows
+        self._use_dpapi = (sys.platform == "win32") and not force_aesgcm_fallback
+        # Fallback autenticado AES-256-GCM estrictamente en memoria (0 archivos planos) para no-Windows
         self._memory_vault: Dict[Tuple[str, str], bytes] = {}
         self._ephemeral_key = secrets.token_bytes(32)
+        self._aead = AESGCM(self._ephemeral_key)
 
     @property
     def backend_name(self) -> str:
-        return "windows_dpapi" if self._use_dpapi else "ephemeral_memory_vault"
+        return "windows_dpapi" if self._use_dpapi else "aesgcm_memory_vault"
 
     @property
     def keystore_dir(self) -> str:
@@ -129,18 +189,9 @@ class DesktopKeystore:
         digest = hashlib.sha256(f"{workspace_id}:{user_id}".encode("utf-8")).hexdigest()[:24]
         return os.path.join(self._keystore_dir, f"cred_{digest}.dpapi.bin")
 
-    def _xor_stream(self, data: bytes, nonce: bytes) -> bytes:
-        out = bytearray(len(data))
-        counter = 0
-        pos = 0
-        while pos < len(data):
-            block = hashlib.sha256(self._ephemeral_key + nonce + counter.to_bytes(4, "big")).digest()
-            take = min(len(block), len(data) - pos)
-            for i in range(take):
-                out[pos + i] = data[pos + i] ^ block[i]
-            pos += take
-            counter += 1
-        return bytes(out)
+    @staticmethod
+    def _aad(workspace_id: str, user_id: str) -> bytes:
+        return f"jarvis_desktop:v1:{workspace_id}:{user_id}".encode("utf-8")
 
     def store_session(self, credential: DesktopSessionCredential) -> None:
         ws = (credential.workspace_id or "").strip()
@@ -172,8 +223,9 @@ class DesktopKeystore:
                     os.fsync(fh.fileno())
                 os.replace(tmp_target, target)
             else:
-                nonce = secrets.token_bytes(16)
-                self._memory_vault[(ws, uid)] = nonce + self._xor_stream(payload, nonce)
+                nonce = secrets.token_bytes(12)
+                ct = self._aead.encrypt(nonce, payload, self._aad(ws, uid))
+                self._memory_vault[(ws, uid)] = nonce + ct
 
     def load_session(self, workspace_id: str, user_id: str) -> Optional[DesktopSessionCredential]:
         ws = (workspace_id or "").strip()
@@ -191,9 +243,12 @@ class DesktopKeystore:
                 raw = _dpapi_unprotect(blob)
             else:
                 blob = self._memory_vault.get((ws, uid))
-                if blob is None or len(blob) <= 16:
+                if blob is None or len(blob) <= 28:
                     return None
-                raw = self._xor_stream(blob[16:], blob[:16])
+                try:
+                    raw = self._aead.decrypt(blob[:12], blob[12:], self._aad(ws, uid))
+                except Exception as exc:  # noqa: BLE001
+                    raise KeystoreSecurityError("Fallo de autenticación AES-GCM en keystore.") from exc
 
         try:
             data = json.loads(raw.decode("utf-8"))

@@ -19,6 +19,7 @@ import struct
 import threading
 import time
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
+import unicodedata
 import uuid
 
 from jarvis.adapters.openai_compatible import ChatCompletionMessage
@@ -26,6 +27,7 @@ from jarvis.adapters.openai_compatible import ChatCompletionMessage
 from .contracts import (
     PCMFrame,
     SynthesizedAudioChunk,
+    TranscriptionResult,
     VoiceAvailabilityStatus,
     VoiceGatewayRequest,
     VoicePipelineState,
@@ -33,7 +35,7 @@ from .contracts import (
     VoiceTurnTelemetry,
 )
 from .exceptions import VoicePrivacyViolationError, VoiceUnavailableError
-from .providers import LocalSTTProvider, LocalTTSProvider
+from .providers import LocalSTTProvider, LocalTTSProvider, LoopbackPCMTestingVoiceProvider
 
 _CLAUSE_SPLIT_RE = re.compile(r"([.!?;:\n]+(?:\s+|$))")
 _VALID_SCOPES = frozenset({"LOCAL_ONLY", "PRIVATE", "WORKSPACE"})
@@ -86,20 +88,85 @@ def compute_pcm16_rms(pcm_bytes: bytes) -> float:
     return min(1.0, math.sqrt(mean_sq) / 32768.0)
 
 
-class LocalWakeWordDetector:
-    """Detector local offline de palabra de activación (KWS) sobre RAM volátil (0 red, 0 disco)."""
+def _normalize_wake_text(text: str) -> str:
+    """Normaliza texto en minúsculas sin tildes ni puntuación para emparejamiento léxico KWS."""
+    nfkd = unicodedata.normalize("NFKD", (text or "").strip().lower())
+    stripped = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    return re.sub(r"[^a-z0-9\s]+", " ", stripped).strip()
 
-    def __init__(self, *, wake_word: str = "jarvis", energy_threshold: float = 0.05) -> None:
-        self.wake_word = (wake_word or "jarvis").strip().lower()
+
+class LocalWakeWordDetector:
+    """
+    Detector local offline de palabra de activación (KWS) sobre RAM volátil (0 red, 0 disco).
+
+    Prioriza detección real:
+    1. Modelo acústico `openwakeword` (si se provee `openwakeword_model`).
+    2. Verificación léxica sobre micro-STT local real (`stt_probe`).
+    3. `wake_hint` restringido exclusivamente a pruebas loopback (`allow_wake_hint=True`).
+    """
+
+    def __init__(
+        self,
+        *,
+        wake_word: str = "jarvis",
+        energy_threshold: float = 0.05,
+        allow_wake_hint: Optional[bool] = None,
+        stt_probe: Optional[Callable[[Sequence[PCMFrame]], TranscriptionResult]] = None,
+        openwakeword_model: Any = None,
+        openwakeword_threshold: float = 0.5,
+    ) -> None:
+        self.wake_word = _normalize_wake_text(wake_word or "jarvis") or "jarvis"
         self.energy_threshold = float(energy_threshold)
+        self._stt_probe = stt_probe
+        self._openwakeword_model = openwakeword_model
+        self._openwakeword_threshold = float(openwakeword_threshold)
+        if allow_wake_hint is None:
+            self.allow_wake_hint = (stt_probe is None and openwakeword_model is None)
+        else:
+            self.allow_wake_hint = bool(allow_wake_hint)
+        self._word_re = re.compile(rf"\b{re.escape(self.wake_word)}\b")
 
     def detect(self, frames: Sequence[PCMFrame]) -> Tuple[bool, float]:
         t0 = time.perf_counter()
-        for frame in frames:
-            hint = (frame.wake_hint or "").strip().lower()
-            rms = compute_pcm16_rms(frame.samples_bytes)
-            if hint == self.wake_word and rms >= self.energy_threshold:
-                return True, round((time.perf_counter() - t0) * 1000.0, 4)
+        active_frames = [
+            frame for frame in frames if compute_pcm16_rms(frame.samples_bytes) >= self.energy_threshold
+        ]
+        if not active_frames:
+            return False, round((time.perf_counter() - t0) * 1000.0, 4)
+
+        # 1. Ruta acústica real (openwakeword / scorer PCM en RAM)
+        if self._openwakeword_model is not None:
+            raw_pcm = b"".join(f.samples_bytes for f in active_frames if f.samples_bytes)
+            usable = (len(raw_pcm) // 2) * 2
+            if usable >= 2:
+                samples = struct.unpack(f"<{usable // 2}h", raw_pcm[:usable])
+                preds = self._openwakeword_model.predict(samples)
+                if isinstance(preds, dict):
+                    for key, score in preds.items():
+                        key_norm = _normalize_wake_text(str(key))
+                        if (
+                            self.wake_word in key_norm or key_norm == self.wake_word
+                        ) and float(score) >= self._openwakeword_threshold:
+                            return True, round((time.perf_counter() - t0) * 1000.0, 4)
+
+        # 2. Ruta léxica real vía proveedor STT local sobre frames con energía vocal
+        if self._stt_probe is not None:
+            try:
+                res = self._stt_probe(active_frames)
+            except Exception:  # noqa: BLE001
+                res = None
+            if res is not None:
+                norm_text = _normalize_wake_text(getattr(res, "text", ""))
+                if norm_text and self._word_re.search(norm_text):
+                    return True, round((time.perf_counter() - t0) * 1000.0, 4)
+
+        # 3. Ruta sintética `wake_hint`: estrictamente restringida a LoopbackPCMTestingVoiceProvider / tests
+        if self.allow_wake_hint:
+            for frame in active_frames:
+                hint = _normalize_wake_text(frame.wake_hint or "")
+                if hint == self.wake_word:
+                    return True, round((time.perf_counter() - t0) * 1000.0, 4)
+
         return False, round((time.perf_counter() - t0) * 1000.0, 4)
 
 
@@ -160,7 +227,15 @@ class LocalVoicePipeline:
     ) -> None:
         self.stt_provider = stt_provider
         self.tts_provider = tts_provider
-        self.wake_detector = wake_detector or LocalWakeWordDetector()
+        if wake_detector is not None:
+            self.wake_detector = wake_detector
+        elif isinstance(stt_provider, LoopbackPCMTestingVoiceProvider):
+            self.wake_detector = LocalWakeWordDetector(allow_wake_hint=True)
+        else:
+            self.wake_detector = LocalWakeWordDetector(
+                allow_wake_hint=False,
+                stt_probe=stt_provider.transcribe,
+            )
         self.vad_processor = vad_processor or LocalVADProcessor()
         self._ring_buffer = VolatilePCMRingBuffer(max_bytes=ring_buffer_max_bytes)
 

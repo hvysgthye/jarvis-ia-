@@ -11,7 +11,7 @@ Frontera no negociable:
 import json
 import threading
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 import uuid
 
 import httpx
@@ -258,7 +258,8 @@ class DesktopGatewayClient:
         return _iter_events()
 
     def resolve_source(self, source_id: str) -> Dict[str, Any]:
-        return self._request_json("GET", f"/v1/intelligence/sources/{source_id}")
+        encoded = quote((source_id or "").strip(), safe="")
+        return self._request_json("GET", f"/v1/intelligence/sources/{encoded}")
 
     def ingest_document(
         self,
@@ -281,7 +282,8 @@ class DesktopGatewayClient:
 
     def delete_document(self, document_id: str, *, idempotency_key: Optional[str] = None) -> Dict[str, Any]:
         ikey = idempotency_key or f"dsk_del_{uuid.uuid4().hex[:12]}"
-        return self._request_json("DELETE", f"/v1/intelligence/documents/{document_id}", idempotency_key=ikey)
+        encoded = quote((document_id or "").strip(), safe="")
+        return self._request_json("DELETE", f"/v1/intelligence/documents/{encoded}", idempotency_key=ikey)
 
     def list_budgets(self, mission_id: Optional[str] = None) -> Dict[str, Any]:
         params = {"mission_id": mission_id} if mission_id else None
@@ -303,9 +305,10 @@ class DesktopGatewayClient:
         idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         ikey = idempotency_key or f"dsk_apr_{uuid.uuid4().hex[:12]}"
+        encoded = quote((action_id or "").strip(), safe="")
         return self._request_json(
             "POST",
-            f"/v1/intelligence/approvals/{action_id}/resolve",
+            f"/v1/intelligence/approvals/{encoded}/resolve",
             idempotency_key=ikey,
             json_body={"approved": bool(approved), "reason": reason},
         )

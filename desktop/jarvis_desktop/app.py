@@ -5,9 +5,17 @@ Orquesta instancia única, keystore nativo del SO, cliente HTTP/SSE ADR-012,
 bandeja del sistema, atajos globales, overlay de voz y cierre limpio sin huérfanos.
 """
 
+import ctypes
+from ctypes import wintypes
+import os
+import shutil
+import subprocess
+import sys
 import threading
 import time
 from typing import Optional
+from urllib.parse import urlparse
+import webbrowser
 
 import httpx
 
@@ -28,6 +36,104 @@ from .lifecycle import (
     VoiceOverlayController,
     compute_tray_state,
 )
+
+
+def _find_chromium_pwa_binary() -> Optional[str]:
+    """Localiza Microsoft Edge o Google Chrome para abrir la consola como ventana PWA dedicada."""
+    if sys.platform == "win32":
+        pf = os.environ.get("PROGRAMFILES", r"C:\Program Files")
+        pf86 = os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")
+        local = os.environ.get("LOCALAPPDATA", "")
+        candidates = [
+            os.path.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
+            os.path.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+            os.path.join(pf, "Google", "Chrome", "Application", "chrome.exe"),
+            os.path.join(pf86, "Google", "Chrome", "Application", "chrome.exe"),
+            os.path.join(local, "Google", "Chrome", "Application", "chrome.exe"),
+        ]
+        for path in candidates:
+            if path and os.path.isfile(path):
+                return path
+    for name in ("msedge", "google-chrome", "chromium", "chromium-browser"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def _focus_existing_window_win32(title_hint: str) -> bool:
+    """Enfoca una ventana visible existente cuyo título contenga `title_hint` sin duplicar pestañas."""
+    if sys.platform != "win32":
+        return False
+    hint = (title_hint or "JARVIS").strip().lower()
+    if not hint:
+        return False
+
+    user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+
+    matched_hwnd: list[int] = []
+
+    def _callback(hwnd: int, _lparam: int) -> bool:
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        if hint in buf.value.lower():
+            matched_hwnd.append(hwnd)
+            return False
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(_callback), 0)
+    if not matched_hwnd:
+        return False
+    hwnd = matched_hwnd[0]
+    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    user32.SetForegroundWindow(hwnd)
+    return True
+
+
+def focus_or_open_pwa_window(pwa_url: str, *, title_hint: str = "JARVIS") -> str:
+    """
+    Enfoca la ventana PWA existente de JARVIS o abre una única ventana `--app=<url>`
+    sin spamear pestañas duplicadas en el navegador.
+    """
+    parsed = urlparse((pwa_url or "").strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"URL PWA inválida (solo http/https): {pwa_url!r}")
+
+    if _focus_existing_window_win32(title_hint):
+        return "focused"
+
+    browser_bin = _find_chromium_pwa_binary()
+    if browser_bin:
+        try:
+            subprocess.Popen(
+                [browser_bin, f"--app={pwa_url.strip()}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return "launched_pwa"
+        except OSError:
+            pass
+
+    webbrowser.open(pwa_url.strip(), new=1, autoraise=True)
+    return "launched_browser"
 
 
 class JarvisDesktopApp:

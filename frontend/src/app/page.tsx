@@ -8,8 +8,10 @@ import { OmnichannelCenter } from "@/components/OmnichannelCenter";
 import { ReactorState, StarkArcReactor } from "@/components/StarkArcReactor";
 import { VoiceActivityState, VoiceClapController } from "@/components/VoiceClapController";
 import {
+  AuthSessionResponse,
   confirmMission,
   deleteSession,
+  fetchAuthSession,
   fetchMissions,
   fetchReadiness,
   fetchSessionHistory,
@@ -24,6 +26,7 @@ import {
   openMissionWebSocket,
   ReadinessResponse,
   registerWorkspace,
+  requestWsTicket,
   SessionSummary,
   SessionTurn,
   submitMission,
@@ -31,6 +34,7 @@ import {
 } from "@/lib/jarvisApi";
 
 const DEFAULT_API_URL = process.env.NEXT_PUBLIC_JARVIS_API_URL || "http://127.0.0.1:8000";
+const WS_BACKOFF_MS = [1000, 2000, 5000, 15000];
 
 type ConsoleTab = "cockpit" | "chat" | "hud" | "omnichannel" | "explorer" | "auth";
 type ThemeMode = "mission" | "hud";
@@ -47,19 +51,28 @@ function badgeClass(status: string): string {
 export default function JarvisConsolePage() {
   const [themeMode, setThemeMode] = useState<ThemeMode>("mission");
   const [activeTab, setActiveTab] = useState<ConsoleTab>("chat");
-  const [configOpen, setConfigOpen] = useState<boolean>(true);
+  const [configOpen, setConfigOpen] = useState<boolean>(false);
 
-  const [config, setConfig] = useState<JarvisConnectionConfig>({
+  const initialConfig: JarvisConnectionConfig = {
     apiUrl: DEFAULT_API_URL,
     workspaceId: "default_workspace",
     bearerToken: "",
     userId: "hector",
-  });
+  };
+  const [draftConfig, setDraftConfig] = useState<JarvisConnectionConfig>(initialConfig);
+  const [appliedConfig, setAppliedConfig] = useState<JarvisConnectionConfig>(initialConfig);
+
   const [sessionId, setSessionId] = useState<string>("web_session_1");
   const [intent, setIntent] = useState<string>("");
   const [targetCapability, setTargetCapability] = useState<string>("");
 
   const [readiness, setReadiness] = useState<ReadinessResponse | null>(null);
+  const [authSession, setAuthSession] = useState<AuthSessionResponse | null>(null);
+  const [authenticated, setAuthenticated] = useState<boolean>(false);
+  const [pageHidden, setPageHidden] = useState<boolean>(() =>
+    typeof document !== "undefined" ? document.hidden : false
+  );
+
   const [systemStatus, setSystemStatus] = useState<SystemStatusResponse | null>(null);
   const [missions, setMissions] = useState<MissionSummary[]>([]);
   const [selectedMissionId, setSelectedMissionId] = useState<string | null>(null);
@@ -73,9 +86,11 @@ export default function JarvisConsolePage() {
   const [sessionHistory, setSessionHistory] = useState<SessionTurn[]>([]);
   const [sessionsBusy, setSessionsBusy] = useState<boolean>(false);
 
-  // Voice & HUD reactive telemetry
+  // Voice & HUD reactive telemetry + explicit global microphone visibility
   const [voiceState, setVoiceState] = useState<VoiceActivityState>("IDLE");
   const [audioLevel, setAudioLevel] = useState<number>(0);
+  const [micActive, setMicActive] = useState<boolean>(false);
+  const [voiceMountKey, setVoiceMountKey] = useState<number>(0);
 
   // Auth & Workspaces
   const [authUsername, setAuthUsername] = useState<string>("");
@@ -86,6 +101,7 @@ export default function JarvisConsolePage() {
   const [adminNotice, setAdminNotice] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const pollAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     if (typeof document !== "undefined") {
@@ -93,87 +109,228 @@ export default function JarvisConsolePage() {
     }
   }, [themeMode]);
 
-  const refreshSessions = useCallback(async () => {
-    setSessionsBusy(true);
-    try {
-      const [list, history] = await Promise.all([
-        fetchSessions(config).catch(() => [] as SessionSummary[]),
-        sessionId.trim()
-          ? fetchSessionHistory(config, sessionId.trim()).catch(() => [] as SessionTurn[])
-          : Promise.resolve([] as SessionTurn[]),
-      ]);
-      setSessions(list);
-      setSessionHistory(history);
-    } finally {
-      setSessionsBusy(false);
-    }
-  }, [config, sessionId]);
+  // Track tab visibility so background polling pauses when document.hidden === true
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onVisibilityChange = () => {
+      setPageHidden(document.hidden);
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, []);
+
+  // Debounce draftConfig -> appliedConfig (600ms) to avoid request storms on every keystroke
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setAppliedConfig((prev) => {
+        if (
+          prev.apiUrl === draftConfig.apiUrl &&
+          prev.workspaceId === draftConfig.workspaceId &&
+          prev.bearerToken === draftConfig.bearerToken &&
+          prev.userId === draftConfig.userId
+        ) {
+          return prev;
+        }
+        return draftConfig;
+      });
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, [draftConfig]);
+
+  const applyDraftNow = useCallback(() => {
+    setAppliedConfig(draftConfig);
+  }, [draftConfig]);
+
+  // Restore web session on F5 / initial mount via HttpOnly cookie (GET /api/v1/auth/session)
+  const checkAuthSession = useCallback(
+    async (signal?: AbortSignal): Promise<boolean> => {
+      try {
+        const sess = await fetchAuthSession(appliedConfig.apiUrl, appliedConfig.bearerToken, signal);
+        setAuthSession(sess);
+        const isAuthed = Boolean(sess.authenticated || !sess.auth_enabled);
+        setAuthenticated(isAuthed);
+        return isAuthed;
+      } catch (err) {
+        if ((err as Error).name === "AbortError") {
+          return authenticated;
+        }
+        setAuthenticated(false);
+        return false;
+      }
+    },
+    [appliedConfig.apiUrl, appliedConfig.bearerToken, authenticated]
+  );
+
+  const refreshSessions = useCallback(
+    async (signal?: AbortSignal) => {
+      setSessionsBusy(true);
+      try {
+        const [list, history] = await Promise.all([
+          fetchSessions(appliedConfig, signal).catch(() => [] as SessionSummary[]),
+          sessionId.trim()
+            ? fetchSessionHistory(appliedConfig, sessionId.trim(), signal).catch(() => [] as SessionTurn[])
+            : Promise.resolve([] as SessionTurn[]),
+        ]);
+        if (!signal?.aborted) {
+          setSessions(list);
+          setSessionHistory(history);
+        }
+      } finally {
+        if (!signal?.aborted) {
+          setSessionsBusy(false);
+        }
+      }
+    },
+    [appliedConfig, sessionId]
+  );
 
   const refreshAll = useCallback(async () => {
+    if (pollAbortRef.current) {
+      pollAbortRef.current.abort();
+    }
+    const ctrl = new AbortController();
+    pollAbortRef.current = ctrl;
+
     try {
-      const ready = await fetchReadiness(config.apiUrl);
+      const ready = await fetchReadiness(appliedConfig.apiUrl, ctrl.signal);
+      if (ctrl.signal.aborted) return;
       setReadiness(ready);
       setErrorMsg(null);
     } catch (err) {
+      if ((err as Error).name === "AbortError") return;
       setReadiness({ status: "unavailable" });
       setErrorMsg(err instanceof Error ? err.message : "Error de conexión");
+      return;
+    }
+
+    const isAuthed = await checkAuthSession(ctrl.signal);
+    if (ctrl.signal.aborted) return;
+    if (!isAuthed) {
+      setSystemStatus(null);
+      setMissions([]);
+      return;
     }
 
     try {
       const [statusData, missionList] = await Promise.all([
-        fetchSystemStatus(config),
-        fetchMissions(config),
+        fetchSystemStatus(appliedConfig, ctrl.signal),
+        fetchMissions(appliedConfig, ctrl.signal),
       ]);
+      if (ctrl.signal.aborted) return;
       setSystemStatus(statusData);
       setMissions(missionList);
     } catch (err) {
+      if ((err as Error).name === "AbortError") return;
       setErrorMsg(err instanceof Error ? err.message : "No autenticado o workspace inválido");
     }
 
-    await refreshSessions();
-  }, [config, refreshSessions]);
+    await refreshSessions(ctrl.signal);
+  }, [appliedConfig, checkAuthSession, refreshSessions]);
 
+  // Initial sync on appliedConfig change
   useEffect(() => {
-    void refreshAll();
+    const t = window.setTimeout(() => {
+      void refreshAll();
+    }, 0);
+    return () => {
+      window.clearTimeout(t);
+      pollAbortRef.current?.abort();
+    };
+  }, [refreshAll]);
+
+  // Periodic polling paused automatically when !authenticated or document.hidden === true
+  useEffect(() => {
+    if (!authenticated || pageHidden) return;
     const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
       void refreshAll();
     }, 10000);
     return () => window.clearInterval(timer);
-  }, [refreshAll]);
+  }, [authenticated, pageHidden, refreshAll]);
 
+  // Mission WebSocket using single-use ephemeral ticket (/api/v1/auth/ws-ticket) + exponential backoff
   useEffect(() => {
-    if (!selectedMissionId) return;
-    if (wsRef.current) {
-      wsRef.current.close();
-      wsRef.current = null;
-    }
-    setEvents([]);
+    if (!selectedMissionId || !authenticated) return;
 
-    const socket = openMissionWebSocket(
-      config,
-      selectedMissionId,
-      (frame) => {
-        setEvents((prev) => {
-          if (prev.some((e) => e.event_id === frame.event_id)) return prev;
-          return [...prev, frame];
-        });
-        if (
-          frame.event_type === "ConfirmationRequested" ||
-          frame.event_type === "MissionCompleted" ||
-          frame.event_type === "MissionFailed" ||
-          frame.event_type === "MissionRejected"
-        ) {
-          void refreshAll();
-        }
-      },
-      (wsErr) => setErrorMsg(wsErr)
-    );
-    wsRef.current = socket;
+    let cancelled = false;
+    let attempt = 0;
+    let reconnectTimer: number | null = null;
+    let activeSocket: WebSocket | null = null;
+    const ticketAbort = new AbortController();
+
+    const connectWithTicket = async (resetEvents: boolean) => {
+      if (cancelled) return;
+      if (resetEvents) {
+        await Promise.resolve();
+        if (cancelled) return;
+        setEvents([]);
+      }
+      try {
+        const ticketResp = await requestWsTicket(appliedConfig, selectedMissionId, ticketAbort.signal);
+        if (cancelled) return;
+
+        const socket = openMissionWebSocket(
+          appliedConfig,
+          selectedMissionId,
+          ticketResp.ticket,
+          (frame) => {
+            attempt = 0;
+            setEvents((prev) => {
+              if (prev.some((e) => e.event_id === frame.event_id)) return prev;
+              return [...prev, frame];
+            });
+            if (
+              frame.event_type === "ConfirmationRequested" ||
+              frame.event_type === "MissionCompleted" ||
+              frame.event_type === "MissionFailed" ||
+              frame.event_type === "MissionRejected"
+            ) {
+              void refreshAll();
+            }
+          },
+          (wsErr) => {
+            if (!cancelled) setErrorMsg(wsErr);
+          },
+          (closeEvt) => {
+            if (cancelled) return;
+            // Do not reconnect on explicit policy/auth rejection (1008) or clean close (1000)
+            if (closeEvt.code === 1000 || closeEvt.code === 1008) return;
+            const delay = WS_BACKOFF_MS[Math.min(attempt, WS_BACKOFF_MS.length - 1)];
+            attempt += 1;
+            reconnectTimer = window.setTimeout(() => {
+              void connectWithTicket(false);
+            }, delay);
+          }
+        );
+        activeSocket = socket;
+        wsRef.current = socket;
+      } catch (err) {
+        if (cancelled || (err as Error).name === "AbortError") return;
+        const delay = WS_BACKOFF_MS[Math.min(attempt, WS_BACKOFF_MS.length - 1)];
+        attempt += 1;
+        setErrorMsg(err instanceof Error ? err.message : "Error solicitando ticket WebSocket");
+        reconnectTimer = window.setTimeout(() => {
+          void connectWithTicket(false);
+        }, delay);
+      }
+    };
+
+    void connectWithTicket(true);
 
     return () => {
-      socket.close();
+      cancelled = true;
+      ticketAbort.abort();
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+      }
+      if (activeSocket) {
+        activeSocket.close(1000, "component_cleanup");
+      }
+      if (wsRef.current === activeSocket) {
+        wsRef.current = null;
+      }
     };
-  }, [selectedMissionId, config, refreshAll]);
+  }, [selectedMissionId, appliedConfig, authenticated, refreshAll]);
 
   const dispatchMissionText = useCallback(
     async (missionText: string, capabilityOverride?: string) => {
@@ -183,7 +340,7 @@ export default function JarvisConsolePage() {
       setErrorMsg(null);
       try {
         const cap = capabilityOverride !== undefined ? capabilityOverride : targetCapability;
-        const res = await submitMission(config, clean, sessionId, cap || undefined);
+        const res = await submitMission(appliedConfig, clean, sessionId, cap || undefined);
         setIntent("");
         setSelectedMissionId(res.correlation_id);
         await refreshAll();
@@ -193,7 +350,7 @@ export default function JarvisConsolePage() {
         setBusy(false);
       }
     },
-    [config, sessionId, targetCapability, refreshAll]
+    [appliedConfig, sessionId, targetCapability, refreshAll]
   );
 
   async function handleSubmit(e: React.FormEvent) {
@@ -206,7 +363,7 @@ export default function JarvisConsolePage() {
     setErrorMsg(null);
     try {
       await confirmMission(
-        config,
+        appliedConfig,
         missionId,
         approved,
         confirmReason || (approved ? "Aprobado por operador" : "Rechazado por operador")
@@ -236,7 +393,7 @@ export default function JarvisConsolePage() {
 
   async function handleDeleteSession(targetId: string) {
     try {
-      await deleteSession(config, targetId);
+      await deleteSession(appliedConfig, targetId);
       setSessions((prev) => prev.filter((s) => s.session_id !== targetId));
       if (targetId === sessionId) {
         setSessionHistory([]);
@@ -249,7 +406,8 @@ export default function JarvisConsolePage() {
   function switchWorkspace(nextWorkspaceId: string) {
     const target = nextWorkspaceId.trim();
     if (!target) return;
-    setConfig((c) => ({ ...c, workspaceId: target }));
+    setDraftConfig((c) => ({ ...c, workspaceId: target }));
+    setAppliedConfig((c) => ({ ...c, workspaceId: target }));
     setSelectedMissionId(null);
     setEvents([]);
     setAdminNotice(`Workspace activo: ${target}`);
@@ -262,10 +420,11 @@ export default function JarvisConsolePage() {
     setErrorMsg(null);
     setAdminNotice(null);
     try {
-      const res = await loginWithCredentials(config.apiUrl, authUsername, authPassword);
-      setConfig((c) => ({ ...c, bearerToken: res.access_token }));
+      const res = await loginWithCredentials(appliedConfig.apiUrl, authUsername, authPassword);
       setAuthPassword("");
-      setAdminNotice(`Sesión iniciada (${res.token_type}).`);
+      setAuthenticated(true);
+      await checkAuthSession();
+      setAdminNotice(`Sesión web HttpOnly iniciada (${res.token_type}).`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Error de autenticación");
     } finally {
@@ -278,24 +437,27 @@ export default function JarvisConsolePage() {
     setErrorMsg(null);
     setAdminNotice(null);
     try {
-      const res = await logoutSession(config);
+      const res = await logoutSession(appliedConfig);
       setAdminNotice(`Sesión cerrada (${res.status}).`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Error al cerrar sesión");
     } finally {
-      setConfig((c) => ({ ...c, bearerToken: "" }));
+      setDraftConfig((c) => ({ ...c, bearerToken: "" }));
+      setAppliedConfig((c) => ({ ...c, bearerToken: "" }));
+      setAuthenticated(false);
+      setAuthSession(null);
       setWorkspaces([]);
       setAuthBusy(false);
     }
   }
 
   async function handleFetchWorkspaces() {
-    if (!config.bearerToken.trim()) return;
+    if (!authenticated) return;
     setAuthBusy(true);
     setErrorMsg(null);
     setAdminNotice(null);
     try {
-      const list = await fetchWorkspaces(config);
+      const list = await fetchWorkspaces(appliedConfig);
       setWorkspaces(list);
       setAdminNotice(`Workspaces autorizados: ${list.length}`);
     } catch (err) {
@@ -308,12 +470,12 @@ export default function JarvisConsolePage() {
   async function handleRegisterWorkspace(e: React.FormEvent) {
     e.preventDefault();
     const wsId = newWorkspaceId.trim();
-    if (!wsId || !config.bearerToken.trim()) return;
+    if (!wsId || !authenticated) return;
     setAuthBusy(true);
     setErrorMsg(null);
     setAdminNotice(null);
     try {
-      const res = await registerWorkspace(config, wsId);
+      const res = await registerWorkspace(appliedConfig, wsId);
       setWorkspaces((prev) => (prev.includes(res.workspace_id) ? prev : [...prev, res.workspace_id]));
       switchWorkspace(res.workspace_id);
       setNewWorkspaceId("");
@@ -325,7 +487,7 @@ export default function JarvisConsolePage() {
     }
   }
 
-  const hasToken = config.bearerToken.trim().length > 0;
+  const isSessionActive = authenticated || appliedConfig.bearerToken.trim().length > 0;
   const activeMission = missions.find((m) => m.mission_id === selectedMissionId) || null;
   const awaitingConfirmation =
     activeMission?.status === "AWAITING_CONFIRMATION" ||
@@ -430,6 +592,14 @@ export default function JarvisConsolePage() {
     }
   }
 
+  // Mount VoiceClapController only on Chat/HUD OR while microphone listening is explicitly active
+  const shouldMountVoice = activeTab === "chat" || activeTab === "hud" || micActive;
+  const draftDirty =
+    draftConfig.apiUrl !== appliedConfig.apiUrl ||
+    draftConfig.workspaceId !== appliedConfig.workspaceId ||
+    draftConfig.userId !== appliedConfig.userId ||
+    draftConfig.bearerToken !== appliedConfig.bearerToken;
+
   return (
     <main className="shell" data-theme={themeMode}>
       <div className="shell-inner">
@@ -443,14 +613,30 @@ export default function JarvisConsolePage() {
             />
             <div className="brand-titles">
               <h1>{themeMode === "hud" ? "JARVIS IA // STARK HUD" : "JARVIS IA // Mission Control"}</h1>
-              <span>Consola Unificada Dual-Mode · Multi-Tenant · Voz &amp; Omnicanal</span>
+              <span>Consola PWA Unificada · Cookies HttpOnly · Voz &amp; Omnicanal</span>
             </div>
           </div>
 
           <div className="row">
+            {micActive && (
+              <button
+                type="button"
+                className="pill err"
+                aria-label="Micrófono activo; pulsar para desactivar escucha"
+                onClick={() => {
+                  setMicActive(false);
+                  setVoiceState("IDLE");
+                  setVoiceMountKey((k) => k + 1);
+                }}
+              >
+                🎙️ MIC ACTIVO (Apagar)
+              </button>
+            )}
+
             <div className="mode-switch" role="group" aria-label="Modo de Consola">
               <button
                 type="button"
+                aria-pressed={themeMode === "mission"}
                 className={themeMode === "mission" ? "active" : ""}
                 onClick={() => activateThemeMode("mission")}
               >
@@ -458,6 +644,7 @@ export default function JarvisConsolePage() {
               </button>
               <button
                 type="button"
+                aria-pressed={themeMode === "hud"}
                 className={themeMode === "hud" ? "active" : ""}
                 onClick={() => activateThemeMode("hud")}
               >
@@ -468,12 +655,20 @@ export default function JarvisConsolePage() {
             <span className={badgeClass(readiness?.status ?? "error")}>
               Gateway: {readiness?.status?.toUpperCase() ?? "OFFLINE"}
             </span>
+            <span className={isSessionActive ? "pill ok" : "pill warn"}>
+              {authSession?.username ? `Sesión: ${authSession.username}` : isSessionActive ? "Sesión Activa" : "Sin Sesión"}
+            </span>
             {systemStatus?.llm?.providers?.map((p) => (
               <span key={`${p.role}-${p.name}`} className="pill ok">
                 {p.role}: {p.name} ({p.model || "default"})
               </span>
             ))}
-            <button type="button" className="btn-secondary btn-sm" onClick={() => setConfigOpen((v) => !v)}>
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              aria-expanded={configOpen}
+              onClick={() => setConfigOpen((v) => !v)}
+            >
               {configOpen ? "Ocultar Conexión" : "Conexión"}
             </button>
             <button type="button" className="btn-secondary btn-sm" onClick={() => void refreshAll()}>
@@ -488,24 +683,24 @@ export default function JarvisConsolePage() {
               <label htmlFor="api-url">API Gateway URL</label>
               <input
                 id="api-url"
-                value={config.apiUrl}
-                onChange={(e) => setConfig((c) => ({ ...c, apiUrl: e.target.value }))}
+                value={draftConfig.apiUrl}
+                onChange={(e) => setDraftConfig((c) => ({ ...c, apiUrl: e.target.value }))}
               />
             </div>
             <div className="field">
               <label htmlFor="workspace-id">X-Workspace-ID</label>
               <input
                 id="workspace-id"
-                value={config.workspaceId}
-                onChange={(e) => setConfig((c) => ({ ...c, workspaceId: e.target.value }))}
+                value={draftConfig.workspaceId}
+                onChange={(e) => setDraftConfig((c) => ({ ...c, workspaceId: e.target.value }))}
               />
             </div>
             <div className="field">
               <label htmlFor="user-id">X-User-ID</label>
               <input
                 id="user-id"
-                value={config.userId ?? ""}
-                onChange={(e) => setConfig((c) => ({ ...c, userId: e.target.value }))}
+                value={draftConfig.userId ?? ""}
+                onChange={(e) => setDraftConfig((c) => ({ ...c, userId: e.target.value }))}
               />
             </div>
             <div className="field">
@@ -517,21 +712,33 @@ export default function JarvisConsolePage() {
               />
             </div>
             <div className="field">
-              <label htmlFor="bearer-token">Bearer Token (RBAC)</label>
+              <label htmlFor="bearer-token">Bearer Token (Opcional si usas Cookie HttpOnly)</label>
               <input
                 id="bearer-token"
                 type="password"
-                placeholder="Opcional si AUTH=false"
-                value={config.bearerToken}
-                onChange={(e) => setConfig((c) => ({ ...c, bearerToken: e.target.value }))}
+                placeholder="Solo override manual"
+                value={draftConfig.bearerToken}
+                onChange={(e) => setDraftConfig((c) => ({ ...c, bearerToken: e.target.value }))}
               />
+            </div>
+            <div className="field" style={{ justifyContent: "flex-end" }}>
+              <button
+                type="button"
+                className={draftDirty ? "btn-primary btn-sm" : "btn-secondary btn-sm"}
+                onClick={applyDraftNow}
+              >
+                {draftDirty ? "Aplicar Conexión" : "Conectado"}
+              </button>
             </div>
           </section>
         )}
 
-        <nav className="nav-tabs" aria-label="Navegación principal">
+        <nav className="nav-tabs" role="tablist" aria-label="Navegación principal">
           <button
             type="button"
+            role="tab"
+            id="tab-cockpit"
+            aria-selected={activeTab === "cockpit"}
             className={`nav-tab ${activeTab === "cockpit" ? "active" : ""}`}
             onClick={() => setActiveTab("cockpit")}
           >
@@ -539,6 +746,9 @@ export default function JarvisConsolePage() {
           </button>
           <button
             type="button"
+            role="tab"
+            id="tab-chat"
+            aria-selected={activeTab === "chat"}
             className={`nav-tab ${activeTab === "chat" ? "active" : ""}`}
             onClick={() => setActiveTab("chat")}
           >
@@ -546,6 +756,9 @@ export default function JarvisConsolePage() {
           </button>
           <button
             type="button"
+            role="tab"
+            id="tab-hud"
+            aria-selected={activeTab === "hud"}
             className={`nav-tab ${activeTab === "hud" ? "active" : ""}`}
             onClick={() => {
               setThemeMode("hud");
@@ -556,6 +769,9 @@ export default function JarvisConsolePage() {
           </button>
           <button
             type="button"
+            role="tab"
+            id="tab-omnichannel"
+            aria-selected={activeTab === "omnichannel"}
             className={`nav-tab ${activeTab === "omnichannel" ? "active" : ""}`}
             onClick={() => setActiveTab("omnichannel")}
           >
@@ -563,6 +779,9 @@ export default function JarvisConsolePage() {
           </button>
           <button
             type="button"
+            role="tab"
+            id="tab-explorer"
+            aria-selected={activeTab === "explorer"}
             className={`nav-tab ${activeTab === "explorer" ? "active" : ""}`}
             onClick={() => setActiveTab("explorer")}
           >
@@ -570,6 +789,9 @@ export default function JarvisConsolePage() {
           </button>
           <button
             type="button"
+            role="tab"
+            id="tab-auth"
+            aria-selected={activeTab === "auth"}
             className={`nav-tab ${activeTab === "auth" ? "active" : ""}`}
             onClick={() => setActiveTab("auth")}
           >
@@ -583,25 +805,28 @@ export default function JarvisConsolePage() {
           </div>
         )}
 
-        {/* Persistent Voice/Clap controller so STT/TTS/Clap stays live across Chat & HUD switches */}
-        <div style={{ display: activeTab === "chat" || activeTab === "hud" ? "block" : "none" }}>
-          <VoiceClapController
-            latestAssistantText={latestAssistantOutput}
-            latestResponseKey={latestResponseKey}
-            onTranscript={handleVoiceTranscript}
-            onDoubleClap={handleDoubleClap}
-            onUrlModeDetected={handleUrlModeDetected}
-            onVoiceStateChange={setVoiceState}
-            onAudioLevel={setAudioLevel}
-            compact={activeTab === "chat"}
-          />
-        </div>
+        {shouldMountVoice && (
+          <div style={{ display: activeTab === "chat" || activeTab === "hud" ? "block" : "none" }}>
+            <VoiceClapController
+              key={voiceMountKey}
+              latestAssistantText={latestAssistantOutput}
+              latestResponseKey={latestResponseKey}
+              onTranscript={handleVoiceTranscript}
+              onDoubleClap={handleDoubleClap}
+              onUrlModeDetected={handleUrlModeDetected}
+              onVoiceStateChange={setVoiceState}
+              onAudioLevel={setAudioLevel}
+              onMicActiveChange={setMicActive}
+              compact={activeTab === "chat"}
+            />
+          </div>
+        )}
 
-        {activeTab === "cockpit" && <CockpitWorkspaceView config={config} />}
+        {activeTab === "cockpit" && <CockpitWorkspaceView config={appliedConfig} />}
 
         {activeTab === "chat" && (
           <ChatThreadView
-            workspaceId={config.workspaceId}
+            workspaceId={appliedConfig.workspaceId}
             sessionId={sessionId}
             onSelectSession={handleSelectSession}
             onNewSession={handleNewSession}
@@ -636,15 +861,11 @@ export default function JarvisConsolePage() {
           <div className="hud-stage">
             <section className="card hud-hero-card" aria-label="Stark HUD Arc Reactor">
               <div className="mission-meta" style={{ width: "100%" }}>
-                <h2>Núcleo Holográfico // {config.workspaceId}</h2>
+                <h2>Núcleo Holográfico // {appliedConfig.workspaceId}</h2>
                 <span className="pill ok">60 FPS TELEMETRY</span>
               </div>
 
-              <StarkArcReactor
-                state={reactorState}
-                size="hero"
-                audioLevel={audioLevel}
-              />
+              <StarkArcReactor state={reactorState} size="hero" audioLevel={audioLevel} />
 
               <form onSubmit={(e) => void handleSubmit(e)} className="field" style={{ width: "100%" }}>
                 <label htmlFor="hud-command-input">Comando Directo al HUD</label>
@@ -751,11 +972,11 @@ export default function JarvisConsolePage() {
 
         {activeTab === "omnichannel" && (
           <OmnichannelCenter
-            config={config}
-            onDispatchCapabilityMission={async (cap, prompt) => {
+            config={appliedConfig}
+            onDispatchCapabilityMission={async (cap, promptText) => {
               setTargetCapability(cap);
               setActiveTab("chat");
-              await dispatchMissionText(prompt, cap);
+              await dispatchMissionText(promptText, cap);
             }}
             onRefreshSystemStatus={refreshAll}
           />
@@ -763,7 +984,7 @@ export default function JarvisConsolePage() {
 
         {activeTab === "explorer" && (
           <KnowledgeSreExplorer
-            config={config}
+            config={appliedConfig}
             systemStatus={systemStatus}
             onUseCapabilityInChat={(capVal, suggestedPrompt) => {
               setTargetCapability(capVal);
@@ -780,8 +1001,10 @@ export default function JarvisConsolePage() {
             <div className="mission-meta">
               <h2>Operador Auth &amp; Workspaces</h2>
               <div className="row">
-                <span className={hasToken ? "pill ok" : "pill warn"}>
-                  {hasToken ? "Sesión Bearer Activa" : "Sin Token Activo"}
+                <span className={isSessionActive ? "pill ok" : "pill warn"}>
+                  {isSessionActive
+                    ? `Sesión HttpOnly Activa (${authSession?.role || "OPERATOR"})`
+                    : "Sin Sesión Activa"}
                 </span>
                 {adminNotice && <span className="mono">{adminNotice}</span>}
               </div>
@@ -789,7 +1012,7 @@ export default function JarvisConsolePage() {
 
             <div className="config-bar">
               <form onSubmit={(e) => void handleLogin(e)} className="field">
-                <label htmlFor="auth-username">Autenticación Operador</label>
+                <label htmlFor="auth-username">Autenticación Operador (Cookie HttpOnly + CSRF)</label>
                 <div className="row">
                   <input
                     id="auth-username"
@@ -811,7 +1034,7 @@ export default function JarvisConsolePage() {
                   >
                     {authBusy ? "Procesando..." : "Iniciar sesión"}
                   </button>
-                  {hasToken && (
+                  {isSessionActive && (
                     <button
                       type="button"
                       className="btn-secondary"
@@ -836,14 +1059,14 @@ export default function JarvisConsolePage() {
                   <button
                     type="submit"
                     className="btn-primary"
-                    disabled={authBusy || !hasToken || !newWorkspaceId.trim()}
+                    disabled={authBusy || !isSessionActive || !newWorkspaceId.trim()}
                   >
                     Registrar Workspace
                   </button>
                   <button
                     type="button"
                     className="btn-secondary"
-                    disabled={authBusy || !hasToken}
+                    disabled={authBusy || !isSessionActive}
                     onClick={() => void handleFetchWorkspaces()}
                   >
                     Listar Workspaces
@@ -859,7 +1082,7 @@ export default function JarvisConsolePage() {
                   <button
                     key={ws}
                     type="button"
-                    className={ws === config.workspaceId ? "btn-primary" : "btn-secondary"}
+                    className={ws === appliedConfig.workspaceId ? "btn-primary" : "btn-secondary"}
                     onClick={() => switchWorkspace(ws)}
                   >
                     {ws}

@@ -60,6 +60,7 @@ interface VoiceClapControllerProps {
   onUrlModeDetected?: (mode: "hud" | "mission") => void;
   onVoiceStateChange?: (state: VoiceActivityState) => void;
   onAudioLevel?: (level: number) => void;
+  onMicActiveChange?: (active: boolean) => void;
   compact?: boolean;
 }
 
@@ -80,6 +81,7 @@ export function VoiceClapController({
   onUrlModeDetected,
   onVoiceStateChange,
   onAudioLevel,
+  onMicActiveChange,
   compact = false,
 }: VoiceClapControllerProps) {
   const [sttSupported, setSttSupported] = useState<boolean>(true);
@@ -115,6 +117,7 @@ export function VoiceClapController({
   const onVoiceStateChangeRef = useRef(onVoiceStateChange);
   const onAudioLevelRef = useRef(onAudioLevel);
   const onUrlModeDetectedRef = useRef(onUrlModeDetected);
+  const onMicActiveChangeRef = useRef(onMicActiveChange);
 
   useEffect(() => {
     onTranscriptRef.current = onTranscript;
@@ -122,7 +125,8 @@ export function VoiceClapController({
     onVoiceStateChangeRef.current = onVoiceStateChange;
     onAudioLevelRef.current = onAudioLevel;
     onUrlModeDetectedRef.current = onUrlModeDetected;
-  }, [onTranscript, onDoubleClap, onVoiceStateChange, onAudioLevel, onUrlModeDetected]);
+    onMicActiveChangeRef.current = onMicActiveChange;
+  }, [onTranscript, onDoubleClap, onVoiceStateChange, onAudioLevel, onUrlModeDetected, onMicActiveChange]);
 
   useEffect(() => {
     sttEnabledRef.current = sttEnabled;
@@ -137,6 +141,16 @@ export function VoiceClapController({
   }, [activeLang]);
 
   useEffect(() => {
+    onMicActiveChangeRef.current?.(sttEnabled || clapEnabled);
+  }, [sttEnabled, clapEnabled]);
+
+  useEffect(() => {
+    return () => {
+      onMicActiveChangeRef.current?.(false);
+    };
+  }, []);
+
+  useEffect(() => {
     if (isSpeaking) {
       onVoiceStateChangeRef.current?.("SPEAKING");
     } else if (sttEnabled) {
@@ -149,24 +163,27 @@ export function VoiceClapController({
   // Detect browser capabilities + query params (?mode=hud&autolisten=1) cleanly on mount
   useEffect(() => {
     if (typeof window === "undefined") return;
-    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-    setSttSupported(Boolean(SR));
-    setTtsSupported("speechSynthesis" in window);
+    const t = window.setTimeout(() => {
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      setSttSupported(Boolean(SR));
+      setTtsSupported("speechSynthesis" in window);
 
-    const params = new URLSearchParams(window.location.search);
-    const mode = params.get("mode");
-    if (mode === "hud") {
-      onUrlModeDetectedRef.current?.("hud");
-    } else if (mode === "mission") {
-      onUrlModeDetectedRef.current?.("mission");
-    }
-    if (params.get("autolisten") === "1") {
-      setTtsAutoSpeak(true);
-      if (SR) {
-        setSttEnabled(true);
-        setVoiceNotice("Modo escucha automática activado por URL (?autolisten=1).");
+      const params = new URLSearchParams(window.location.search);
+      const mode = params.get("mode");
+      if (mode === "hud") {
+        onUrlModeDetectedRef.current?.("hud");
+      } else if (mode === "mission") {
+        onUrlModeDetectedRef.current?.("mission");
       }
-    }
+      if (params.get("autolisten") === "1") {
+        setTtsAutoSpeak(true);
+        if (SR) {
+          setSttEnabled(true);
+          setVoiceNotice("Modo escucha automática activado por URL (?autolisten=1).");
+        }
+      }
+    }, 0);
+    return () => window.clearTimeout(t);
   }, []);
 
   const stopRecognitionNow = useCallback(() => {
@@ -181,6 +198,8 @@ export function VoiceClapController({
       recognitionRef.current = null;
     }
   }, []);
+
+  const startRecognitionRef = useRef<() => void>(() => {});
 
   const startRecognitionNow = useCallback(() => {
     if (typeof window === "undefined") return;
@@ -241,7 +260,7 @@ export function VoiceClapController({
       if (sttEnabledRef.current && !isSpeakingRef.current) {
         window.setTimeout(() => {
           if (sttEnabledRef.current && !isSpeakingRef.current) {
-            startRecognitionNow();
+            startRecognitionRef.current();
           }
         }, 280);
       }
@@ -256,12 +275,20 @@ export function VoiceClapController({
   }, [stopRecognitionNow]);
 
   useEffect(() => {
+    startRecognitionRef.current = startRecognitionNow;
+  }, [startRecognitionNow]);
+
+  useEffect(() => {
     if (sttEnabled && !isSpeaking) {
-      startRecognitionNow();
-    } else {
-      stopRecognitionNow();
-      if (!sttEnabled) setInterimTranscript("");
+      const t = window.setTimeout(() => {
+        startRecognitionNow();
+      }, 0);
+      return () => {
+        window.clearTimeout(t);
+        stopRecognitionNow();
+      };
     }
+    stopRecognitionNow();
     return () => {
       stopRecognitionNow();
     };
@@ -483,7 +510,12 @@ export function VoiceClapController({
           type="button"
           className={sttEnabled ? "btn-approve" : "btn-secondary"}
           disabled={!sttSupported}
-          onClick={() => setSttEnabled((v) => !v)}
+          onClick={() => {
+            setSttEnabled((v) => {
+              if (v) setInterimTranscript("");
+              return !v;
+            });
+          }}
           title={sttSupported ? `Reconocimiento de voz (${activeLang})` : "STT no soportado"}
         >
           {sttEnabled ? `🎙️ Escuchando (${activeLang})` : "🎙️ Voz STT"}

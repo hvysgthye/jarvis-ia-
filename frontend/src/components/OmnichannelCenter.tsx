@@ -11,8 +11,10 @@ import {
   fetchGmailMessages,
   fetchGoogleStatus,
   fetchWhatsAppStatus,
+  getUrlOriginSafe,
   GmailMessageItem,
   GoogleStatusResponse,
+  isSafeHttpUrl,
   JarvisConnectionConfig,
   OmnichannelCheckResponse,
   runOmnichannelCheck,
@@ -108,23 +110,37 @@ export function OmnichannelCenter({
   }, [config]);
 
   useEffect(() => {
-    void loadWhatsApp(true, true);
-    void loadGoogleStatus();
+    const t = window.setTimeout(() => {
+      void loadWhatsApp(true, true);
+      void loadGoogleStatus();
+    }, 0);
+    return () => window.clearTimeout(t);
   }, [loadWhatsApp, loadGoogleStatus]);
 
-  // Auto-poll WhatsApp bridge every 5s while disconnected / awaiting QR scan
+  // Auto-poll WhatsApp bridge every 5s while disconnected / awaiting QR scan (paused when tab is hidden)
   const waConnected = Boolean(waStatus?.bridge_health?.connected);
   useEffect(() => {
     if (waConnected) return;
     const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
       void loadWhatsApp(true, false);
     }, 5000);
     return () => window.clearInterval(timer);
   }, [waConnected, loadWhatsApp]);
 
-  // Listen for OAuth popup completion postMessage
+  // Listen for OAuth popup completion postMessage (strict evt.origin validation)
   useEffect(() => {
+    const allowedOrigins = new Set<string>();
+    const apiOrigin = getUrlOriginSafe(config.apiUrl);
+    if (apiOrigin) allowedOrigins.add(apiOrigin);
+    if (typeof window !== "undefined" && window.location?.origin) {
+      allowedOrigins.add(window.location.origin);
+    }
+
     const onMessage = (evt: MessageEvent) => {
+      if (!evt.origin || !allowedOrigins.has(evt.origin)) {
+        return;
+      }
       if (evt.data && typeof evt.data === "object" && (evt.data as { type?: string }).type === "JARVIS_GOOGLE_OAUTH_OK") {
         setGoogleNotice("Google OAuth2 conectado y guardado en bóveda cifrada.");
         void loadGoogleStatus();
@@ -133,7 +149,7 @@ export function OmnichannelCenter({
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [loadGoogleStatus, onRefreshSystemStatus]);
+  }, [config.apiUrl, loadGoogleStatus, onRefreshSystemStatus]);
 
   async function handleSavePolicy(e: React.FormEvent) {
     e.preventDefault();
@@ -223,6 +239,9 @@ export function OmnichannelCenter({
     setGoogleNotice(null);
     try {
       const res = await startGoogleOAuth(config);
+      if (!isSafeHttpUrl(res.authorization_url)) {
+        throw new Error("URL de autorización OAuth2 inválida (solo http/https).");
+      }
       const popup = window.open(
         res.authorization_url,
         "jarvis_google_oauth",
@@ -627,9 +646,11 @@ export function OmnichannelCenter({
       <section className="card omni-card-wide" aria-label="Bandeja Rápida Gmail y Google Drive">
         <div className="mission-meta">
           <h2>Bandeja Rápida Gmail &amp; Google Drive</h2>
-          <div className="subtab-strip">
+          <div className="subtab-strip" role="tablist" aria-label="Selector de bandeja rápida">
             <button
               type="button"
+              role="tab"
+              aria-selected={inboxTab === "gmail"}
               className={`subtab-btn ${inboxTab === "gmail" ? "active" : ""}`}
               onClick={() => setInboxTab("gmail")}
             >
@@ -637,6 +658,8 @@ export function OmnichannelCenter({
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={inboxTab === "gdrive"}
               className={`subtab-btn ${inboxTab === "gdrive" ? "active" : ""}`}
               onClick={() => setInboxTab("gdrive")}
             >
@@ -751,17 +774,21 @@ export function OmnichannelCenter({
                     </div>
                     <div className="row" style={{ justifyContent: "space-between", marginTop: "0.3rem" }}>
                       <span className="mono">ID: {file.id}</span>
-                      {(file.webViewLink || file.web_view_link) && (
-                        <a
-                          href={String(file.webViewLink || file.web_view_link)}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="mono"
-                          style={{ color: "var(--accent)" }}
-                        >
-                          Abrir en Drive ↗
-                        </a>
-                      )}
+                      {(() => {
+                        const rawLink = file.webViewLink || file.web_view_link;
+                        if (!rawLink || !isSafeHttpUrl(String(rawLink))) return null;
+                        return (
+                          <a
+                            href={String(rawLink)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="mono"
+                            style={{ color: "var(--accent)" }}
+                          >
+                            Abrir en Drive ↗
+                          </a>
+                        );
+                      })()}
                     </div>
                   </div>
                 ))

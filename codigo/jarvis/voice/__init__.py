@@ -33,6 +33,8 @@ from .providers import (
     PiperTTSProvider,
     WhisperCppSTTProvider,
     generate_pcm_tone_frame,
+    pcm_frames_to_float32_16k,
+    pcm_frames_to_wav_bytes,
 )
 
 __all__ = [
@@ -61,5 +63,7 @@ __all__ = [
     "WhisperCppSTTProvider",
     "compute_pcm16_rms",
     "generate_pcm_tone_frame",
+    "pcm_frames_to_float32_16k",
+    "pcm_frames_to_wav_bytes",
     "split_incremental_clauses",
 ]

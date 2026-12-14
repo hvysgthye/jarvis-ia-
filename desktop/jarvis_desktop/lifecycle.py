@@ -4,7 +4,10 @@ Ciclo de Vida de JARVIS Desktop: Instancia Única, Tray, Hotkeys y Overlay de Vo
 Frontera estricta: 0 SQLite, 0 lógica cognitiva, 0 llamadas a modelos locales.
 """
 
+import ctypes
+from ctypes import wintypes
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -13,9 +16,63 @@ from typing import Callable, Dict, Optional, Tuple
 from .contracts import GatewayHealthSnapshot, HotkeyBinding, TrayState, VoiceOverlayState
 from .exceptions import SingleInstanceConflictError
 
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_STILL_ACTIVE = 259
+_ERROR_ACCESS_DENIED = 5
+
+
+def is_pid_alive(pid: int) -> bool:
+    """Verifica si un PID sigue activo en el SO (Win32 OpenProcess o POSIX os.kill(pid, 0))."""
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if sys.platform == "win32":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            err = ctypes.get_last_error()
+            return err == _ERROR_ACCESS_DENIED
+        try:
+            exit_code = wintypes.DWORD(0)
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return int(exit_code.value) == _STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _read_lock_pid(lock_path: str) -> Optional[int]:
+    try:
+        with open(lock_path, "r", encoding="ascii", errors="ignore") as fh:
+            first_line = fh.readline().strip()
+        if not first_line:
+            return None
+        pid = int(first_line)
+        return pid if pid > 0 else None
+    except (OSError, ValueError):
+        return None
+
 
 class SingleInstanceGuard:
-    """Garantiza instancia única del cliente Desktop mediante lock atómico en archivo de usuario."""
+    """Garantiza instancia única del cliente Desktop reclamando lockfiles huérfanos de PIDs muertos."""
 
     def __init__(self, lock_path: Optional[str] = None) -> None:
         self._lock_path = (
@@ -24,6 +81,7 @@ class SingleInstanceGuard:
             else os.path.join(tempfile.gettempdir(), "jarvis_desktop_single_instance.lock")
         )
         self._acquired = False
+        self._reclaimed_stale_lock = False
         self._lock = threading.RLock()
 
     @property
@@ -34,24 +92,50 @@ class SingleInstanceGuard:
     def acquired(self) -> bool:
         return self._acquired
 
+    @property
+    def reclaimed_stale_lock(self) -> bool:
+        return self._reclaimed_stale_lock
+
     def acquire(self) -> None:
         with self._lock:
             if self._acquired:
                 return
+            self._reclaimed_stale_lock = False
             parent = os.path.dirname(self._lock_path)
             if parent:
                 os.makedirs(parent, exist_ok=True)
-            try:
-                fd = os.open(self._lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR)
-            except FileExistsError as exc:
-                raise SingleInstanceConflictError(
-                    f"Ya existe una instancia activa de JARVIS Desktop (lock: {self._lock_path})."
-                ) from exc
-            try:
-                os.write(fd, f"{os.getpid()}\n{time.time():.3f}\n".encode("ascii"))
-            finally:
-                os.close(fd)
-            self._acquired = True
+
+            for attempt in range(2):
+                try:
+                    fd = os.open(self._lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR)
+                except FileExistsError as exc:
+                    existing_pid = _read_lock_pid(self._lock_path)
+                    if existing_pid is not None and is_pid_alive(existing_pid):
+                        raise SingleInstanceConflictError(
+                            f"Ya existe una instancia activa de JARVIS Desktop "
+                            f"(pid={existing_pid}, lock={self._lock_path})."
+                        ) from exc
+                    if attempt == 0:
+                        try:
+                            os.remove(self._lock_path)
+                            self._reclaimed_stale_lock = True
+                            continue
+                        except FileNotFoundError:
+                            self._reclaimed_stale_lock = True
+                            continue
+                        except OSError as rm_exc:
+                            raise SingleInstanceConflictError(
+                                f"Lock huérfano bloqueado en {self._lock_path}: {rm_exc}"
+                            ) from rm_exc
+                    raise SingleInstanceConflictError(
+                        f"Ya existe una instancia activa de JARVIS Desktop (lock: {self._lock_path})."
+                    ) from exc
+                try:
+                    os.write(fd, f"{os.getpid()}\n{time.time():.3f}\n".encode("ascii"))
+                finally:
+                    os.close(fd)
+                self._acquired = True
+                return
 
     def release(self) -> None:
         with self._lock:

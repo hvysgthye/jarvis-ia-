@@ -1,0 +1,19 @@
+{
+  "name": "JARVIS IA — Mission Command Console",
+  "short_name": "JARVIS IA",
+  "description": "Consola operacional PWA para JARVIS IA (Cockpit Cognitivo, Voz Local, Omnicanal y Aprobaciones ADR-002)",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#090d16",
+  "theme_color": "#090d16",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -117,10 +117,13 @@ export function KnowledgeSreExplorer({
   }, [config]);
 
   useEffect(() => {
-    void loadMemory("");
-    void loadCatalog();
-    void loadDeepHealth();
-    void loadBackups();
+    const t = window.setTimeout(() => {
+      void loadMemory("");
+      void loadCatalog();
+      void loadDeepHealth();
+      void loadBackups();
+    }, 0);
+    return () => window.clearTimeout(t);
   }, [loadMemory, loadCatalog, loadDeepHealth, loadBackups]);
 
   async function handleSearchMemory(e: React.FormEvent) {

@@ -217,9 +217,11 @@ export function ChatThreadView({
           </button>
         </div>
 
-        <div className="subtab-strip">
+        <div className="subtab-strip" role="tablist" aria-label="Historial lateral">
           <button
             type="button"
+            role="tab"
+            aria-selected={sidebarTab === "sessions"}
             className={`subtab-btn ${sidebarTab === "sessions" ? "active" : ""}`}
             onClick={() => setSidebarTab("sessions")}
           >
@@ -227,6 +229,8 @@ export function ChatThreadView({
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={sidebarTab === "missions"}
             className={`subtab-btn ${sidebarTab === "missions" ? "active" : ""}`}
             onClick={() => setSidebarTab("missions")}
           >
@@ -370,18 +374,6 @@ export function ChatThreadView({
                 Rechazar Misión
               </button>
             </div>
-          </div>
-        )}
-
-        {selectedMissionId && latestAssistantOutput && (
-          <div className="event-card jarvis-response-card" role="region" aria-label="Respuesta de JARVIS">
-            <div className="mission-meta">
-              <strong>Respuesta de JARVIS</strong>
-              {activeMission?.status && (
-                <span className={statusPillClass(activeMission.status)}>{activeMission.status}</span>
-              )}
-            </div>
-            <FormattedContent content={latestAssistantOutput} />
           </div>
         )}
 
