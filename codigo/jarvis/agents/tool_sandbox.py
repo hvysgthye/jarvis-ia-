@@ -30,6 +30,9 @@ except ImportError:  # Windows
 
 from .contracts import SandboxExecutionRequest, SandboxExecutionResult
 from .exceptions import AgentException
+import logging
+
+_logger = logging.getLogger(__name__)
 
 _SECRET_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-~+/=]{6,}"), "Bearer [REDACTED]"),
@@ -367,8 +370,8 @@ class SandboxIsolationBackend:
                     if probe.returncode == 0:
                         self._namespace_mode = "bwrap"
                         return self._namespace_mode
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _logger.debug("Suppressed non-fatal exception: %s", _exc)
             if self._unshare_path:
                 try:
                     probe = subprocess.run(
@@ -381,8 +384,8 @@ class SandboxIsolationBackend:
                     if probe.returncode == 0:
                         self._namespace_mode = "unshare"
                         return self._namespace_mode
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _logger.debug("Suppressed non-fatal exception: %s", _exc)
             self._namespace_mode = "rlimit"
             return self._namespace_mode
 

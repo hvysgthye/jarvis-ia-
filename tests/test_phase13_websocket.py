@@ -9,6 +9,7 @@ from jarvis.gateway.api import app
 from jarvis.bootstrap.container import DependencyContainer
 from jarvis.events.contracts import SystemEvent
 from jarvis.events.workspace_registry import WorkspaceRegistry
+from jarvis.security.contracts import Role, UserIdentity
 try:
     from jarvis.events.workspace_registry import WorkspaceRegistry as CodigoWorkspaceRegistry
 except ImportError:
@@ -29,8 +30,18 @@ def ws_client():
     bus.start()
     core = container.resolve("CoreEngine")
     core.start()
-    
-    client = TestClient(app)
+
+    session_mgr = container.resolve("SessionManager")
+    token = session_mgr.create_session(
+        UserIdentity(
+            user_id="p13_ws_user",
+            username="p13_ws_user",
+            role=Role.ADMIN,
+            permissions=["*"],
+            metadata={"workspaces": ["ws_tenant_1", "ws_tenant_2"]},
+        )
+    )
+    client = TestClient(app, headers={"Authorization": f"Bearer {token}"})
     yield client, container
     
     core.shutdown()
@@ -95,7 +106,11 @@ def test_websocket_initial_replay_and_live_events(ws_client):
     )
     store.append(evt_hist)
     
-    with client.websocket_connect(f"/api/v1/ws/missions/{mission_id}", headers={"x-workspace-id": ws_id}) as ws:
+    t_resp = client.post("/api/v1/auth/ws-ticket", json={"workspace_id": ws_id, "mission_id": mission_id}, headers={"X-Workspace-ID": ws_id})
+    assert t_resp.status_code == 200
+    ticket = t_resp.json()["ticket"]
+
+    with client.websocket_connect(f"/api/v1/ws/missions/{mission_id}?ticket={ticket}", headers={"x-workspace-id": ws_id}) as ws:
         msg1 = ws.receive_json()
         assert msg1["event_id"] == evt_hist.event_id
         assert msg1["event_type"] == "MissionAccepted"
@@ -131,7 +146,11 @@ def test_websocket_clean_disconnect_and_no_orphaned_subscribers(ws_client):
     mission_id = f"m_{uuid.uuid4().hex[:8]}"
     ws_id = "ws_tenant_1"
     
-    with client.websocket_connect(f"/api/v1/ws/missions/{mission_id}", headers={"x-workspace-id": ws_id}):
+    t_resp = client.post("/api/v1/auth/ws-ticket", json={"workspace_id": ws_id, "mission_id": mission_id}, headers={"X-Workspace-ID": ws_id})
+    assert t_resp.status_code == 200
+    ticket = t_resp.json()["ticket"]
+
+    with client.websocket_connect(f"/api/v1/ws/missions/{mission_id}?ticket={ticket}", headers={"x-workspace-id": ws_id}):
         assert len(bus._global_subscribers) == initial_subs_count + 1
     
     assert len(bus._global_subscribers) == initial_subs_count
@@ -146,7 +165,11 @@ def test_websocket_isolation_between_workspaces(ws_client):
     ws1 = "ws_tenant_1"
     ws2 = "ws_tenant_2"
     
-    with client.websocket_connect(f"/api/v1/ws/missions/{m1}", headers={"x-workspace-id": ws1}) as ws:
+    t_resp = client.post("/api/v1/auth/ws-ticket", json={"workspace_id": ws1, "mission_id": m1}, headers={"X-Workspace-ID": ws1})
+    assert t_resp.status_code == 200
+    ticket = t_resp.json()["ticket"]
+
+    with client.websocket_connect(f"/api/v1/ws/missions/{m1}?ticket={ticket}", headers={"x-workspace-id": ws1}) as ws:
         evt_other = SystemEvent(
             event_id=f"evt_other_{uuid.uuid4().hex[:6]}",
             timestamp=time.time(),

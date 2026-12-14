@@ -37,6 +37,9 @@ from .autonomy_store import (
     AutonomyLevel,
     AutonomyPolicy,
 )
+import logging
+
+_logger = logging.getLogger(__name__)
 
 
 class DaemonLifecycleState(str, Enum):
@@ -1173,8 +1176,8 @@ class AutonomyDaemonRunner:
                             recorded_at=ts,
                         )
                     )
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
         # Actualizar métricas reales
         with self._lock:

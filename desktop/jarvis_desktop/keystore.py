@@ -25,6 +25,9 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .contracts import DesktopSessionCredential
 from .exceptions import KeystoreSecurityError
+import logging
+
+_logger = logging.getLogger(__name__)
 
 _APP_ENTROPY = b"JARVIS_DESKTOP_DPAPI_V1_SCOPE"
 _CRYPTPROTECT_UI_FORBIDDEN = 0x01
@@ -76,8 +79,8 @@ def _zero_buffer(buf: Any, size: int) -> None:
         return
     try:
         ctypes.memset(buf, 0, int(size))
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as _exc:  # noqa: BLE001
+        _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
 
 def _dpapi_protect(plaintext: bytes) -> bytes:

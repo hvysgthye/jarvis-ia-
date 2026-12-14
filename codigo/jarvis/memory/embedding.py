@@ -16,6 +16,9 @@ import sys
 import urllib.parse
 from typing import Any, Dict, List, Optional, Sequence, Union
 import httpx
+import logging
+
+_logger = logging.getLogger(__name__)
 
 try:
     import sqlite_vec as _sqlite_vec
@@ -111,8 +114,8 @@ def try_load_sqlite_vec(conn: sqlite3.Connection) -> bool:
     finally:
         try:
             enable_fn(False)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as _exc:  # noqa: BLE001
+            _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
 
 _GEMINI_KEY_RE = re.compile(r"(?:AIza[0-9A-Za-z_-]+|AQ\.[0-9A-Za-z._-]+)")

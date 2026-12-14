@@ -27,6 +27,9 @@ from typing import Callable, Optional, Sequence
 from .app import JarvisDesktopApp, focus_or_open_pwa_window
 from .contracts import DesktopClientConfig, VoiceOverlayState
 from .exceptions import SingleInstanceConflictError
+import logging
+
+_logger = logging.getLogger(__name__)
 
 # Constantes Win32 para System Tray y Hotkeys Globales
 _WM_DESTROY = 0x0002
@@ -231,8 +234,8 @@ class _WinMMClapSentinelThread:
                             if self._detector.analyze_pcm_chunk(raw):
                                 try:
                                     self._on_double_clap()
-                                except Exception:  # noqa: BLE001
-                                    pass
+                                except Exception as _exc:  # noqa: BLE001
+                                    _logger.debug("Suppressed non-fatal exception: %s", _exc)
                         hdr.dwFlags &= ~0x00000001
                         winmm.waveInAddBuffer(h_wave_in, ctypes.byref(hdr), ctypes.sizeof(hdr))
                 if not processed:
@@ -244,8 +247,8 @@ class _WinMMClapSentinelThread:
                 for hdr in headers:
                     winmm.waveInUnprepareHeader(h_wave_in, ctypes.byref(hdr), ctypes.sizeof(hdr))
                 winmm.waveInClose(h_wave_in)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as _exc:  # noqa: BLE001
+                _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
 
 class _Win32TrayHost:

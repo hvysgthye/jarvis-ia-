@@ -27,6 +27,9 @@ from .contracts import (
     GatewayStatus,
     InboundChannelRequest,
 )
+import logging
+
+_logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -594,8 +597,8 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
                 event_msg=event_msg,
                 banner=banner,
             )
-        except Exception:
-            pass
+        except Exception as _exc:
+            _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
     def _send_whatsapp(
         self,
@@ -720,8 +723,8 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
                     and not content.startswith("[MOCK")
                 ):
                     return content
-            except Exception:
-                pass
+            except Exception as _exc:
+                _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
         if snippets:
             joined = " ".join(snippets[:2])

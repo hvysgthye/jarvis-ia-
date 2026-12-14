@@ -12,6 +12,9 @@ import threading
 import urllib.parse
 from typing import Any, Dict, Optional, Sequence
 import httpx
+import logging
+
+_logger = logging.getLogger(__name__)
 
 
 _BLOCKED_SECRET_PREFIXES = ("GEMINI_API_KEY", "JARVIS_API_TOKEN", "JARVIS_MASTER", "OPENAI_API_KEY", "ANTHROPIC_API_KEY")
@@ -154,8 +157,8 @@ class StdioMCPTransport(BaseMCPTransport):
         try:
             if proc.stdin:
                 proc.stdin.close()
-        except Exception:
-            pass
+        except Exception as _exc:
+            _logger.debug("Suppressed non-fatal exception: %s", _exc)
         if proc.poll() is None:
             proc.terminate()
             try:

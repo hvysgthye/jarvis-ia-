@@ -148,5 +148,5 @@ class MCPRegistry:
         for client in clients:
             try:
                 client.close()
-            except Exception:
-                pass
+            except Exception as _exc:
+                _mcp_logger.debug("Suppressed non-fatal exception: %s", _exc)

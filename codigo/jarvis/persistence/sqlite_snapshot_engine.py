@@ -7,6 +7,9 @@ from typing import Any, Dict, List, Optional
 import uuid
 from .contracts import SnapshotData
 from .snapshot import SnapshotEngine
+import logging
+
+_logger = logging.getLogger(__name__)
 
 
 class SQLiteSnapshotEngine(SnapshotEngine):
@@ -113,8 +116,8 @@ class SQLiteSnapshotEngine(SnapshotEngine):
             for conn in self._connections:
                 try:
                     conn.close()
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as _exc:  # noqa: BLE001
+                    _logger.debug("Suppressed non-fatal exception: %s", _exc)
             self._connections.clear()
             if hasattr(self._local, "conn"):
                 delattr(self._local, "conn")

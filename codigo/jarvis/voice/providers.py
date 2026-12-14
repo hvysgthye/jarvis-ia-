@@ -32,6 +32,9 @@ from .contracts import (
     VoiceAvailabilityStatus,
 )
 from .exceptions import VoiceUnavailableError
+import logging
+
+_logger = logging.getLogger(__name__)
 
 try:
     import numpy as _np  # type: ignore[import-not-found]
@@ -550,8 +553,8 @@ class PiperTTSProvider(LocalTTSProvider):
                     if not block:
                         break
                     target.append(block)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as _exc:  # noqa: BLE001
+                _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
         out_thread = threading.Thread(
             target=_drain_stream,
@@ -578,8 +581,8 @@ class PiperTTSProvider(LocalTTSProvider):
                 finally:
                     try:
                         proc.stdin.close()
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as _exc:  # noqa: BLE001
+                        _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
             deadline = t0 + self._timeout_s
             cancelled = False
@@ -599,19 +602,19 @@ class PiperTTSProvider(LocalTTSProvider):
             if cancelled or timed_out:
                 try:
                     proc.terminate()
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as _exc:  # noqa: BLE001
+                    _logger.debug("Suppressed non-fatal exception: %s", _exc)
                 try:
                     proc.wait(timeout=0.15)
                 except subprocess.TimeoutExpired:
                     try:
                         proc.kill()
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as _exc:  # noqa: BLE001
+                        _logger.debug("Suppressed non-fatal exception: %s", _exc)
                     try:
                         proc.wait(timeout=1.0)
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as _exc:  # noqa: BLE001
+                        _logger.debug("Suppressed non-fatal exception: %s", _exc)
         finally:
             out_thread.join(timeout=1.0)
             err_thread.join(timeout=1.0)
@@ -619,8 +622,8 @@ class PiperTTSProvider(LocalTTSProvider):
                 if pipe is not None:
                     try:
                         pipe.close()
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as _exc:  # noqa: BLE001
+                        _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
         if cancelled or (cancel_event is not None and cancel_event.is_set()):
             return SynthesizedAudioChunk(

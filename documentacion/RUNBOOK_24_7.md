@@ -1,90 +1,128 @@
-# Runbook Operacional — JARVIS IA (24/7)
+# Runbook Operacional — JARVIS IA (`v1.0.0` Producción 24/7)
 
-## 1. Arquitectura de Despliegue y Estado de Verificación
-- **API Backend (`jarvis-api`):** FastAPI + Uvicorn servido sobre `jarvis.runtime:create_runtime_api_app` (arranca `RuntimeEngine`, valida `ConstitutionValidator`, activa watchdog, respaldos periódicos y monitor proactivo opcionales, y carga `SystemConfiguration.from_env()` desde `.env`), SQLite en modo WAL (`EventStore`, `MemoryEngine`, `SessionManager`, `WhatsAppChannelAdapter` con políticas y cola Copiloto persistentes), `FileBackedSecretProvider` cifrado con Fernet (`oauth_vault.json` para OAuth2 PKCE), y autenticación fail-closed (`JARVIS_AUTH_ENABLED=true`).
-- **Consola Web (`jarvis-web`):** Next.js 14 App Router standalone (`frontend/`) en puerto `3000` en modo dual (**Mission Control <-> Stark HUD**), con chat multi-turno (`web_session_*`), soporte **ADR-002** (`Approve`/`Reject`), **Centro Omnicanal** (QR WhatsApp, Gmail/Drive OAuth2 y control **Monitor 24/7**) y panel **Respaldos SQLite WAL & Sondas I/O Profundas (24/7)**. Por higiene XSS, el token Bearer permanece exclusivamente en memoria React (no en `localStorage`).
-- **Puente WhatsApp (`jarvis-whatsapp-bridge`):** Servicio Node.js 20 (`scripts/whatsapp_bridge/Dockerfile`, usuario no-root `node`, puerto `8090`, volumen persistente `whatsapp_auth:/app/auth_info_baileys`) conectado vía `JARVIS_WA_BRIDGE_URL` y webhook RBAC.
-- **Supervisor y Sondas I/O Profundas (`CallableProbeHealthChecker`):** Evalúa en `/api/v1/system/health/deep` latencia (`latency_ms`) e I/O real sobre `EventStore`, `MemoryEngine`, `CoreEngine`, `SystemEventBus`, `ModelRouter`, `MCPRegistry`, `BackupManager` y `ProactiveOmnichannelMonitor`.
-- **Autonomía 24/7 Idempotente:**
-  - `BackupManager.start_periodic_backups()` ejecuta respaldos SQLite WAL cada `JARVIS_AUTO_BACKUP_INTERVAL` s (`21600` = 6h por defecto cuando `JARVIS_AUTO_BACKUP_ENABLED=true`) fuera de `pytest` en modo `real`, con retención (`JARVIS_BACKUP_RETENTION=7`) y verificación `PRAGMA integrity_check`.
-  - `ProactiveOmnichannelMonitor` inicia y se detiene idempotentemente vía `POST /api/v1/integrations/omnicanal/monitor/{start|stop}` o mediante `JARVIS_PROACTIVE_MONITOR_ENABLED=true` (`JARVIS_PROACTIVE_MONITOR_INTERVAL=300`).
-  - `RuntimeEngine.shutdown()` detiene limpiamente `ProactiveOmnichannelMonitor`, `BackupManager`, `WhatsAppChannelAdapter`, `MemoryEngine`, `EventStore` y `SystemEventBus`.
+## 1. Arquitectura de Despliegue Soberano (`v1.0.0`)
 
----
-
-## 2. Bootstrap de Seguridad, Workspaces y Sesiones (`JARVIS_AUTH_ENABLED=true`)
-Con autenticación habilitada (valor por defecto en producción), toda ruta protegida exige `Authorization: Bearer <token>` y `X-Workspace-ID` autorizado:
-
-1. **Vía Variables de Entorno al Arranque:**
-   - `JARVIS_AUTHORIZED_WORKSPACES=default_workspace,ops_ws` autoriza workspaces iniciales.
-   - `JARVIS_API_TOKEN` (>= 16 caracteres) registra un token estático con `metadata={"source": "bootstrap_env"}` y rota tokens bootstrap previos vía `purge_by_source("bootstrap_env")`.
-   - `JARVIS_ADMIN_USERNAME` + `JARVIS_ADMIN_PASSWORD` (`>= 8` caracteres) registran la identidad `admin_<username>` con `metadata={"source": "admin_login"}` para `POST /api/v1/auth/login`. Las sesiones interactivas (`sess_...`) persisten en `auth_sessions` (SQLite WAL) y sobreviven reinicios de `jarvis-api` incluso si rota `JARVIS_API_TOKEN`.
-2. **Vía CLI Compartiendo la Base SQLite (`JARVIS_DB_PATH`):**
-   ```bash
-   python -m jarvis workspace add ops_ws --db-path data/jarvis.db --json
-   python -m jarvis token create --user operador1 --role OPERATOR --workspaces ops_ws --db-path data/jarvis.db --json
-   python -m jarvis token revoke --token <token> --db-path data/jarvis.db --json
-   ```
-3. **Vía API (`/api/v1/auth/*`, `/api/v1/workspaces`):**
-   - `POST /api/v1/auth/login` (emite Bearer token `sess_...`) y `POST /api/v1/auth/logout` (revoca token activo).
-   - `POST /api/v1/workspaces` (`{"workspace_id": "nuevo_ws"}`) y `GET /api/v1/workspaces` (rol `ADMIN`).
+- **API Backend (`jarvis-api`):** FastAPI + Uvicorn (`jarvis.runtime:create_runtime_api_app`) con `RuntimeEngine` y contenedor DI unificado (instancia única de `IntelligenceGateway`, `LocalRAGStore`, `CockpitTelemetryService`, `SyncNodeEndpoint`, `LocalVoicePipeline` y `AutonomyDaemonRunner`).
+  - **Persistencia SQLite WAL:** todas las bases SQLite (`jarvis.db`, `vector.db`, `telemetry.db`, `rag_local.db`, `autonomy.db`, `sync_outbox.db`) operan con `PRAGMA journal_mode = WAL`, `busy_timeout = 5000`, `synchronous = NORMAL`, índices compuestos y paginación SQL `O(limit)`. Vectores en BLOB binario `float32` compacto y cursores E2EE persistentes en `sync_transport_cursors`.
+  - **Resiliencia 24/7:** `CoreEngine` aísla fallos por misión con un `CircuitBreaker` de almacenamiento auto-recuperable (`HALF_OPEN`) sin congelar el servidor global en `CoreState.FAILED`, ejecuta `recover_state()` al arranque y protege el `SystemEventBus` con backpressure explícito (`HTTP 503` + `Retry-After`).
+  - **Seguridad Fail-Closed (`JARVIS_ENV=production`):** exige `JARVIS_AUTH_ENABLED=true`, `JARVIS_SECRET_MASTER_KEY` externa (nunca bajo `/app/data`), `JARVIS_EVENT_SIGNING_KEY`, credenciales administrativas válidas, RBAC con permisos `approve` y `audit` separados de `execute`, planes **ADR-002** congelados y firmados en SQLite (bloqueando claves reservadas en `metadata`), bóveda HKDF particionada por `(workspace_id, user_id)` y `EventSigner` activo.
+- **Consola Web PWA (`jarvis-web`):** Next.js `16.5.1` App Router standalone (`frontend/`, puerto `3000`, `manifest.webmanifest`, 0 CVEs en `npm audit --audit-level=high`).
+  - Autenticación web mediante Cookies `HttpOnly; SameSite=Strict` + `X-CSRF-Token` (`GET /api/v1/auth/session` al recargar `F5`) y tickets efímeros single-use `POST /api/v1/auth/ws-ticket` (TTL 30 s, prohibido `?token=` en WebSockets) con reconexión exponencial (`1s → 2s → 5s → 15s`).
+  - Vistas reales conectadas para **Documentos RAG (`ADR-029`)**, **Trazas de Herramientas (`ADR-031`)**, **Voz Local Offline (`ADR-028`)**, **Aprobaciones (`ADR-002`)** y **Centro Omnicanal** (validación estricta de `evt.origin` y URLs `^https?://`).
+- **Puente WhatsApp Privado (`jarvis-whatsapp-bridge`):** Node.js 20 (`scripts/whatsapp_bridge/Dockerfile`, `npm ci --omit=dev`, usuario no-root `node`, sin `git`).
+  - Expuesto **únicamente** en la red interna `jarvis_internal` (`expose: ["8090"]`, sin publicación en host).
+  - Exige `X-Jarvis-Bridge-Token` (`crypto.timingSafeEqual`), firma webhooks hacia `jarvis-api` con `X-Jarvis-Webhook-Signature` (HMAC-SHA256 + ventana anti-replay 300 s), limita cuerpos a `2 MB`, aplica rate-limit token-bucket anti-ban y confina `send_media` vía `fs.realpathSync` dentro de `WA_MEDIA_STAGING_DIR` (bloqueando symlinks, extensiones no permitidas y > 16 MB; siempre exige aprobación **ADR-002**).
+- **Agente Nativo Ligero Windows 11 (`jarvis_desktop`):** `python -m jarvis_desktop` / `jarvis-desktop` (~15 MB RAM, 0 imports de `sqlite3`/`jarvis.*`).
+  - Keystore Windows DPAPI con prototipos Win64 explícitos y limpieza `ctypes.memset` (fallback autenticado `AESGCM` en Linux/macOS), `SingleInstanceGuard` con reclamación automática de lockfiles huérfanos por PID muerto, System Tray `Shell_NotifyIconW`, `RegisterHotKey` (`Ctrl+Alt+J` / `Ctrl+Alt+Space`) y `DoubleClapDetector` PCM en RAM enfocando una única ventana PWA.
 
 ---
 
-## 3. Sondas de Salud, Monitor 24/7 y Observabilidad (SRE)
-| Endpoint | Autenticación | Propósito Real |
+## 2. Variables de Entorno Obligatorias y Opcionales
+
+Ver plantilla completa en [.env.example](../.env.example).
+
+| Grupo | Variables | Notas de Producción |
 | :--- | :--- | :--- |
-| `GET /healthz` (`/health`) | Pública | Liveness básico del proceso ASGI. |
-| `GET /readyz` (`/health/ready`) | Pública | Verifica `CoreEngine.state == READY`, `SystemEventBus.is_running == True` y `check_correlation_exists` en SQLite (`503` si falla). |
-| `GET /api/v1/system/health/deep` | Bearer `read` + `X-Workspace-ID` | Ejecuta sondas I/O profundas (`deep_io_probe`, `latency_ms`) de los 8 componentes centrales. |
-| `GET /metrics` | Bearer `read` (o `JARVIS_METRICS_PUBLIC=true`) | Exportación Prometheus (`jarvis_core_ready`, `jarvis_eventbus_running`, `jarvis_llm_tokens_total`, `jarvis_llm_cost_usd_total` y métricas internas). |
-| `GET /api/v1/system/status` | Bearer `read` + `X-Workspace-ID` | Proveedores del `ModelRouter` (`adapters`), uso por workspace, skills y `mcp_servers` / `mcp_tools`. |
-| `GET` / `POST /api/v1/system/backups` | Bearer `read` / `write` + `X-Workspace-ID` | Lista respaldos verificados y estado del scheduler; `POST` genera respaldo online inmediato con `PRAGMA integrity_check`. |
-| `POST /api/v1/integrations/omnicanal/monitor/{action}` | Bearer `write` + `X-Workspace-ID` | Inicia (`start`) o detiene (`stop`) de forma idempotente `ProactiveOmnichannelMonitor`. |
-| `POST /api/v1/auth/login` | Pública (rate-limited) | Emite `access_token` Bearer validando usuario/contraseña (`scrypt`). |
-
-- **Logs JSON y Redacción de Secretos:** Configurar `JARVIS_LOG_JSON=true`. `EnterpriseLogger` y `SQLiteLogger` redactan `Bearer ...`, claves `AIza...`, `AQ.` y secretos sensibles en texto o `extra`.
+| **Modo y Auth** | `JARVIS_ENV=production`, `JARVIS_INFRA_MODE=real`, `JARVIS_AUTH_ENABLED=true` | Modo fail-closed; prohíbe `DummyLLMClient` y `DeterministicEmbeddingProvider`. |
+| **Secretos** | `JARVIS_SECRET_MASTER_KEY`, `JARVIS_EVENT_SIGNING_KEY`, `JARVIS_WA_BRIDGE_SECRET` | Obligatorios (>= 16 chars). Jamás guardar `.vault_key` dentro de `/app/data`. |
+| **Operadores** | `JARVIS_API_TOKEN`, `JARVIS_ADMIN_USERNAME`, `JARVIS_ADMIN_PASSWORD`, `JARVIS_AUTHORIZED_WORKSPACES` | Contraseña admin >= 12 chars en producción. |
+| **IA Local/Remota** | `OLLAMA_BASE_URL`, `JARVIS_OLLAMA_MODEL`, `JARVIS_OLLAMA_EMBEDDING_MODEL`, `JARVIS_TRUSTED_LOCAL_LLM_HOSTS`, `GEMINI_API_KEY` | En Docker Compose usar `OLLAMA_BASE_URL=http://ollama:11434`. |
+| **Bases SQLite** | `JARVIS_DB_PATH`, `JARVIS_VECTOR_DB_PATH`, `JARVIS_TELEMETRY_DB_PATH`, `JARVIS_RAG_DB_PATH`, `JARVIS_AUTONOMY_DB_PATH`, `JARVIS_SYNC_OUTBOX_DB_PATH` | Todas en `/app/data/` sobre volumen persistente `jarvis_data`. |
+| **WhatsApp & Staging** | `JARVIS_WA_BRIDGE_URL`, `WA_MEDIA_STAGING_DIR`, `JARVIS_WA_OWNER_PHONE`, `JARVIS_WA_WHITELIST` | En Docker Compose: `JARVIS_WA_BRIDGE_URL=http://jarvis-whatsapp-bridge:8090`. |
+| **Voz Local Offline** | `JARVIS_FASTER_WHISPER_MODEL`, `JARVIS_WHISPER_CPP_BIN`, `JARVIS_WHISPER_CPP_MODEL`, `JARVIS_PIPER_BIN`, `JARVIS_PIPER_MODEL` | Sin pesos locales configurados, reporta `BLOCKED` honesto (0 fallback a nube bajo `LOCAL_ONLY`). |
 
 ---
 
-## 4. Variables de Entorno Activas en el Código
-- **Gemini y Ollama:** `GEMINI_API_KEY`, `JARVIS_GEMINI_MODEL`, `JARVIS_GEMINI_EMBEDDING_MODEL`, `OLLAMA_BASE_URL` (también `OLLAMA_HOST` / `JARVIS_OLLAMA_HOST`), `JARVIS_OLLAMA_MODEL`, `JARVIS_OLLAMA_EMBEDDING_MODEL`, `JARVIS_LLM_PROVIDER`, `JARVIS_PRIMARY_PROVIDER`, `JARVIS_LLM_FALLBACK_PROVIDER`, `JARVIS_DOTENV_PATH`.
-- **Seguridad y Almacenamiento:** `JARVIS_AUTH_ENABLED`, `JARVIS_API_TOKEN`, `JARVIS_ADMIN_USERNAME`, `JARVIS_ADMIN_PASSWORD`, `JARVIS_AUTHORIZED_WORKSPACES`, `JARVIS_METRICS_PUBLIC`, `JARVIS_CORS_ORIGINS`, `JARVIS_SECRET_MASTER_KEY`, `JARVIS_OAUTH_VAULT_PATH`, `JARVIS_DB_PATH`, `JARVIS_VECTOR_DB_PATH`, `JARVIS_TELEMETRY_DB_PATH`, `JARVIS_LOG_JSON`, `JARVIS_WATCHDOG_ENABLED`, `JARVIS_WATCHDOG_INTERVAL`.
-- **Autonomía, Respaldos, Skills, MCP y Omnicanal:** `JARVIS_AUTO_BACKUP_ENABLED`, `JARVIS_AUTO_BACKUP_INTERVAL`, `JARVIS_BACKUP_RETENTION`, `JARVIS_PROACTIVE_MONITOR_ENABLED`, `JARVIS_PROACTIVE_MONITOR_INTERVAL`, `JARVIS_SKILLS_DIR`, `JARVIS_MCP_CONFIG`, `JARVIS_MCP_ENABLED`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `JARVIS_WA_BRIDGE_URL`, `JARVIS_WA_OWNER_PHONE`, `JARVIS_WA_WHITELIST`.
+## 3. Endpoints de Salud, Seguridad y Observabilidad (SRE)
+
+| Endpoint | Autenticación / Permiso | Propósito |
+| :--- | :--- | :--- |
+| `GET /healthz` | Pública | Liveness del proceso ASGI. |
+| `GET /readyz` | Pública | Verifica `CoreEngine == READY`, `SystemEventBus` activo y acceso SQLite (`503` si falla). |
+| `GET /v1/intelligence/health` | Pública | Estado del `IntelligenceGateway`, modo offline y guardia `LOCAL_ONLY`. |
+| `GET /api/v1/system/health/deep` | Auth `read` + `X-Workspace-ID` | Sondas I/O profundas (`latency_ms`) de los subsistemas centrales. |
+| `GET /v1/sync/status` | Auth `read` + `X-Workspace-ID` | Estado del endpoint E2EE Sync (`device_id`, pares confiables, outbox pendiente). |
+| `GET /v1/intelligence/voice/status` | Auth `read` + `X-Workspace-ID` | Disponibilidad real (`PASS`/`BLOCKED`) de STT/TTS y bytes en RAM volátil. |
+| `GET /v1/intelligence/tools/traces` | Auth `read` + `X-Workspace-ID` | Trazas sanitizadas de ejecución en `LocalToolSandbox` (`ADR-031`). |
+| `POST /api/v1/auth/login` / `GET /api/v1/auth/session` / `POST /api/v1/auth/logout` | Rate-limited / Cookie `HttpOnly` + `X-CSRF-Token` | Ciclo de vida de sesiones web sin exponer tokens en `localStorage`. |
+| `POST /api/v1/auth/ws-ticket` | Auth `read` + `X-Workspace-ID` | Emite ticket WebSocket efímero single-use (TTL 30 s). |
+| `POST /api/v1/missions/{id}/confirm` | Auth **`approve`** + `X-Workspace-ID` | Aprueba/rechaza el plan **ADR-002** congelado y firmado en servidor. |
+| `GET` / `POST /api/v1/system/backups` | Auth `read` / `write` + `X-Workspace-ID` | Lista respaldos verificados o dispara un respaldo online inmediato. |
+| `GET /metrics` | Auth `read` (o `JARVIS_METRICS_PUBLIC=true`) | Métricas Prometheus (`jarvis_core_ready`, tokens, costes, colas). |
 
 ---
 
-## 5. Procedimiento de Respaldo y Restauración SQLite
+## 4. Procedimiento de Respaldo y Restauración Multi-DB (Sin `WinError 32`)
+
+`BackupManager` respalda atómicamente todas las bases SQLite activas (`jarvis.db`, `vector.db`, `telemetry.db`, `rag_local.db`), `.tombstones.jsonl` y `oauth_vault.json` (excluyendo siempre `JARVIS_SECRET_MASTER_KEY`) en un bundle verificado con `manifest.json` (SHA-256 + `PRAGMA integrity_check`), y restaura en vivo mediante `sqlite3.Connection.backup()` + `PRAGMA wal_checkpoint(TRUNCATE)` evitando bloqueos `WinError 32` en Windows e inodos huérfanos en Linux.
+
+### Vía CLI (base principal)
 ```bash
-# Crear respaldo en caliente (PRAGMA wal_checkpoint(TRUNCATE) + sqlite3.Connection.backup() + integrity_check)
 python -m jarvis backup --db-path data/jarvis.db --out-dir data/backups --max-backups 7
-
-# Verificar integridad de un archivo existente
 python -m jarvis backup --verify data/backups/<archivo>.db
-
-# Restaurar un respaldo verificado (escritura atómica vía archivo temporal + os.replace)
 python -m jarvis backup --restore data/backups/<archivo>.db --db-path data/jarvis.db
 ```
-Para restaurar en producción, detener primero el servicio (`docker compose stop jarvis-api` o detener proceso local), ejecutar `--restore` validando `"integrity_ok": true` y volver a iniciar comprobando `/readyz == 200` y `/api/v1/system/health/deep`.
+
+### Vía Bundle Multi-DB Atómico (todas las DBs + tombstones + vault)
+```bash
+python -c "
+from jarvis.persistence.backup import BackupManager
+bm = BackupManager('data/jarvis.db', backup_dir='data/backups')
+bundle = bm.create_multi_db_bundle(
+    extra_db_paths={
+        'vector': 'data/vector.db',
+        'telemetry': 'data/telemetry.db',
+        'rag': 'data/rag_local.db',
+    },
+    vault_path='data/oauth_vault.json',
+)
+print(bundle)
+"
+```
+
+Para restaurar un bundle verificado (re-aplicando automáticamente los tombstones **ADR-016**):
+```bash
+python -c "
+from jarvis.persistence.backup import BackupManager
+bm = BackupManager('data/jarvis.db', backup_dir='data/backups')
+print(bm.restore_bundle('data/backups/<bundle_dir>'))
+"
+```
+Validar siempre al finalizar que `/readyz` responde `200` y `/api/v1/system/health/deep` devuelve `HEALTHY`.
 
 ---
 
-## 6. Docker Compose (3 Servicios) y Autoarranque en Windows 11
-- **Docker Compose:** `docker compose up --build -d jarvis-api jarvis-web jarvis-whatsapp-bridge` levanta el backend (`8000`, usuario no-root `jarvis`, con `skills/` y `config/` incluidos), la consola web (`3000`) y el puente WhatsApp (`8090`, usuario no-root `node`), conservando datos en los volúmenes `jarvis_data` (`/app/data`) y `whatsapp_auth` (`/app/auth_info_baileys`).
-- **Autoarranque Opcional Windows 11 (sin privilegios de Administrador):**
-  - Instalar acceso directo reversible `JARVIS_IA_AutoStart.lnk` en `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup`:
-    ```powershell
-    powershell -ExecutionPolicy Bypass -File scripts/install_jarvis_autostart.ps1 -WithClapSentinel -NoStartNow
-    ```
-  - Desinstalar (elimina `.lnk` y cualquier `.vbs` heredado):
-    ```powershell
-    powershell -ExecutionPolicy Bypass -File scripts/uninstall_jarvis_autostart.ps1
-    ```
-  - Ambos scripts soportan `-DryRun` para previsualización segura sin modificar archivos.
+## 5. Operación en Docker Compose y Windows 11
+
+```bash
+# Levantar stack completo (3 servicios)
+docker compose up --build -d jarvis-api jarvis-web jarvis-whatsapp-bridge
+
+# Comprobar estado y logs estructurados JSON
+docker compose ps
+docker compose logs -f --tail=100 jarvis-api
+```
+
+Agente nativo Windows 11 y scripts locales endurecidos:
+```powershell
+# Diagnóstico del agente Desktop (DPAPI 64-bit + instancia única + Gateway)
+python -m jarvis_desktop --check --disable-clap
+
+# Inicio local respetando JARVIS_AUTH_ENABLED=true de .env
+powershell -ExecutionPolicy Bypass -File scripts/start_jarvis_local.ps1
+
+# Detención segura (valida ProcessName y CommandLine antes de Stop-Process)
+powershell -ExecutionPolicy Bypass -File scripts/stop_jarvis_stack.ps1
+```
 
 ---
 
-## 7. Respuesta ante Incidentes
-1. **`/readyz` responde `503`:** Revisar logs JSON y validar `/api/v1/system/health/deep`, permisos sobre `/app/data` (usuario `jarvis` en Docker) y ruta SQLite WAL.
-2. **Misión en `AWAITING_CONFIRMATION`:** Aprobar o rechazar desde la consola Next.js, **Centro Omnicanal** (cola Copiloto WhatsApp) o vía `POST /api/v1/missions/{id}/confirm` con `{"approved": true|false}`.
-3. **Saturación (`429`):** Límite por workspace configurado a `10` req / `1.0s` (`RateLimiter`). Ajustar tasa de envío del cliente.
+## 6. Resolución de Incidentes
+
+1. **`jarvis-api` no arranca en `JARVIS_ENV=production`:** verificar que `JARVIS_SECRET_MASTER_KEY` (>= 16 chars, no ubicada dentro de `/app/data`), `JARVIS_AUTH_ENABLED=true` y `JARVIS_API_TOKEN` o `JARVIS_ADMIN_USERNAME`/`JARVIS_ADMIN_PASSWORD` (>= 12 chars) estén definidos en `.env`.
+2. **Error `403 CSRF token missing or invalid` en consola web:** recargar con `F5` (`GET /api/v1/auth/session` refresca `csrf_token`) o volver a iniciar sesión en **Auth & Workspaces**; comprobar que `JARVIS_CORS_ORIGINS` incluya exactamente el origen de la PWA (`http://127.0.0.1:3000`).
+3. **Error `403 Insufficient permissions` al aprobar una misión ADR-002 o purgar RAG ADR-016:** el rol requiere permiso `approve` (roles `ADMIN` o `APPROVER`; el permiso `execute` ya no permite auto-aprobar).
+4. **WebSocket cerrado con `1008`:** nunca enviar `?token=` en query string; usar `POST /api/v1/auth/ws-ticket` (TTL 30 s single-use).
+5. **Puente WhatsApp devuelve `401` o rechaza `send_media`:** verificar que `JARVIS_WA_BRIDGE_SECRET` coincida entre `jarvis-api` y `jarvis-whatsapp-bridge`, y que el archivo adjunto esté físicamente dentro de `WA_MEDIA_STAGING_DIR` sin symlinks, con extensión permitida y tamaño <= 16 MB.
+6. **Lockfile huérfano tras cierre abrupto en Windows 11:** `SingleInstanceGuard` detecta automáticamente PIDs muertos mediante `OpenProcess`/`GetExitCodeProcess` y reclama el lock en el siguiente inicio de `python -m jarvis_desktop`.
+7. **Degradación temporal de almacenamiento SQLite:** `CoreEngine` abre su `CircuitBreaker` de almacenamiento por misión sin bloquear el servidor completo y transiciona a `HALF_OPEN` automáticamente tras el cooldown para auto-recuperarse.

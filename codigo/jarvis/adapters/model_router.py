@@ -11,6 +11,9 @@ from jarvis.resilience.circuit_breaker import CircuitBreaker, CircuitBreakerOpen
 from jarvis.resilience.contracts import CircuitState
 from .base import BaseLLMAdapter
 from .contracts import ChatMessage, LLMRequest, LLMResponse
+import logging
+
+_logger = logging.getLogger(__name__)
 
 
 class _AdapterFailureSignal(RuntimeError):
@@ -267,8 +270,8 @@ class ModelRouter(BaseLLMAdapter):
                 # Registrar fallo en el CircuitBreaker del adaptador
                 try:
                     breaker.execute(lambda err=exc: (_ for _ in ()).throw(err))
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as _exc:  # noqa: BLE001
+                    _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
                 if emitted:
                     comp_tokens = self._estimate_tokens("".join(emitted_chunks))

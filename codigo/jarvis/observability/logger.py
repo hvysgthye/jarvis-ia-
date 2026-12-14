@@ -204,7 +204,7 @@ class SQLiteLogger(EnterpriseLogger):
             self._worker_thread.join(timeout=2.0)
         try:
             atexit.unregister(self._shutdown)
-        except Exception:
+        except (RuntimeError, ValueError):
             pass
 
     def close(self) -> None:

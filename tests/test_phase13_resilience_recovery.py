@@ -113,15 +113,30 @@ def test_circuit_breaker_recovery_half_open_to_closed():
 
 def test_gateway_rate_limiter_http_429():
     """Verifica que el Gateway aplique RateLimiting por workspace devolviendo HTTP 429 al saturarse."""
+    from jarvis.gateway.api import get_container
+    from jarvis.security.contracts import Role, UserIdentity
+
     WorkspaceRegistry.register("ws_rate_limit")
     CodigoWorkspaceRegistry.register("ws_rate_limit")
-    
+
+    container = get_container()
+    session_mgr = container.resolve("SessionManager")
+    tok = session_mgr.create_session(
+        UserIdentity(
+            user_id="p13_rl_user",
+            username="p13_rl_user",
+            role=Role.ADMIN,
+            permissions=["*"],
+            metadata={"workspaces": ["ws_rate_limit"]},
+        )
+    )
+
     # Configurar RateLimiter acotado: 2 llamadas por segundo
     app.state.rate_limiter = RateLimiter(max_calls_per_window=2, window_seconds=1.0)
     client = TestClient(app)
-    
+
     payload = {"intent": "mision 1"}
-    headers = {"X-Workspace-ID": "ws_rate_limit"}
+    headers = {"X-Workspace-ID": "ws_rate_limit", "Authorization": f"Bearer {tok}"}
     
     # Llamadas 1 y 2 deben ser aceptadas (202)
     r1 = client.post("/api/v1/missions", json=payload, headers=headers)

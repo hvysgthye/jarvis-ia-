@@ -19,6 +19,9 @@ import httpx
 from .contracts import DesktopClientConfig, DesktopSSEEvent, GatewayHealthSnapshot
 from .exceptions import DesktopAuthError, DesktopClientError, GatewayUnavailableError
 from .keystore import DesktopKeystore
+import logging
+
+_logger = logging.getLogger(__name__)
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -246,12 +249,12 @@ class DesktopGatewayClient:
                 local_cancel.set()
                 try:
                     resp.close()
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as _exc:  # noqa: BLE001
+                    _logger.debug("Suppressed non-fatal exception: %s", _exc)
                 try:
                     ctx.__exit__(None, None, None)
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as _exc:  # noqa: BLE001
+                    _logger.debug("Suppressed non-fatal exception: %s", _exc)
                 with self._lock:
                     self._active_streams.pop(stream_id, None)
 
@@ -364,8 +367,8 @@ class DesktopGatewayClient:
             handle.cancel_event.set()
             try:
                 handle.response.close()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as _exc:  # noqa: BLE001
+                _logger.debug("Suppressed non-fatal exception: %s", _exc)
         return len(handles)
 
     def close(self) -> None:

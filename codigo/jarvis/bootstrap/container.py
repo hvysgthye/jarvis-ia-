@@ -18,6 +18,9 @@ from .configuration import SystemConfiguration
 from .registry import Scope, ServiceRegistration
 from .providers import SystemProviders
 from jarvis.events import SystemEventBus
+import logging
+
+_logger = logging.getLogger(__name__)
 
 
 class DependencyContainerException(Exception):
@@ -100,8 +103,8 @@ class DependencyContainer:
                 if callable(method):
                     try:
                         method()
-                    except Exception:
-                        pass
+                    except Exception as _exc:
+                        _logger.debug("Suppressed non-fatal exception: %s", _exc)
                     break
 
     @classmethod

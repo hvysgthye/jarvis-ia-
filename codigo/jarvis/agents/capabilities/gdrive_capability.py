@@ -20,6 +20,9 @@ import httpx
 from jarvis.agents.contracts import AgentTaskRequest
 from .base import BaseCapability
 from .contracts import CapabilityResult, CapabilityTrustLevel
+import logging
+
+_logger = logging.getLogger(__name__)
 
 
 class GoogleDriveCapability(BaseCapability):
@@ -97,8 +100,8 @@ class GoogleDriveCapability(BaseCapability):
                 )
                 if tok:
                     return str(tok).strip()
-            except Exception:
-                pass
+            except Exception as _exc:
+                _logger.debug("Suppressed non-fatal exception: %s", _exc)
         env_tok = os.environ.get("GDRIVE_ACCESS_TOKEN") or os.environ.get("GOOGLE_ACCESS_TOKEN")
         if env_tok and env_tok.strip():
             return env_tok.strip()
@@ -123,8 +126,8 @@ class GoogleDriveCapability(BaseCapability):
                     or client_secret
                     or self._secret_vault.get_secret("GOOGLE_CLIENT_SECRET")
                 )
-            except Exception:
-                pass
+            except Exception as _exc:
+                _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
         if refresh_tok and client_id and client_secret:
             with self._make_client(timeout=15.0) as client:
@@ -145,8 +148,8 @@ class GoogleDriveCapability(BaseCapability):
                     try:
                         self._secret_vault.set_secret(f"{scoped_prefix}GDRIVE_ACCESS_TOKEN", access_token)
                         self._secret_vault.set_secret(f"{scoped_prefix}GOOGLE_ACCESS_TOKEN", access_token)
-                    except Exception:
-                        pass
+                    except Exception as _exc:
+                        _logger.debug("Suppressed non-fatal exception: %s", _exc)
                 return access_token
         return None
 

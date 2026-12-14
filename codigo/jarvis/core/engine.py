@@ -133,8 +133,8 @@ class CoreEngine(EventSubscriber):
                     recorded_at=time.time(),
                 )
             )
-        except Exception:
-            pass
+        except Exception as _exc:
+            _core_logger.debug("Suppressed non-fatal exception: %s", _exc)
 
     def _publish_event(self, event_type: str, correlation_id: str, payload: Dict[str, Any] = None, causation_id: Optional[str] = None, workspace_id: str = None, event_id: str = None) -> SystemEvent:
         if not workspace_id:
@@ -501,8 +501,8 @@ class CoreEngine(EventSubscriber):
                     payload={"code": "INVALID_EVENT_PAYLOAD", "message": str(e)[:300]},
                     workspace_id=request.workspace_id,
                 )
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as _exc:  # noqa: BLE001
+                _core_logger.debug("Suppressed non-fatal exception: %s", _exc)
             return CoreResponse(
                 request_id=req_id,
                 status=CoreStatus.ERROR,
@@ -925,8 +925,8 @@ class CoreEngine(EventSubscriber):
                         },
                         workspace_id=workspace_id,
                     )
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as _exc:  # noqa: BLE001
+                    _core_logger.debug("Suppressed non-fatal exception: %s", _exc)
                 continue
             except Exception as rec_exc:  # noqa: BLE001
                 err_text = str(rec_exc)
@@ -943,8 +943,8 @@ class CoreEngine(EventSubscriber):
                         workspace_id=workspace_id,
                         event_id=f"MF_{corr_id}_{uuid.uuid4().hex}",
                     )
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as _exc:  # noqa: BLE001
+                    _core_logger.debug("Suppressed non-fatal exception: %s", _exc)
                 recovered_results.append({
                     "mission_id": corr_id,
                     "status": "FAILED",

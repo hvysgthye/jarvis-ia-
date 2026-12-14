@@ -36,6 +36,9 @@ from .contracts import (
 )
 from .exceptions import VoicePrivacyViolationError, VoiceUnavailableError
 from .providers import LocalSTTProvider, LocalTTSProvider, LoopbackPCMTestingVoiceProvider
+import logging
+
+_logger = logging.getLogger(__name__)
 
 _CLAUSE_SPLIT_RE = re.compile(r"([.!?;:\n]+(?:\s+|$))")
 _VALID_SCOPES = frozenset({"LOCAL_ONLY", "PRIVATE", "WORKSPACE"})
@@ -334,8 +337,8 @@ class LocalVoicePipeline:
                 if callable(close_fn):
                     try:
                         close_fn()
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as _exc:  # noqa: BLE001
+                        _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
         if cancelled > 0:
             self._set_state(VoicePipelineState.INTERRUPTED)
@@ -597,8 +600,8 @@ class LocalVoicePipeline:
                 if callable(close_fn):
                     try:
                         close_fn()
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as _exc:  # noqa: BLE001
+                        _logger.debug("Suppressed non-fatal exception: %s", _exc)
             self._ring_buffer.wipe()
             with self._lock:
                 self._active_cancels.pop(turn_id, None)

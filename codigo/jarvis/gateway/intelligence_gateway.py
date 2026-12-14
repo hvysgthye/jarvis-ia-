@@ -44,6 +44,9 @@ from jarvis.rag import (
     SourceVerificationResult,
     frame_untrusted_chunk,
 )
+import logging
+
+_logger = logging.getLogger(__name__)
 
 _RAG_SOURCE_REF_RE = re.compile(
     r"rag:sha256:[0-9a-f]{16}:[0-9a-f]{16}(?::P[1-9][0-9]*-[1-9][0-9]*)?:L[1-9][0-9]*-[1-9][0-9]*"
@@ -922,8 +925,8 @@ class IntelligenceGateway:
                 if callable(close_fn):
                     try:
                         close_fn()
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as _exc:  # noqa: BLE001
+                        _logger.debug("Suppressed non-fatal exception: %s", _exc)
                 done_event.set()
 
         producer_thread = threading.Thread(
@@ -1062,5 +1065,5 @@ class IntelligenceGateway:
                 if callable(close_fn):
                     try:
                         close_fn()
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as _exc:  # noqa: BLE001
+                        _logger.debug("Suppressed non-fatal exception: %s", _exc)

@@ -21,6 +21,9 @@ from jarvis.adapters.contracts import LLMRequest
 from jarvis.agents.contracts import AgentTaskRequest
 from .base import BaseCapability
 from .contracts import CapabilityResult, CapabilityTrustLevel
+import logging
+
+_logger = logging.getLogger(__name__)
 
 
 class GmailCapability(BaseCapability):
@@ -95,8 +98,8 @@ class GmailCapability(BaseCapability):
                 )
                 if tok:
                     return str(tok).strip()
-            except Exception:
-                pass
+            except Exception as _exc:
+                _logger.debug("Suppressed non-fatal exception: %s", _exc)
         env_tok = os.environ.get("GMAIL_ACCESS_TOKEN") or os.environ.get("GOOGLE_ACCESS_TOKEN")
         if env_tok and env_tok.strip():
             return env_tok.strip()
@@ -121,8 +124,8 @@ class GmailCapability(BaseCapability):
                     or client_secret
                     or self._secret_vault.get_secret("GOOGLE_CLIENT_SECRET")
                 )
-            except Exception:
-                pass
+            except Exception as _exc:
+                _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
         if refresh_tok and client_id and client_secret:
             with self._make_client(timeout=15.0) as client:
@@ -143,8 +146,8 @@ class GmailCapability(BaseCapability):
                     try:
                         self._secret_vault.set_secret(f"{scoped_prefix}GMAIL_ACCESS_TOKEN", access_token)
                         self._secret_vault.set_secret(f"{scoped_prefix}GOOGLE_ACCESS_TOKEN", access_token)
-                    except Exception:
-                        pass
+                    except Exception as _exc:
+                        _logger.debug("Suppressed non-fatal exception: %s", _exc)
                 return access_token
         return None
 
@@ -263,8 +266,8 @@ class GmailCapability(BaseCapability):
                 )
                 if getattr(llm_res, "success", False) and (llm_res.text_output or "").strip():
                     return llm_res.text_output.strip()
-            except Exception:
-                pass
+            except Exception as _exc:
+                _logger.debug("Suppressed non-fatal exception: %s", _exc)
         return deterministic_summary
 
     def _execute_with_client(self, action: str, params: Dict[str, Any]) -> CapabilityResult:
@@ -450,8 +453,8 @@ class GmailCapability(BaseCapability):
                             "labelIds": detail.get("labelIds") or msg.get("labelIds") or [],
                         })
                         continue
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _logger.debug("Suppressed non-fatal exception: %s", _exc)
             enriched.append(msg)
         return enriched
 

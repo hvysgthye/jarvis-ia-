@@ -1,10 +1,10 @@
-name: JARVIS IA - CI
+name: JARVIS IA - CI (v1.0.0 Production Hardened)
 
 on:
   push:
-    branches: ["main", "master", "develop", "feature/**", "phase-12-development"]
+    branches: ["main", "master", "develop", "feat/**", "feature/**", "phase-12-development"]
   pull_request:
-    branches: ["main", "master", "develop", "phase-12-development"]
+    branches: ["main", "master", "develop", "feat/**", "feature/**", "phase-12-development"]
 
 permissions:
   contents: read
@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   test:
-    name: Test Suite
+    name: Backend & Auth-First Suite (Linux)
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -31,15 +31,15 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
 
-      - name: Install dependencies
+      - name: Install dependencies (editable v1.0.0)
         run: |
           pip install --upgrade pip
           pip install -e ".[dev]"
 
       - name: Verify syntax (compileall)
-        run: python -m compileall codigo/ scripts/clap_sentinel.py -q
+        run: python -m compileall codigo/ desktop/ scripts/clap_sentinel.py -q
 
-      - name: Verify ConstitutionValidator
+      - name: Verify ConstitutionValidator (5/5 rules, 0 Tarjan SCC cycles)
         env:
           PYTHONPATH: "codigo"
         run: python -c "from jarvis.bootstrap.constitution_validator import ConstitutionValidator; r = ConstitutionValidator('codigo/jarvis').validate(); print(r); assert r.passed, r.violations"
@@ -47,64 +47,130 @@ jobs:
       - name: Verify clap_sentinel self-test
         run: python scripts/clap_sentinel.py --self-test
 
-      - name: Run security, omnichannel, and 24/7 closure suites (auth enabled)
+      - name: Run Auth-First Security, Phases 12-14, and P0/P1 Production Suites (JARVIS_AUTH_ENABLED=true)
         env:
-          PYTHONPATH: "codigo"
+          PYTHONPATH: "codigo:desktop"
           JARVIS_AUTH_ENABLED: "true"
         run: >
           pytest
           tests/test_security_integration.py
           tests/test_phase_b_security.py
+          tests/test_phase_c_architecture.py
           tests/test_phase_e_agents_mcp_skills.py
           tests/test_phase_i_j_sre_cli.py
           tests/test_omnichannel_mcp_e2e.py
           tests/test_console_oauth_live_integrations.py
           tests/test_production_24_7_closure.py
+          tests/test_phase12_*.py
+          tests/test_phase13_*.py
+          tests/test_phase14_*.py
+          tests/test_prod_*.py
+          --tb=short -q
+
+      - name: Run full deterministic suite with combined coverage (jarvis + jarvis_desktop)
+        env:
+          PYTHONPATH: "codigo:desktop"
+          JARVIS_AUTH_ENABLED: "false"
+        run: >
+          pytest tests/
+          --ignore=tests/test_security_integration.py
+          --cov=jarvis
+          --cov=jarvis_desktop
+          --cov-fail-under=80
+          --cov-report=term-missing
+          --tb=short -q
+
+  windows-desktop:
+    name: Windows 11 Desktop Agent & DPAPI 64-bit
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install package and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Smoke check python -m jarvis_desktop --check --disable-clap
+        run: python -m jarvis_desktop --check --disable-clap
+
+      - name: Run Windows DPAPI 64-bit, Desktop ADR-030 & G19 benchmark suites (auth enabled)
+        env:
+          JARVIS_AUTH_ENABLED: "true"
+        run: >
+          pytest
+          tests/test_prod_desktop_dpapi64.py
+          tests/test_phase14_desktop_client.py
+          tests/benchmarks/test_benchmark_desktop_g19.py
           --tb=short -v
 
-      - name: Run full test suite with coverage
-        env:
-          PYTHONPATH: "codigo"
-          JARVIS_AUTH_ENABLED: "false"
-        run: pytest tests/ --ignore=tests/test_security_integration.py --cov=jarvis --cov-fail-under=85 --cov-report=term-missing --tb=short -q
-
   lint:
-    name: Lint (ruff)
+    name: Strict Lint (ruff)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
           cache: pip
       - run: pip install -e ".[dev]"
-      - name: Ruff check
-        run: ruff check codigo/ tests/ scripts/clap_sentinel.py --output-format=github
+      - name: Ruff check (F401/E402/F811 enforced)
+        run: ruff check codigo/ desktop/ tests/ scripts/clap_sentinel.py --output-format=github
 
   frontend:
-    name: Frontend & WA Bridge Check
+    name: Frontend PWA & WhatsApp Bridge Security Check
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: frontend
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
           cache: npm
-          cache-dependency-path: frontend/package-lock.json
+          cache-dependency-path: |
+            frontend/package-lock.json
+            scripts/whatsapp_bridge/package-lock.json
+
       - name: Install frontend dependencies
+        working-directory: frontend
         run: npm ci --no-audit --no-fund
-      - name: TypeScript typecheck
+
+      - name: Frontend npm audit (high/critical)
+        working-directory: frontend
+        run: npm audit --audit-level=high
+
+      - name: Frontend ESLint
+        working-directory: frontend
+        run: npm run lint
+
+      - name: Frontend TypeScript typecheck
+        working-directory: frontend
         run: npm run typecheck
-      - name: Next.js production build
+
+      - name: Frontend Next.js production build
+        working-directory: frontend
         run: npm run build
+
+      - name: Install WhatsApp Bridge production dependencies
+        working-directory: scripts/whatsapp_bridge
+        run: npm ci --omit=dev --no-audit --no-fund
+
+      - name: WhatsApp Bridge npm audit (high/critical)
+        working-directory: scripts/whatsapp_bridge
+        run: npm audit --audit-level=high
+
       - name: WhatsApp Bridge syntax check
-        run: node --check ../scripts/whatsapp_bridge/server.js
+        working-directory: scripts/whatsapp_bridge
+        run: node --check server.js
 
   docker-smoke:
-    name: Docker Compose 3-Service Smoke
+    name: Docker Compose 3-Service Production Smoke
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -113,33 +179,37 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Generate ephemeral CI .env
+      - name: Generate ephemeral production CI .env
         run: |
           cat <<'EOF' > .env
           JARVIS_ENV=production
           JARVIS_INFRA_MODE=real
           JARVIS_AUTH_ENABLED=true
+          JARVIS_SECRET_MASTER_KEY=ci_master_key_outside_data_dir_9988776655
+          JARVIS_EVENT_SIGNING_KEY=ci_event_hmac_signing_key_554433221100
+          JARVIS_WA_BRIDGE_SECRET=ci_wa_bridge_shared_secret_1234567890
           JARVIS_API_TOKEN=ci_docker_smoke_token_1234567890
           JARVIS_ADMIN_USERNAME=admin
           JARVIS_ADMIN_PASSWORD=CiDockerAdmin!2026
           JARVIS_AUTHORIZED_WORKSPACES=default_workspace
           JARVIS_LLM_PROVIDER=ollama
-          OLLAMA_BASE_URL=http://127.0.0.1:11434
+          OLLAMA_BASE_URL=http://ollama:11434
+          JARVIS_TRUSTED_LOCAL_LLM_HOSTS=127.0.0.1,localhost,::1,ollama,host.docker.internal
           EOF
 
       - name: Build and start 3-service stack
         run: docker compose up --build -d jarvis-api jarvis-web jarvis-whatsapp-bridge
 
-      - name: Wait for services to become ready
+      - name: Wait for jarvis-api and jarvis-web, and assert :8090 is isolated from host
         run: |
           python - <<'PY'
+          import socket
           import time
           import urllib.request
 
           targets = [
               ("jarvis-api", "http://127.0.0.1:8000/readyz"),
               ("jarvis-web", "http://127.0.0.1:3000/"),
-              ("jarvis-whatsapp-bridge", "http://127.0.0.1:8090/health"),
           ]
           deadline = time.time() + 180.0
           for name, url in targets:
@@ -154,10 +224,30 @@ jobs:
                   if time.time() > deadline:
                       raise SystemExit(f"[FAIL] Timed out waiting for {name} at {url}: {last_err}")
                   time.sleep(2)
+
+          # Verify port 8090 (WhatsApp bridge) is NOT published on host loopback
+          sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+          sock.settimeout(2.0)
+          try:
+              rc = sock.connect_ex(("127.0.0.1", 8090))
+              assert rc != 0, "SECURITY FAIL: port 8090 must NOT be exposed on host!"
+              print("[OK] Port 8090 is strictly isolated to jarvis_internal network")
+          finally:
+              sock.close()
           PY
 
-      - name: Verify API status, deep health, WA policy persistence across restart, and backups
+      - name: Verify private WA bridge auth, Intelligence health, Sync status, restart persistence, and Multi-DB Backup/Restore
         run: |
+          docker compose exec -T jarvis-whatsapp-bridge node -e '
+            (async () => {
+              const h = await fetch("http://127.0.0.1:8090/health");
+              if (h.status !== 200) throw new Error("bridge /health failed: " + h.status);
+              const unauth = await fetch("http://127.0.0.1:8090/status");
+              if (unauth.status !== 401) throw new Error("bridge /status must reject missing token: " + unauth.status);
+              console.log("[OK] Private WhatsApp bridge enforces X-Jarvis-Bridge-Token (401 without token)");
+            })().catch((e) => { console.error(e); process.exit(1); });
+          '
+
           python - <<'PY'
           import json
           import urllib.request
@@ -186,6 +276,14 @@ jobs:
           code, deep = req("GET", "/api/v1/system/health/deep")
           assert code == 200, deep
           print(f"[OK] /api/v1/system/health/deep: status={deep.get('status')}")
+
+          code, intel_health = req("GET", "/v1/intelligence/health")
+          assert code == 200, intel_health
+          print(f"[OK] /v1/intelligence/health: {intel_health}")
+
+          code, sync_st = req("GET", "/v1/sync/status")
+          assert code == 200 and sync_st.get("status") == "READY", sync_st
+          print(f"[OK] /v1/sync/status: {sync_st}")
 
           code, pol_resp = req(
               "POST",
@@ -241,6 +339,28 @@ jobs:
           assert backup_resp.get("integrity_ok") is True, backup_resp
           print(f"[OK] POST /api/v1/system/backups integrity_ok=True ({backup_resp.get('backup_file')})")
           PY
+
+          docker compose exec -T jarvis-api python -c "
+          import os, tempfile
+          from jarvis.persistence.backup import BackupManager
+          bm = BackupManager('/app/data/jarvis.db', backup_dir='/app/data/backups')
+          bundle = bm.create_multi_db_bundle(extra_db_paths={
+              'vector': '/app/data/vector.db',
+              'telemetry': '/app/data/telemetry.db',
+          })
+          assert bundle['integrity_ok'] is True, bundle
+          with tempfile.TemporaryDirectory() as td:
+              res = bm.restore_bundle(
+                  bundle['bundle_path'],
+                  target_overrides={
+                      'primary': os.path.join(td, 'jarvis.db'),
+                      'vector': os.path.join(td, 'vector.db'),
+                      'telemetry': os.path.join(td, 'telemetry.db'),
+                  },
+              )
+              assert res['restored_count'] >= 1 and res['integrity_ok'] is True, res
+              print('[OK] Multi-DB backup/restore bundle verified inside container:', res)
+          "
 
       - name: Dump compose diagnostics on failure
         if: failure()

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jarvis-ia"
-version = "0.1.0"
-description = "JARVIS IA - Cognitive Autonomous System"
+version = "1.0.0"
+description = "JARVIS IA - Cognitive Autonomous System (Production Hardened v1.0.0)"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.116.1,<0.120.0",
@@ -19,6 +19,7 @@ dependencies = [
 
 [project.scripts]
 jarvis = "jarvis.__main__:main"
+jarvis-desktop = "jarvis_desktop.__main__:main"
 
 [project.optional-dependencies]
 dev = [
@@ -27,9 +28,13 @@ dev = [
     "ruff==0.6.9"
 ]
 
+[tool.setuptools.package-dir]
+jarvis = "codigo/jarvis"
+jarvis_desktop = "desktop/jarvis_desktop"
+
 [tool.setuptools.packages.find]
-where = ["codigo"]
-include = ["jarvis*"]
+where = ["codigo", "desktop"]
+include = ["jarvis*", "jarvis_desktop*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -46,7 +51,7 @@ select = ["E", "F", "W"]
 ignore = ["E501", "W291", "W292", "W293"]
 
 [tool.coverage.run]
-source = ["jarvis"]
+source = ["jarvis", "jarvis_desktop"]
 omit = ["tests/*", "*/__pycache__/*"]
 
 [tool.coverage.report]

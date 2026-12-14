@@ -15,6 +15,9 @@ import time
 from typing import Callable, Dict, Optional
 from .contracts import ComponentHealth, HealthStatus
 from .health import HealthCheckable
+import logging
+
+_logger = logging.getLogger(__name__)
 
 
 class SystemSupervisor:
@@ -86,8 +89,8 @@ class SystemSupervisor:
                     if health.status == HealthStatus.UNHEALTHY and on_unhealthy is not None:
                         try:
                             on_unhealthy(cid, health)
-                        except Exception:  # noqa: BLE001
-                            pass
+                        except Exception as _exc:  # noqa: BLE001
+                            _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
         self._watchdog_thread = threading.Thread(
             target=_loop,

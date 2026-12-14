@@ -13,6 +13,9 @@ import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from jarvis.agents.contracts import AgentTaskRequest, ExecutionContext
+import logging
+
+_logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -102,8 +105,8 @@ class ProactiveOmnichannelMonitor:
                 event_tag=tag,
                 event_msg=text[:180],
             )
-        except Exception:
-            pass
+        except Exception as _exc:
+            _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
     def run_cycle(
         self,

@@ -8,6 +8,20 @@ from jarvis.gateway.api import app, get_container
 from jarvis.bootstrap.container import DependencyContainer
 
 from jarvis.events.workspace_registry import WorkspaceRegistry
+from jarvis.security.contracts import Role, UserIdentity
+
+
+def _auth_header_for(container, workspaces):
+    session_mgr = container.resolve("SessionManager")
+    identity = UserIdentity(
+        user_id="p13_gw_user",
+        username="p13_gw_user",
+        role=Role.ADMIN,
+        permissions=["*"],
+        metadata={"workspaces": list(workspaces)},
+    )
+    tok = session_mgr.create_session(identity)
+    return {"Authorization": f"Bearer {tok}"}
 
 # Sobrescribimos el container para que use base de datos en memoria para tests
 @pytest.fixture
@@ -31,7 +45,10 @@ def container():
 @pytest.fixture
 def client(container):
     app.dependency_overrides[get_container] = lambda: container
-    with TestClient(app) as c:
+    auth_hdr = _auth_header_for(
+        container, ["ws_test_b", "ws_test_status", "ws_1", "ws_2", "ws_idemp"]
+    )
+    with TestClient(app, headers=auth_hdr) as c:
         yield c
     app.dependency_overrides.clear()
     bus = container.resolve("SystemEventBus")

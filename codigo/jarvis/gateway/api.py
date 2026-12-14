@@ -1036,8 +1036,8 @@ async def websocket_mission_stream(
         _logger.warning("WebSocket stream error for mission %s: %s", mission_id, _exc)
         try:
             await websocket.close(code=status.WS_1011_INTERNAL_ERROR)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as _exc:  # noqa: BLE001
+            _logger.debug("Suppressed non-fatal exception: %s", _exc)
     finally:
         # 6. Desuscripción limpia garantizada en todo camino de terminación
         bus.unsubscribe("*", subscriber)
@@ -1111,7 +1111,8 @@ async def health_readiness(container: Any = Depends(get_container)):
         store = container.resolve("EventStore")
         await anyio.to_thread.run_sync(store.check_correlation_exists, "__healthcheck__")
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=503, detail=f"Dependency unavailable: {exc}")
+        _logger.warning("Readiness dependency check failed: %s", exc)
+        raise HTTPException(status_code=503, detail="Dependency unavailable")
 
     bus_running = bool(getattr(bus, "is_running", False))
     core_ready = getattr(core, "state", None) == CoreState.READY
@@ -1146,8 +1147,8 @@ def prometheus_metrics(
             exported = exporter().strip()
             if exported:
                 sections.append(exported)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as _exc:  # noqa: BLE001
+        _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
     core_ready = 0.0
     bus_running = 0.0
@@ -1155,14 +1156,14 @@ def prometheus_metrics(
         core = container.resolve("CoreEngine")
         if getattr(core, "state", None) == CoreState.READY:
             core_ready = 1.0
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as _exc:  # noqa: BLE001
+        _logger.debug("Suppressed non-fatal exception: %s", _exc)
     try:
         bus = container.resolve("SystemEventBus")
         if getattr(bus, "is_running", False):
             bus_running = 1.0
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as _exc:  # noqa: BLE001
+        _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
     sections.append("# TYPE jarvis_core_ready gauge")
     sections.append(f"jarvis_core_ready {core_ready}")
@@ -1182,8 +1183,8 @@ def prometheus_metrics(
                 cost = float(stats.get("estimated_cost_usd", 0.0)) if isinstance(stats, Mapping) else 0.0
                 sections.append(f'jarvis_llm_tokens_total{{workspace="{ws_safe}"}} {tokens}')
                 sections.append(f'jarvis_llm_cost_usd_total{{workspace="{ws_safe}"}} {cost}')
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as _exc:  # noqa: BLE001
+        _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
     return PlainTextResponse(content="\n".join(sections) + "\n", media_type="text/plain; version=0.0.4")
 
@@ -1298,13 +1299,13 @@ def get_system_status(
     try:
         core = container.resolve("CoreEngine")
         core_state = getattr(getattr(core, "state", None), "name", "UNKNOWN")
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as _exc:  # noqa: BLE001
+        _logger.debug("Suppressed non-fatal exception: %s", _exc)
     try:
         bus = container.resolve("SystemEventBus")
         bus_running = bool(getattr(bus, "is_running", False))
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as _exc:  # noqa: BLE001
+        _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
     llm_info: dict = {"router_active": False, "providers": [], "workspace_usage": {}}
     try:
@@ -1342,8 +1343,8 @@ def get_system_status(
             "providers": providers,
             "workspace_usage": ws_usage,
         }
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as _exc:  # noqa: BLE001
+        _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
     skills_list: list = []
     try:
@@ -1356,8 +1357,8 @@ def get_system_status(
             loaded_map = getattr(loader, "_skills", None) or getattr(loader, "skills", None)
             if isinstance(loaded_map, Mapping):
                 skills_list = [str(k) for k in loaded_map.keys()]
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as _exc:  # noqa: BLE001
+        _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
     mcp_servers: list = []
     mcp_tools: list = []
@@ -1373,8 +1374,8 @@ def get_system_status(
                     mcp_tools.append(f"{tool.server_name}:{tool.name}")
                 else:
                     mcp_tools.append(str(tool))
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as _exc:  # noqa: BLE001
+        _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
     capabilities_list: list = []
     try:
@@ -1383,8 +1384,8 @@ def get_system_status(
         list_caps = getattr(cap_reg, "list_capabilities", None)
         if callable(list_caps):
             capabilities_list = sorted(str(c) for c in list_caps())
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as _exc:  # noqa: BLE001
+        _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
     omnichannel_info: dict = {
         "whatsapp_configured": False,
@@ -1402,8 +1403,8 @@ def get_system_status(
             "pending_count": len(pending_items),
             "copilot_default": bool(getattr(pol, "copilot_default", True)),
         }
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as _exc:  # noqa: BLE001
+        _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
     return {
         "status": "ready" if (core_state == "READY" and bus_running) else "degraded",
@@ -1812,8 +1813,8 @@ def get_whatsapp_status(
     try:
         monitor = container.resolve("ProactiveOmnichannelMonitor")
         proactive_status = _to_json_safe(monitor.get_status() or {})
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as _exc:  # noqa: BLE001
+        _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
     bridge_url = os.environ.get("JARVIS_WA_BRIDGE_URL", "http://127.0.0.1:8090").rstrip("/")
     bridge_health: Optional[dict] = None
@@ -1980,7 +1981,8 @@ def control_whatsapp_bridge(
     try:
         resp = httpx.post(f"{bridge_url}/{clean_action}", json={}, headers=bridge_headers, timeout=5.0)
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"WhatsApp bridge unreachable: {exc}")
+        _logger.warning("WhatsApp bridge control failed for action '%s': %s", clean_action, exc)
+        raise HTTPException(status_code=502, detail="WhatsApp bridge unreachable")
 
     if resp.status_code >= 400:
         raise HTTPException(status_code=502, detail=f"WhatsApp bridge error ({resp.status_code})")
@@ -2176,8 +2178,8 @@ def get_skills_catalog(
                     "target": f"skill:{name}",
                 }
             )
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as _exc:  # noqa: BLE001
+        _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
     mcp_servers: list = []
     mcp_tools: list = []
@@ -2202,8 +2204,8 @@ def get_skills_catalog(
                         "target": f"mcp:{srv_name}:{tool_name}" if srv_name else tool_name,
                     }
                 )
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as _exc:  # noqa: BLE001
+        _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
     capabilities_list: list = []
     try:
@@ -2212,8 +2214,8 @@ def get_skills_catalog(
         list_caps = getattr(cap_reg, "list_capabilities", None)
         if callable(list_caps):
             capabilities_list = sorted(str(c) for c in list_caps())
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as _exc:  # noqa: BLE001
+        _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
     return {
         "workspace_id": ws_id,
@@ -2885,8 +2887,9 @@ def intelligence_chat(
         ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        _logger.error("Intelligence chat failed: %s", exc)
+        raise HTTPException(status_code=502, detail="Intelligence provider error") from exc
 
     return {
         "request_id": resp.request_id,
@@ -2959,8 +2962,9 @@ async def intelligence_chat_stream(
         ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        _logger.error("Intelligence chat failed: %s", exc)
+        raise HTTPException(status_code=502, detail="Intelligence provider error") from exc
 
     _sentinel = object()
 
@@ -2976,8 +2980,8 @@ async def intelligence_chat_stream(
         if callable(close_fn):
             try:
                 close_fn()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as _exc:  # noqa: BLE001
+                _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
     async def _sse_generator():
         try:
@@ -3055,6 +3059,41 @@ def _authorize_sync_scope(
     if endpoint.workspace_id != ws_id:
         raise HTTPException(status_code=403, detail="Cross-workspace sync access denied")
     return ws_id, resolved_uid, endpoint
+
+
+@app.get("/v1/sync/status")
+def sync_status(
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Consulta el estado operativo del endpoint E2EE Sync sin exponer claves privadas (ADR-025)."""
+    ws_id, uid, endpoint = _authorize_sync_scope(
+        x_workspace_id=x_workspace_id,
+        x_user_id=x_user_id,
+        authorization=authorization,
+        permission="read",
+        container=container,
+    )
+    km = endpoint.key_manager
+    trusted_count = len(getattr(km, "_trusted_peers", {}) or {})
+    revoked_count = len(getattr(km, "_revoked_devices", set()) or set())
+    pending_outbox = 0
+    if hasattr(endpoint, "outbox_store") and endpoint.outbox_store is not None:
+        try:
+            pending_outbox = len(endpoint.outbox_store.list_pending())
+        except Exception as _exc:  # noqa: BLE001
+            _logger.debug("Unable to read sync outbox count: %s", _exc)
+    return {
+        "status": "READY",
+        "workspace_id": ws_id,
+        "user_id": uid,
+        "device_id": getattr(km, "device_id", ""),
+        "trusted_peers_count": trusted_count,
+        "revoked_devices_count": revoked_count,
+        "pending_outbox_count": pending_outbox,
+    }
 
 
 @app.post("/v1/sync/pair/challenge")

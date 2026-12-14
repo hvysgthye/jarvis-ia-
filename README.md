@@ -1,106 +1,107 @@
-# JARVIS IA — Cognitive Autonomous System
+# JARVIS IA — Cognitive Autonomous System (`v1.0.0`)
 
-Plataforma cognitiva autónoma multi-tenant *event-driven* con arquitectura hexagonal en DAG estricto (validación AST de invariantes y ciclos), soporte exclusivo de IA para **Google Gemini API** y **Ollama local** con failover (`ModelRouter` + `CircuitBreaker`), confirmación humana **ADR-002**, **Skills declarativas (`SKILL.md`)**, **cliente MCP**, memoria híbrida **FTS5 BM25 + Vector RRF (ARB-19)**, CLI y consola web separada en **Next.js / React TypeScript**.
-
----
-
-## Estado y Alcance Verificado
-
-- **Estado:** **Fase 11 — Cierre de Producción 24/7 (8 Compuertas Certificadas Localmente)** — Ver detalle histórico por dimensión en [AUDITORIA_FORENSE_JARVIS_IA.md](file:///C:/Users/susig/.gemini/antigravity/worktrees/JARVIS%20IA/jarvis_forensic_audit/AUDITORIA_FORENSE_JARVIS_IA.md#L1145-L1200) y **Anexo 20** al final del mismo documento.
-- **Verificado localmente post-edición:**
-  - **Suite completa + cobertura (`JARVIS_AUTH_ENABLED=false`):** **`439 passed in 106.22s`**, **`85.72%`** cobertura sobre **`11,145`** sentencias (umbral `>= 85%`, `0` fallos).
-  - **Seguridad fail-closed, OAuth2, Omnicanal y Cierre 24/7 (`JARVIS_AUTH_ENABLED=true`, 7 suites):** **`59 passed in 21.02s`** (incluyendo persistencia SQLite WAL de política WhatsApp, cola Copiloto, bóveda OAuth, sesiones de `/api/v1/auth/login` tras rotación de `JARVIS_API_TOKEN`, respaldos/restauración y RBAC `401/403/200`).
-  - **Arquitectura AST & DAG (`test_constitution_validator.py` + `test_phase_c_architecture.py`):** **`10 passed in 6.65s`** (`5/5` invariantes, `0` ciclos DAG).
-  - **Lint, Sintaxis y Centinela:** `python -m compileall -q codigo tests scripts/clap_sentinel.py` (`exit 0`), `python -m ruff check codigo/ tests/ scripts/clap_sentinel.py` (**`All checks passed!`**), `python scripts/clap_sentinel.py --self-test` (`[SELF-TEST PASS]`), `ROOT_DB_COUNT=0`.
-  - **Frontend Dual (`Mission Control` <-> `Stark HUD`) y Prueba en Vivo:** `tsc --noEmit` (`0` errores) + `next build` standalone (`Route /: 21.3 kB`, `First Load JS: 108 kB`, `.next/standalone/server.js = True`), verificado en navegador vivo (`http://127.0.0.1:3000`) con `Monitor 24/7`, `Salud I/O: HEALTHY` (8 sondas), `Auto-Backup: ACTIVO`, respaldo SQLite (`OK`) y persistencia verificada tras reinicio de `jarvis-api`.
-- **Docker y CI/CD:** Stack de 3 servicios en [docker-compose.yml](file:///C:/Users/susig/.gemini/antigravity/worktrees/JARVIS%20IA/jarvis_forensic_audit/docker-compose.yml) (`jarvis-api`, `jarvis-web`, `jarvis-whatsapp-bridge` + perfil opcional `local-llm` Ollama) y pipeline [ci.yml](file:///C:/Users/susig/.gemini/antigravity/worktrees/JARVIS%20IA/jarvis_forensic_audit/.github/workflows/ci.yml) (`test`, `lint`, `frontend`, `docker-smoke`). `docker` no está instalado localmente en este host Windows, por lo que la construcción y prueba E2E de los 3 contenedores se valida en el job `docker-smoke` de GitHub Actions.
+Plataforma cognitiva autónoma multi-tenant *event-driven* con arquitectura hexagonal en DAG estricto (`ConstitutionValidator`: 5/5 invariantes, 0 ciclos Tarjan SCC), enrutamiento híbrido **Ollama local + Google Gemini API** (`ModelRouter` + `CircuitBreaker`), confirmación humana **ADR-002** no eludible con planes firmados en servidor, sandbox de ejecución gobernada, memoria híbrida **FTS5 BM25 + Vector float32**, sincronización **E2EE**, voz local 100 % en RAM, consola web **Next.js 16.5.1 PWA** y agente nativo ligero **Windows 11 System Tray**.
 
 ---
 
-## Instalación y Configuración
+## Arquitectura Soberana `v1.0.0`
+
+| Componente | Tecnología y Rol | Superficie de Red / Seguridad |
+| :--- | :--- | :--- |
+| **`jarvis-api`** | FastAPI + Uvicorn (`RuntimeEngine` + DI unificado) | Puerto `8000`, `JARVIS_AUTH_ENABLED=true` fail-closed, Cookies `HttpOnly; SameSite=Strict` + `X-CSRF-Token`, WS tickets single-use (TTL 30 s, sin `?token=`), RBAC separado (`read`/`write`/`execute`/`approve`/`audit`). |
+| **`jarvis-web`** | Next.js `16.5.1` App Router PWA (`frontend/`) | Puerto `3000`, `manifest.webmanifest`, cabeceras CSP/`X-Frame-Options: DENY`, 0 CVEs en `npm audit --audit-level=high`, paneles reales RAG (`ADR-029`), Trazas (`ADR-031`), Voz (`ADR-028`) y Aprobaciones (`ADR-002`). |
+| **`jarvis-whatsapp-bridge`** | Node.js 20 + Baileys (`scripts/whatsapp_bridge/`) | Red privada interna **`jarvis_internal`** (`expose: ["8090"]`, sin puerto público en host), `X-Jarvis-Bridge-Token` (`timingSafeEqual`), webhooks firmados HMAC-SHA256 con ventana anti-replay de 300 s y staging anti-LFI `WA_MEDIA_STAGING_DIR`. |
+| **`jarvis_desktop`** | Agente nativo ligero Windows 11 (`desktop/`) | `python -m jarvis_desktop` / `jarvis-desktop` (~15 MB RAM), `Shell_NotifyIconW` System Tray, `RegisterHotKey` (`Ctrl+Alt+J` / `Ctrl+Alt+Space`), `DoubleClapDetector` PCM, DPAPI Win64 con limpieza `memset` y 0 acceso a SQLite/`jarvis.*` (`ADR-030`). |
+| **Voz Local Offline** | `FasterWhisper`, `Whisper.cpp`, `Piper` (`codigo/jarvis/voice/`) | 100 % en RAM volátil (0 archivos temporales en disco), *barge-in* real con terminación inmediata de subproceso y detección wake-word acústica/léxica (`LOCAL_ONLY`). |
+
+---
+
+## Instalación y Configuración Rápida
 
 ```bash
 python -m pip install -e ".[dev]"
 cp .env.example .env
 ```
 
-Variables principales en `.env` (todas leídas directamente por el código):
-- **IA:** `GEMINI_API_KEY`, `JARVIS_GEMINI_MODEL`, `JARVIS_GEMINI_EMBEDDING_MODEL`, `OLLAMA_BASE_URL` (también `OLLAMA_HOST`), `JARVIS_OLLAMA_MODEL`, `JARVIS_OLLAMA_EMBEDDING_MODEL`, `JARVIS_LLM_PROVIDER=router`.
-- **Seguridad y Bootstrap (`JARVIS_AUTH_ENABLED=true`):**
-  - `JARVIS_AUTHORIZED_WORKSPACES=default_workspace`
-  - `JARVIS_API_TOKEN` (mínimo 16 caracteres) y/o `JARVIS_ADMIN_USERNAME` + `JARVIS_ADMIN_PASSWORD` (`>= 8` caracteres) para `POST /api/v1/auth/login`.
+Variables obligatorias en modo producción (`JARVIS_ENV=production`):
+- **Seguridad fail-closed:** `JARVIS_AUTH_ENABLED=true`, `JARVIS_SECRET_MASTER_KEY` (>= 16 chars, siempre fuera de `/app/data`), `JARVIS_EVENT_SIGNING_KEY`, `JARVIS_AUTHORIZED_WORKSPACES=default_workspace`, y al menos `JARVIS_API_TOKEN` (>= 16 chars) o `JARVIS_ADMIN_USERNAME` + `JARVIS_ADMIN_PASSWORD` (>= 12 chars).
+- **Puente WhatsApp privado:** `JARVIS_WA_BRIDGE_SECRET` (>= 16 chars) y `WA_MEDIA_STAGING_DIR=data/media_staging`.
+- **IA Local / Híbrida:** `OLLAMA_BASE_URL` (ej. `http://127.0.0.1:11434` en local o `http://ollama:11434` en Docker), `JARVIS_OLLAMA_MODEL`, `JARVIS_TRUSTED_LOCAL_LLM_HOSTS=127.0.0.1,localhost,::1,ollama,host.docker.internal`, y opcionalmente `GEMINI_API_KEY`.
+
+Ver catálogo completo de variables en [.env.example](.env.example) y procedimientos 24/7 en [documentacion/RUNBOOK_24_7.md](documentacion/RUNBOOK_24_7.md).
 
 ---
 
-## CLI Oficial (`python -m jarvis` / `jarvis`)
+## Ejecución por Componente
 
-```bash
-# Bootstrap de workspace y token Bearer persistido en SQLite compartida
-python -m jarvis workspace add ws_demo --db-path data/jarvis.db --json
-python -m jarvis token create --user ops --role OPERATOR --workspaces ws_demo --db-path data/jarvis.db --json
-python -m jarvis token revoke --token <token> --db-path data/jarvis.db --json
-
-# Estado de salud, misiones y chat
-python -m jarvis health --json
-python -m jarvis mission --workspace ws_demo --intent "Resume los eventos recientes" --db-path data/jarvis.db --json
-python -m jarvis chat --workspace ws_demo --once "Hola turno 1" --db-path data/jarvis.db
-
-# API FastAPI + WebSockets (RuntimeEngine + from_env) y respaldos/restauración SQLite
-python -m jarvis serve --host 127.0.0.1 --port 8000
-python -m jarvis backup --db-path data/jarvis.db --out-dir data/backups --max-backups 7
-python -m jarvis backup --restore data/backups/<archivo>.db --db-path data/jarvis.db
-python -m jarvis mcp-serve
-```
-
----
-
-## Consola Web Separada (`frontend/` — Next.js 14 + TypeScript)
-
-```bash
-cd frontend
-npm install
-npm run typecheck
-npm run build
-npm run dev
-```
-
-Abrir `http://localhost:3000`, introducir `API Gateway URL`, `X-Workspace-ID` y el `Bearer Token` obtenido vía `jarvis token create`, `JARVIS_API_TOKEN` o `POST /api/v1/auth/login`. Incluye selector dual **Mission Control <-> Stark HUD**, **Centro Omnicanal** (WhatsApp QR, Gmail/Drive OAuth2, **Monitor 24/7**) y **Memoria, Skills & SRE** (sondas I/O `/api/v1/system/health/deep` y respaldos SQLite WAL).
-
----
-
-## Docker Compose (3 Servicios + Perfil Ollama Opcional)
-
+### 1. Stack Soberano con Docker Compose (Recomendado para 24/7)
 ```bash
 cp .env.example .env
+# Rellenar secretos en .env antes de iniciar
 docker compose up --build -d jarvis-api jarvis-web jarvis-whatsapp-bridge
-# Con Ollama local incluido:
+
+# Con servidor Ollama local incluido en la red privada jarvis_internal:
 docker compose --profile local-llm up --build -d
 ```
+Ver definición completa en [docker-compose.yml](docker-compose.yml).
 
-Ver detalles operacionales, variables y endpoints en [RUNBOOK_24_7.md](file:///C:/Users/susig/.gemini/antigravity/worktrees/JARVIS%20IA/jarvis_forensic_audit/documentacion/RUNBOOK_24_7.md).
+### 2. CLI Oficial (`python -m jarvis` / `jarvis`)
+```bash
+python -m jarvis workspace add ws_demo --db-path data/jarvis.db --json
+python -m jarvis token create --user ops --role OPERATOR --workspaces ws_demo --db-path data/jarvis.db --json
+python -m jarvis serve --host 127.0.0.1 --port 8000
+python -m jarvis health --json
+python -m jarvis backup --db-path data/jarvis.db --out-dir data/backups --max-backups 7
+python -m jarvis backup --restore data/backups/<archivo>.db --db-path data/jarvis.db
+```
 
----
+### 3. Consola Web PWA (`frontend/` — Next.js `16.5.1`)
+```bash
+cd frontend
+npm ci
+npm audit --audit-level=high
+npm run lint
+npm run typecheck
+npm run build
+npm run start
+```
+Abrir `http://127.0.0.1:3000` (instalable como PWA vía `manifest.webmanifest`) e iniciar sesión en la pestaña **Auth & Workspaces** (usa Cookie `HttpOnly` + `X-CSRF-Token`, persistente tras pulsar `F5`).
 
-## Autoarranque Opcional en Windows 11 (Sin Privilegios de Administrador)
-
+### 4. Agente Nativo Windows 11 (`python -m jarvis_desktop` / `jarvis-desktop`)
 ```powershell
-# Crear acceso directo reversible JARVIS_IA_AutoStart.lnk en Startup del usuario
-powershell -ExecutionPolicy Bypass -File scripts/install_jarvis_autostart.ps1 -WithClapSentinel -NoStartNow
+# Diagnóstico rápido sin bloquear (verifica instancia única, DPAPI Win64 y salud del Gateway)
+python -m jarvis_desktop --check --disable-clap
 
-# Verificar previamente sin cambios reales (-DryRun) o desinstalar por completo
-powershell -ExecutionPolicy Bypass -File scripts/install_jarvis_autostart.ps1 -DryRun -WithClapSentinel
+# Iniciar residente ligero en System Tray con hotkeys globales y Clap Sentinel
+python -m jarvis_desktop --gateway-url http://127.0.0.1:8000 --pwa-url http://127.0.0.1:3000
+```
+
+Autoarranque opcional en Windows 11 sin privilegios de Administrador:
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/install_jarvis_autostart.ps1 -WithClapSentinel -NoStartNow
 powershell -ExecutionPolicy Bypass -File scripts/uninstall_jarvis_autostart.ps1
 ```
 
 ---
 
-## Pruebas, Linter y Validación Arquitectónica
+## Verificación, Calidad y CI/CD
 
+El pipeline multi-SO en [.github/workflows/ci.yml](.github/workflows/ci.yml) ejecuta:
+- **`test` (Ubuntu, Python 3.11/3.12):** `compileall`, `ConstitutionValidator` (`5/5`, `0` ciclos Tarjan SCC), suites auth-first (`JARVIS_AUTH_ENABLED=true`) incluyendo Fases 12–14 y P0/P1, y suite completa con cobertura combinada (`--cov=jarvis --cov=jarvis_desktop`).
+- **`windows-desktop` (Windows Server, Python 3.12):** `python -m jarvis_desktop --check --disable-clap`, DPAPI 64-bit, lockfile huérfano, ADR-030 y benchmark G19.
+- **`lint`:** `ruff check codigo/ desktop/ tests/ scripts/clap_sentinel.py` en modo estricto (`F401`/`E402`/`F811` activos).
+- **`frontend`:** `npm audit --audit-level=high`, `npm run lint`, `npm run typecheck`, `npm run build` en `frontend/` + `npm audit --audit-level=high` y `node --check server.js` en `scripts/whatsapp_bridge/`.
+- **`docker-smoke`:** levantamiento real de los 3 contenedores, verificación de aislamiento del puerto `:8090` fuera del host, autenticación privada del puente WhatsApp, `/v1/intelligence/health`, `/v1/sync/status`, persistencia tras reinicio y backup/restore multi-DB.
+
+Comandos locales de verificación:
 ```bash
-python -m compileall -q codigo tests scripts/clap_sentinel.py
-python -m ruff check codigo/ tests/ scripts/clap_sentinel.py
-python scripts/clap_sentinel.py --self-test
-python -m pytest -q tests/test_constitution_validator.py tests/test_phase_c_architecture.py
-JARVIS_AUTH_ENABLED=true python -m pytest -q tests/test_security_integration.py tests/test_phase_b_security.py tests/test_phase_e_agents_mcp_skills.py tests/test_phase_i_j_sre_cli.py tests/test_omnichannel_mcp_e2e.py tests/test_console_oauth_live_integrations.py tests/test_production_24_7_closure.py
-JARVIS_AUTH_ENABLED=false python -m pytest -q tests/ --ignore=tests/test_security_integration.py --cov=jarvis --cov-fail-under=85
+python -m compileall -q codigo desktop scripts/clap_sentinel.py
+python -m ruff check codigo desktop tests scripts/clap_sentinel.py
+python -c "from jarvis.bootstrap.constitution_validator import ConstitutionValidator; r = ConstitutionValidator('codigo/jarvis').validate(); print(r); assert r.passed"
+JARVIS_AUTH_ENABLED=true python -m pytest -q tests/test_prod_*.py tests/test_phase_c_architecture.py
+JARVIS_AUTH_ENABLED=false python -m pytest -q
 ```
+
+Referencias adicionales:
+- [documentacion/RUNBOOK_24_7.md](documentacion/RUNBOOK_24_7.md) — Operación 24/7, seguridad, backup/restore multi-DB y respuesta ante incidentes.
+- [AUDITORIA_FORENSE_JARVIS_IA.md](AUDITORIA_FORENSE_JARVIS_IA.md) — Histórico de auditorías previas.

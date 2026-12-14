@@ -25,6 +25,9 @@ from jarvis.rag.contracts import (
     PromptInjectionAssessment,
 )
 from jarvis.rag.exceptions import UnextractableDocumentError
+import logging
+
+_logger = logging.getLogger(__name__)
 
 CHUNKER_VERSION = "v1"
 
@@ -500,8 +503,8 @@ def extract_pdf_pages(pdf_bytes: bytes) -> Tuple[Tuple[int, str], ...]:
             return tuple(pages_pypdf)
     except ImportError:
         pass
-    except Exception:
-        pass
+    except Exception as _exc:
+        _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
     pages: List[Tuple[int, str]] = []
     for match in _PDF_STREAM_RE.finditer(raw):

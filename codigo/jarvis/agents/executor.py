@@ -39,6 +39,9 @@ from .tool_sandbox import sanitize_tool_value
 from .capabilities.registry import CapabilityRegistry
 from .capabilities.exceptions import UnknownCapabilityException
 from .capabilities.sandbox import CapabilitySandbox
+import logging
+
+_logger = logging.getLogger(__name__)
 
 
 class AgentExecutor:
@@ -107,8 +110,8 @@ class AgentExecutor:
         )
         try:
             self._trace_sink(trace)
-        except Exception:
-            pass
+        except Exception as _exc:
+            _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
     def _publish_event(self, event_type: str, correlation_id: str, causation_id: Optional[str], payload: Dict[str, Any], workspace_id: str) -> Optional[SystemEvent]:
         if self._event_bus:
