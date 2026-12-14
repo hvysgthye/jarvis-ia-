@@ -4,13 +4,115 @@ Ecosistema activo: GeminiEmbeddingProvider, OllamaEmbeddingProvider y Determinis
 """
 
 from abc import ABC, abstractmethod
+from array import array
 import hashlib
+import json
 import math
 import os
 import re
+import sqlite3
+import struct
+import sys
 import urllib.parse
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Union
 import httpx
+
+try:
+    import sqlite_vec as _sqlite_vec
+except ImportError:
+    _sqlite_vec = None  # type: ignore[assignment]
+
+
+def pack_vector_f32(vec: Sequence[float]) -> bytes:
+    """Empaqueta un vector de floats a BLOB binario compacto float32 little-endian."""
+    if not vec:
+        return b""
+    arr = array("f", (float(v) for v in vec))
+    if sys.byteorder != "little":
+        arr.byteswap()
+    return arr.tobytes()
+
+
+def unpack_vector_f32(raw: Union[bytes, bytearray, memoryview, str, None]) -> List[float]:
+    """Desempaqueta un vector desde BLOB float32 little-endian o lectura migratoria legacy JSON TEXT."""
+    if raw is None:
+        return []
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        buf = bytes(raw)
+        if not buf or (len(buf) % 4) != 0:
+            return []
+        arr = array("f")
+        arr.frombytes(buf)
+        if sys.byteorder != "little":
+            arr.byteswap()
+        return list(arr)
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        try:
+            parsed = json.loads(text)
+            return [float(x) for x in parsed] if isinstance(parsed, list) else []
+        except (ValueError, TypeError):
+            return []
+    return []
+
+
+def vector_norm(vec: Sequence[float]) -> float:
+    return math.sqrt(sum(v * v for v in vec)) if vec else 0.0
+
+
+def cosine_similarity_f32(
+    query_vec: Sequence[float],
+    query_norm: float,
+    blob: Union[bytes, bytearray, memoryview, None],
+    legacy_json: Optional[str] = None,
+) -> float:
+    """Calcula similitud coseno directamente desde BLOB float32 (con fallback migratorio JSON)."""
+    if not query_vec or query_norm <= 0.0:
+        return 0.0
+    if blob is not None:
+        buf = bytes(blob)
+        n = len(query_vec)
+        if len(buf) != n * 4:
+            return 0.0
+        vals = struct.unpack(f"<{n}f", buf)
+    elif legacy_json:
+        vals_list = unpack_vector_f32(legacy_json)
+        if len(vals_list) != len(query_vec):
+            return 0.0
+        vals = tuple(vals_list)
+    else:
+        return 0.0
+
+    dot = 0.0
+    norm_sq = 0.0
+    for a, b in zip(query_vec, vals):
+        dot += a * b
+        norm_sq += b * b
+    if norm_sq <= 0.0:
+        return 0.0
+    return dot / (query_norm * math.sqrt(norm_sq))
+
+
+def try_load_sqlite_vec(conn: sqlite3.Connection) -> bool:
+    """Carga opcionalmente la extensión nativa `sqlite-vec` (`vec0`) si está instalada en el entorno."""
+    if _sqlite_vec is None:
+        return False
+    enable_fn = getattr(conn, "enable_load_extension", None)
+    if not callable(enable_fn):
+        return False
+    try:
+        enable_fn(True)
+        _sqlite_vec.load(conn)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        try:
+            enable_fn(False)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 _GEMINI_KEY_RE = re.compile(r"(?:AIza[0-9A-Za-z_-]+|AQ\.[0-9A-Za-z._-]+)")
@@ -47,7 +149,10 @@ class DeterministicEmbeddingProvider(EmbeddingProvider):
             cleaned = word.strip(".,;:!?()[]{}")
             if not cleaned:
                 continue
-            idx = int(hashlib.md5(cleaned.encode("utf-8")).hexdigest(), 16) % self.dimensions
+            idx = (
+                int(hashlib.blake2b(cleaned.encode("utf-8"), digest_size=8, person=b"jarvis").hexdigest(), 16)
+                % self.dimensions
+            )
             vec[idx] += 1.0
 
         norm = math.sqrt(sum(v * v for v in vec))

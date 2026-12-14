@@ -222,7 +222,7 @@ class ContextRetriever:
             )
 
             return MemoryQueryResult(
-                query_id=f"qry_{uuid.uuid4().hex[:8]}",
+                query_id=f"qry_{uuid.uuid4().hex}",
                 items=tuple(items[: query.limit]),
             )
 
@@ -249,6 +249,6 @@ class ContextRetriever:
         limited = tuple(relevant_items[: query.limit])
 
         return MemoryQueryResult(
-            query_id=f"qry_{uuid.uuid4().hex[:8]}",
+            query_id=f"qry_{uuid.uuid4().hex}",
             items=limited,
         )

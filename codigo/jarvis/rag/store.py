@@ -16,8 +16,8 @@ Invariantes garantizadas:
 """
 
 import hashlib
+import heapq
 import json
-import math
 import os
 import re
 import sqlite3
@@ -27,7 +27,14 @@ from typing import Dict, List, Optional, Sequence, Tuple, Union
 import uuid
 
 from jarvis.memory.contracts import DeletionVerificationReport, PrivacyClassification
-from jarvis.memory.embedding import DeterministicEmbeddingProvider, EmbeddingProvider
+from jarvis.memory.embedding import (
+    DeterministicEmbeddingProvider,
+    EmbeddingProvider,
+    cosine_similarity_f32,
+    pack_vector_f32,
+    try_load_sqlite_vec,
+    vector_norm,
+)
 from jarvis.memory.governance import MemoryGovernanceController, TombstoneRecord
 from jarvis.memory.migrations import MemorySchemaMigrator
 from jarvis.rag.chunker import (
@@ -48,6 +55,7 @@ from jarvis.rag.contracts import (
 from jarvis.rag.exceptions import RAGScopeViolationError, SourceCitationError
 
 _FTS_TOKEN_RE = re.compile(r"[0-9A-Za-zÁÉÍÓÚÜÑáéíóúüñ_]{2,}")
+_RAG_VECTOR_BATCH_SIZE = 256
 
 
 def _validate_scope(workspace_id: str, user_id: str) -> Tuple[str, str]:
@@ -58,21 +66,6 @@ def _validate_scope(workspace_id: str, user_id: str) -> Tuple[str, str]:
     if any(ord(c) < 32 for c in ws) or any(ord(c) < 32 for c in uid):
         raise RAGScopeViolationError("workspace_id and user_id cannot contain control characters.")
     return ws, uid
-
-
-def _cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
-    if not vec_a or not vec_b or len(vec_a) != len(vec_b):
-        return 0.0
-    dot = 0.0
-    norm_a = 0.0
-    norm_b = 0.0
-    for a, b in zip(vec_a, vec_b):
-        dot += a * b
-        norm_a += a * a
-        norm_b += b * b
-    if norm_a <= 0.0 or norm_b <= 0.0:
-        return 0.0
-    return dot / (math.sqrt(norm_a) * math.sqrt(norm_b))
 
 
 def _build_fts_query(query_text: str) -> str:
@@ -123,15 +116,34 @@ class LocalRAGStore:
                 init_conn.close()
 
         MemorySchemaMigrator(self.db_path).migrate_v3_to_v4()
+        self._ensure_blob_vector_schema()
         self._governance = MemoryGovernanceController(
             db_path=self.db_path,
             tombstone_journal_path=self.tombstone_journal_path,
         )
 
+    def _ensure_blob_vector_schema(self) -> None:
+        conn = self._connect()
+        try:
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(rag_embeddings)").fetchall()}
+            if "vector_blob" not in cols:
+                conn.execute("ALTER TABLE rag_embeddings ADD COLUMN vector_blob BLOB")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_rag_emb_ws_uid_model_dim "
+                "ON rag_embeddings(workspace_id, user_id, model_id, dimensions)"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=10.0)
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA secure_delete = ON")
+        try_load_sqlite_vec(conn)
         return conn
 
     def _append_tombstone_journal(self, record: TombstoneRecord) -> None:
@@ -225,7 +237,8 @@ class LocalRAGStore:
                     uid,
                     self._embedding_model_id,
                     len(vector),
-                    json.dumps(vector, separators=(",", ":")),
+                    "",
+                    sqlite3.Binary(pack_vector_f32(vector)),
                     now,
                 )
             )
@@ -302,8 +315,8 @@ class LocalRAGStore:
                         """
                         INSERT INTO rag_embeddings (
                             chunk_id, source_id, document_id, workspace_id, user_id,
-                            model_id, dimensions, vector_json, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            model_id, dimensions, vector_json, vector_blob, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         emb_rows,
                     )
@@ -415,33 +428,67 @@ class LocalRAGStore:
                         lexical_scores[sid_s] = 1.0 / (1.0 + max(0.0, float(bm25_val))) if float(bm25_val) >= 0 else 1.0 + abs(float(bm25_val))
                         lexical_order.append(sid_s)
 
-                # 2. Ranking vectorial local estrictamente filtrado por (workspace_id, user_id)
-                emb_rows = conn.execute(
-                    """
-                    SELECT e.source_id, e.document_id, e.vector_json, d.privacy_classification
-                    FROM rag_embeddings e
-                    JOIN rag_documents d
-                      ON d.document_id = e.document_id
-                     AND d.workspace_id = e.workspace_id
-                     AND d.user_id = e.user_id
-                    WHERE e.workspace_id = ? AND e.user_id = ?
-                    """,
-                    (ws, uid),
-                ).fetchall()
-
+                # 2. Ranking vectorial local por bloques sobre BLOB float32 pre-filtrado por (ws, uid, model_id, dim)
+                q_dim = len(query_vec)
+                q_norm = vector_norm(query_vec)
                 vector_scores: Dict[str, float] = {}
-                for sid, doc_id, vec_json, priv in emb_rows:
-                    if str(doc_id) in tombstoned_docs:
-                        continue
-                    if not include_local_only and str(priv) == PrivacyClassification.LOCAL_ONLY.value:
-                        continue
-                    try:
-                        vec = json.loads(str(vec_json))
-                    except json.JSONDecodeError:
-                        continue
-                    sim = _cosine_similarity(query_vec, vec)
-                    if sim > 0.0:
-                        vector_scores[str(sid)] = sim
+                if q_dim > 0 and q_norm > 0.0:
+                    vec_top_k = max(limit * 4, 24)
+                    vec_heap: List[Tuple[float, str]] = []
+
+                    def _scan_embeddings(filter_model: bool) -> int:
+                        scanned = 0
+                        if filter_model:
+                            cur = conn.execute(
+                                """
+                                SELECT e.source_id, e.document_id, e.vector_blob, e.vector_json, d.privacy_classification
+                                FROM rag_embeddings e
+                                JOIN rag_documents d
+                                  ON d.document_id = e.document_id
+                                 AND d.workspace_id = e.workspace_id
+                                 AND d.user_id = e.user_id
+                                WHERE e.workspace_id = ? AND e.user_id = ?
+                                  AND e.model_id = ? AND e.dimensions = ?
+                                """,
+                                (ws, uid, self._embedding_model_id, q_dim),
+                            )
+                        else:
+                            cur = conn.execute(
+                                """
+                                SELECT e.source_id, e.document_id, e.vector_blob, e.vector_json, d.privacy_classification
+                                FROM rag_embeddings e
+                                JOIN rag_documents d
+                                  ON d.document_id = e.document_id
+                                 AND d.workspace_id = e.workspace_id
+                                 AND d.user_id = e.user_id
+                                WHERE e.workspace_id = ? AND e.user_id = ?
+                                  AND e.dimensions = ?
+                                """,
+                                (ws, uid, q_dim),
+                            )
+                        while True:
+                            batch = cur.fetchmany(_RAG_VECTOR_BATCH_SIZE)
+                            if not batch:
+                                break
+                            for sid, doc_id, vec_blob, vec_json, priv in batch:
+                                scanned += 1
+                                if str(doc_id) in tombstoned_docs:
+                                    continue
+                                if not include_local_only and str(priv) == PrivacyClassification.LOCAL_ONLY.value:
+                                    continue
+                                sim = cosine_similarity_f32(query_vec, q_norm, vec_blob, vec_json)
+                                if sim > 0.0:
+                                    sid_s = str(sid)
+                                    if len(vec_heap) < vec_top_k:
+                                        heapq.heappush(vec_heap, (sim, sid_s))
+                                    elif sim > vec_heap[0][0]:
+                                        heapq.heapreplace(vec_heap, (sim, sid_s))
+                        return scanned
+
+                    if _scan_embeddings(filter_model=True) == 0:
+                        _scan_embeddings(filter_model=False)
+                    for sim_val, sid_s in vec_heap:
+                        vector_scores[sid_s] = max(vector_scores.get(sid_s, 0.0), sim_val)
 
                 vector_order = [
                     sid

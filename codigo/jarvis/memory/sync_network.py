@@ -538,7 +538,8 @@ class SyncNodeEndpoint:
         outbox: Optional[SQLiteSyncOutbox] = None,
     ) -> None:
         self.key_manager = key_manager
-        self.transport = transport or EncryptedSyncTransport(key_manager)
+        cursor_db = getattr(outbox, "db_path", None) if outbox is not None else None
+        self.transport = transport or EncryptedSyncTransport(key_manager, cursor_db_path=cursor_db)
         self.conflict_resolver = conflict_resolver
         self.hlc_manager = hlc_manager or HLCClockManager(key_manager.identity.device_id)
         self.outbox = outbox

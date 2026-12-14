@@ -17,7 +17,7 @@ class TaskRouter:
                 details={"intent": intent.intent_type.name}
             )
 
-        plan_id = f"plan_{uuid.uuid4().hex[:8]}"
+        plan_id = f"plan_{uuid.uuid4().hex}"
         steps = [
             f"Step 1: Context resolution for {context.workspace_id}",
             f"Step 2: Dispatch to {intent.target_capability}",

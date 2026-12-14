@@ -159,12 +159,18 @@ class TestPhase3AFunctional(unittest.TestCase):
         # Let's trigger EventStorageException to see FAILED state.
         
         store = self.container.resolve("EventStore")
+        orig_events = store._events
         store._events = None # Break the store temporarily
         
         req_fail = CoreRequest(request_id="2", user_id="u1", message="normal", workspace_id="tenant_1")
         resp_fail = core.process(req_fail)
         self.assertEqual(resp_fail.status.name, "ERROR")
-        self.assertEqual(core.state, CoreState.FAILED)
+        # Fase 4: aislamiento por misión con CircuitBreaker auto-recuperable sin congelar CoreState.FAILED
+        self.assertNotEqual(core.state, CoreState.FAILED)
+        store._events = orig_events
+        req_recover = CoreRequest(request_id="3", user_id="u1", message="normal", workspace_id="tenant_1")
+        resp_recover = core.process(req_recover)
+        self.assertEqual(resp_recover.status.name, "SUCCESS")
 
     def test_g_event_store_verification(self):
         # Test G: EventStore verification

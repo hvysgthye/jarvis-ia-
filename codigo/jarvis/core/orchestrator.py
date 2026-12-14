@@ -39,7 +39,7 @@ class Orchestrator:
         from jarvis.memory.contracts import MemoryQuery
         
         try:
-            exec_id = f"exec_{uuid.uuid4().hex[:8]}"
+            exec_id = f"exec_{uuid.uuid4().hex}"
             
             # Cognitive Engine Integration (Phase 4)
             cognitive_engine = getattr(self, "_cognitive_engine", None) or CognitiveEngine()

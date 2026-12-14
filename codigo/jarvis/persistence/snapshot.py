@@ -16,7 +16,7 @@ class SnapshotEngine:
         self._snapshots: Dict[str, SnapshotData] = {}
 
     def create_snapshot(self, runtime_id: str, state_name: str, payload: Dict[str, Any]) -> SnapshotData:
-        snap_id = f"snap_{uuid.uuid4().hex[:8]}"
+        snap_id = f"snap_{uuid.uuid4().hex}"
         snap = SnapshotData(
             snapshot_id=snap_id,
             runtime_id=runtime_id,

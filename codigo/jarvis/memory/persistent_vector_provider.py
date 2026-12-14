@@ -5,6 +5,7 @@ Combina similitud coseno vectorial + ranking léxico FTS5 BM25 con Reciprocal Ra
 aislado estrictamente por workspace_id y filtrado por lifecycle_state != 'DELETED'.
 """
 
+import heapq
 import json
 import os
 import re
@@ -16,14 +17,22 @@ from typing import Dict, List, Optional, Tuple
 from jarvis.events.exceptions import WorkspaceAccessDeniedException
 from jarvis.events.workspace_registry import WorkspaceRegistry
 from .contracts import LifecycleState, MemoryItem, MemoryType
-from .embedding import EmbeddingProvider
+from .embedding import (
+    EmbeddingProvider,
+    cosine_similarity_f32,
+    pack_vector_f32,
+    try_load_sqlite_vec,
+    unpack_vector_f32,
+    vector_norm,
+)
 from .vector_provider import VectorStorageProvider
 
 _SELECT_COLUMNS = (
     "memory_id, workspace_id, memory_type, content, tags, metadata, "
-    "timestamp, embedding, lifecycle_state"
+    "timestamp, embedding, lifecycle_state, embedding_blob, embedding_dim, embedding_model"
 )
 _FTS_TOKEN_RE = re.compile(r"[0-9A-Za-zÁÉÍÓÚÜÑáéíóúüñ_]+")
+_VECTOR_SCAN_BATCH_SIZE = 256
 
 
 class PersistentVectorProvider(VectorStorageProvider):
@@ -35,15 +44,27 @@ class PersistentVectorProvider(VectorStorageProvider):
         self._connections: List[sqlite3.Connection] = []
         self._closed = False
         self._fts_enabled = True
+        self._vec0_enabled = False
+        self._vec0_dim = 0
+        self._embedding_model_id = str(
+            getattr(embedding_provider, "model", None) or type(embedding_provider).__name__
+        )
         self._init_db()
+
+    def _configure_conn(self, conn: sqlite3.Connection) -> bool:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        return try_load_sqlite_vec(conn)
 
     def _get_conn(self) -> sqlite3.Connection:
         with self._lock:
             if self._closed:
                 raise RuntimeError("PersistentVectorProvider is closed.")
             if not hasattr(self._local, "conn"):
-                conn = sqlite3.connect(self.db_path, isolation_level=None, check_same_thread=False)
-                conn.execute("PRAGMA journal_mode=WAL")
+                conn = sqlite3.connect(self.db_path, isolation_level=None, timeout=5.0, check_same_thread=False)
+                if self._configure_conn(conn):
+                    self._vec0_enabled = True
                 self._local.conn = conn
                 self._connections.append(conn)
             return self._local.conn
@@ -53,8 +74,9 @@ class PersistentVectorProvider(VectorStorageProvider):
             parent = os.path.dirname(os.path.abspath(self.db_path))
             if parent:
                 os.makedirs(parent, exist_ok=True)
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
         try:
+            self._vec0_enabled = self._configure_conn(conn)
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS vector_memory (
                     memory_id TEXT PRIMARY KEY,
@@ -64,14 +86,27 @@ class PersistentVectorProvider(VectorStorageProvider):
                     tags TEXT NOT NULL,
                     metadata TEXT NOT NULL,
                     timestamp REAL NOT NULL,
-                    embedding TEXT NOT NULL,
-                    lifecycle_state TEXT NOT NULL DEFAULT 'ACTIVE'
+                    embedding TEXT NOT NULL DEFAULT '',
+                    lifecycle_state TEXT NOT NULL DEFAULT 'ACTIVE',
+                    embedding_blob BLOB,
+                    embedding_dim INTEGER NOT NULL DEFAULT 0,
+                    embedding_model TEXT NOT NULL DEFAULT ''
                 )
             """)
             cols = {row[1] for row in conn.execute("PRAGMA table_info(vector_memory)").fetchall()}
             if "lifecycle_state" not in cols:
                 conn.execute("ALTER TABLE vector_memory ADD COLUMN lifecycle_state TEXT NOT NULL DEFAULT 'ACTIVE'")
+            if "embedding_blob" not in cols:
+                conn.execute("ALTER TABLE vector_memory ADD COLUMN embedding_blob BLOB")
+            if "embedding_dim" not in cols:
+                conn.execute("ALTER TABLE vector_memory ADD COLUMN embedding_dim INTEGER NOT NULL DEFAULT 0")
+            if "embedding_model" not in cols:
+                conn.execute("ALTER TABLE vector_memory ADD COLUMN embedding_model TEXT NOT NULL DEFAULT ''")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_vmem_workspace ON vector_memory(workspace_id)")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_vmem_ws_model_dim "
+                "ON vector_memory(workspace_id, lifecycle_state, embedding_model, embedding_dim)"
+            )
 
             try:
                 conn.execute("""
@@ -86,6 +121,22 @@ class PersistentVectorProvider(VectorStorageProvider):
             conn.commit()
         finally:
             conn.close()
+
+    def _ensure_vec0_table(self, conn: sqlite3.Connection, dim: int) -> bool:
+        if not self._vec0_enabled or dim <= 0:
+            return False
+        if self._vec0_dim == dim:
+            return True
+        try:
+            conn.execute(
+                f"CREATE VIRTUAL TABLE IF NOT EXISTS vector_memory_vec USING vec0("
+                f"memory_id TEXT PRIMARY KEY, embedding float[{int(dim)}])"
+            )
+            self._vec0_dim = dim
+            return True
+        except sqlite3.OperationalError:
+            self._vec0_enabled = False
+            return False
 
     def _validate_workspace(self, workspace_id: Optional[str]) -> None:
         if workspace_id is None:
@@ -106,13 +157,16 @@ class PersistentVectorProvider(VectorStorageProvider):
     def save(self, item: MemoryItem) -> None:
         self._validate_workspace(item.workspace_id)
         emb = self._embedding_provider.get_embedding(item.content)
+        emb_blob = pack_vector_f32(emb)
+        emb_dim = len(emb)
 
         with self._lock:
             conn = self._get_conn()
             conn.execute(
                 """INSERT OR REPLACE INTO vector_memory
-                   (memory_id, workspace_id, memory_type, content, tags, metadata, timestamp, embedding, lifecycle_state)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   (memory_id, workspace_id, memory_type, content, tags, metadata,
+                    timestamp, embedding, lifecycle_state, embedding_blob, embedding_dim, embedding_model)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     item.memory_id,
                     item.workspace_id,
@@ -121,18 +175,48 @@ class PersistentVectorProvider(VectorStorageProvider):
                     json.dumps(item.tags),
                     json.dumps(dict(item.metadata)),
                     item.timestamp,
-                    json.dumps(emb),
+                    "",
                     item.lifecycle_state.value,
+                    sqlite3.Binary(emb_blob),
+                    emb_dim,
+                    self._embedding_model_id,
                 ),
             )
+            if emb_dim > 0 and self._ensure_vec0_table(conn, emb_dim):
+                try:
+                    conn.execute("DELETE FROM vector_memory_vec WHERE memory_id = ?", (item.memory_id,))
+                    if item.lifecycle_state != LifecycleState.DELETED:
+                        conn.execute(
+                            "INSERT INTO vector_memory_vec (memory_id, embedding) VALUES (?, ?)",
+                            (item.memory_id, sqlite3.Binary(emb_blob)),
+                        )
+                except sqlite3.OperationalError:
+                    pass
             self._sync_fts(conn, item.memory_id, item.workspace_id, item.content, item.lifecycle_state)
 
     def _row_to_item(self, row) -> Tuple[MemoryItem, List[float]]:
         if len(row) == 8:
             memory_id, workspace_id, mem_type, content, tags, metadata, timestamp, embedding = row
             lifecycle_state_val = LifecycleState.ACTIVE.value
-        else:
+            embedding_blob = None
+        elif len(row) == 9:
             memory_id, workspace_id, mem_type, content, tags, metadata, timestamp, embedding, lifecycle_state_val = row
+            embedding_blob = None
+        else:
+            (
+                memory_id,
+                workspace_id,
+                mem_type,
+                content,
+                tags,
+                metadata,
+                timestamp,
+                embedding,
+                lifecycle_state_val,
+                embedding_blob,
+                _emb_dim,
+                _emb_model,
+            ) = row[:12]
         item = MemoryItem(
             memory_id=memory_id,
             workspace_id=workspace_id,
@@ -143,7 +227,8 @@ class PersistentVectorProvider(VectorStorageProvider):
             metadata=MappingProxyType(json.loads(metadata)),
             timestamp=timestamp,
         )
-        return item, json.loads(embedding)
+        vec = unpack_vector_f32(embedding_blob) if embedding_blob is not None else unpack_vector_f32(embedding)
+        return item, vec
 
     def get_by_id(self, workspace_id: str, memory_id: str) -> Optional[MemoryItem]:
         self._validate_workspace(workspace_id)
@@ -196,27 +281,65 @@ class PersistentVectorProvider(VectorStorageProvider):
         threshold: float = 0.7,
         memory_types: Optional[Tuple[MemoryType, ...]] = None,
     ) -> List[MemoryItem]:
+        """
+        Búsqueda vectorial por bloques con pre-filtro SQL por `(workspace_id, model, dim)` sobre
+        BLOB `float32` compacto (y aceleración nativa `sqlite-vec` si la extensión está presente).
+        """
         self._validate_workspace(workspace_id)
+        top_k = max(1, int(limit))
         query_emb = self._embedding_provider.get_embedding(query_text)
+        q_dim = len(query_emb)
+        q_norm = vector_norm(query_emb)
+        if q_dim == 0 or q_norm <= 0.0:
+            return []
 
+        where_clauses = [
+            "workspace_id = ?",
+            "lifecycle_state != 'DELETED'",
+            "(embedding_dim = ? OR embedding_dim = 0)",
+            "(embedding_model = ? OR embedding_model = '')",
+        ]
+        params: List[object] = [workspace_id, q_dim, self._embedding_model_id]
+        if memory_types:
+            mt_vals = [m.value for m in memory_types]
+            placeholders = ",".join("?" for _ in mt_vals)
+            where_clauses.append(f"memory_type IN ({placeholders})")
+            params.extend(mt_vals)
+
+        sql = (
+            "SELECT memory_id, embedding_blob, embedding FROM vector_memory "
+            f"WHERE {' AND '.join(where_clauses)}"
+        )
+
+        top_heap: List[Tuple[float, str]] = []
         with self._lock:
             conn = self._get_conn()
-            rows = conn.execute(
-                f"SELECT {_SELECT_COLUMNS} FROM vector_memory WHERE workspace_id = ? AND lifecycle_state != 'DELETED'",
-                (workspace_id,),
+            cur = conn.execute(sql, tuple(params))
+            while True:
+                batch = cur.fetchmany(_VECTOR_SCAN_BATCH_SIZE)
+                if not batch:
+                    break
+                for mid, emb_blob, legacy_json in batch:
+                    sim = cosine_similarity_f32(query_emb, q_norm, emb_blob, legacy_json)
+                    if sim >= threshold:
+                        if len(top_heap) < top_k:
+                            heapq.heappush(top_heap, (sim, str(mid)))
+                        elif sim > top_heap[0][0]:
+                            heapq.heapreplace(top_heap, (sim, str(mid)))
+
+            if not top_heap:
+                return []
+
+            ranked = sorted(top_heap, key=lambda x: (-x[0], x[1]))
+            hit_ids = [mid for _, mid in ranked]
+            placeholders = ",".join("?" for _ in hit_ids)
+            full_rows = conn.execute(
+                f"SELECT {_SELECT_COLUMNS} FROM vector_memory WHERE workspace_id = ? AND memory_id IN ({placeholders})",
+                (workspace_id, *hit_ids),
             ).fetchall()
 
-        results = []
-        for row in rows:
-            item, emb = self._row_to_item(row)
-            if memory_types and item.memory_type not in memory_types:
-                continue
-            sim = self._cosine_similarity(query_emb, emb)
-            if sim >= threshold:
-                results.append((sim, item))
-
-        results.sort(key=lambda x: x[0], reverse=True)
-        return [item for _sim, item in results[:limit]]
+        by_id = {str(r[0]): self._row_to_item(r)[0] for r in full_rows}
+        return [by_id[mid] for mid in hit_ids if mid in by_id]
 
     def search_bm25(
         self,

@@ -186,7 +186,7 @@ class SwarmOrchestrator(EventSubscriber):
         summary = c_result.reasoning
         
         res_event = SystemEvent(
-            event_id=f"evt_{uuid.uuid4().hex[:8]}",
+            event_id=f"evt_{uuid.uuid4().hex}",
             timestamp=time.time(),
             correlation_id=corr_id,
             causation_id=base_cause_id,
@@ -239,7 +239,7 @@ class SwarmOrchestrator(EventSubscriber):
                 
                 # Emit SwarmDebateStarted
                 self.event_bus.publish(SystemEvent(
-                    event_id=f"evt_{uuid.uuid4().hex[:8]}",
+                    event_id=f"evt_{uuid.uuid4().hex}",
                     timestamp=time.time(),
                     correlation_id=corr_id,
                     causation_id=base_cause_id,
@@ -316,7 +316,7 @@ class SwarmOrchestrator(EventSubscriber):
                             break
 
                     dispatch_evt = SystemEvent(
-                        event_id=f"evt_{uuid.uuid4().hex[:8]}",
+                        event_id=f"evt_{uuid.uuid4().hex}",
                         timestamp=time.time(),
                         correlation_id=corr_id,
                         causation_id=cause_id,
@@ -383,7 +383,7 @@ class _BaseTaskDispatchSubscriber(EventSubscriber):
 
     def _publish_completed(self, event: SystemEvent, result: AgentTaskResult) -> None:
         res_event = SystemEvent(
-            event_id=f"evt_{uuid.uuid4().hex[:8]}",
+            event_id=f"evt_{uuid.uuid4().hex}",
             timestamp=time.time(),
             correlation_id=event.correlation_id,
             causation_id=event.causation_id,
@@ -404,7 +404,7 @@ class _BaseTaskDispatchSubscriber(EventSubscriber):
 
     def _publish_failed(self, event: SystemEvent, task_id: Any, error_message: str) -> None:
         err_event = SystemEvent(
-            event_id=f"evt_{uuid.uuid4().hex[:8]}",
+            event_id=f"evt_{uuid.uuid4().hex}",
             timestamp=time.time(),
             correlation_id=event.correlation_id,
             causation_id=event.causation_id,

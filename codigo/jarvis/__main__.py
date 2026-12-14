@@ -129,7 +129,7 @@ def _cmd_mission(args: argparse.Namespace) -> int:
 
 def _cmd_chat(args: argparse.Namespace) -> int:
     runtime = _build_runtime_from_args(args)
-    session_id = args.session_id or f"cli_sess_{uuid.uuid4().hex[:8]}"
+    session_id = args.session_id or f"cli_sess_{uuid.uuid4().hex}"
     target = getattr(args, "target", None)
     try:
         if args.once:

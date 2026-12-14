@@ -13,6 +13,7 @@ import base64
 from dataclasses import dataclass
 import json
 import os
+import sqlite3
 import threading
 import time
 from typing import Dict, Optional, Sequence, Tuple
@@ -80,13 +81,114 @@ def build_canonical_aad(
 
 
 class EncryptedSyncTransport:
-    """Empaquetador y verificador de lotes delta E2EE (`SyncEnvelopeBatch`)."""
+    """Empaquetador y verificador de lotes delta E2EE (`SyncEnvelopeBatch`) con cursores SQLite WAL durables."""
 
-    def __init__(self, key_manager: DeviceKeyManager):
+    def __init__(
+        self,
+        key_manager: DeviceKeyManager,
+        *,
+        cursor_db_path: Optional[str] = None,
+    ):
         self._keys = key_manager
         self._lock = threading.RLock()
+        self._cursor_db_path: Optional[str] = (
+            os.path.abspath(cursor_db_path)
+            if (cursor_db_path and cursor_db_path != ":memory:" and not str(cursor_db_path).startswith("file:"))
+            else None
+        )
         self._outbound_seq: int = 0
         self._peer_cursors: Dict[str, Tuple[int, int]] = {}  # sender_device_id -> (last_epoch, last_seq)
+        if self._cursor_db_path:
+            self._init_cursor_store()
+            self._load_cursors()
+
+    def _connect_cursor_db(self) -> sqlite3.Connection:
+        assert self._cursor_db_path is not None
+        conn = sqlite3.connect(self._cursor_db_path, timeout=5.0)
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        return conn
+
+    def _init_cursor_store(self) -> None:
+        assert self._cursor_db_path is not None
+        parent = os.path.dirname(self._cursor_db_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        conn = self._connect_cursor_db()
+        try:
+            with conn:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS sync_transport_cursors (
+                        workspace_id TEXT NOT NULL,
+                        local_device_id TEXT NOT NULL,
+                        cursor_kind TEXT NOT NULL,
+                        peer_device_id TEXT NOT NULL,
+                        last_epoch INTEGER NOT NULL DEFAULT 0,
+                        last_seq INTEGER NOT NULL DEFAULT 0,
+                        updated_at REAL NOT NULL,
+                        PRIMARY KEY (workspace_id, local_device_id, cursor_kind, peer_device_id)
+                    )
+                    """
+                )
+        finally:
+            conn.close()
+
+    def _load_cursors(self) -> None:
+        if not self._cursor_db_path:
+            return
+        ws = self._keys.workspace_id
+        local_dev = self._keys.identity.device_id
+        conn = self._connect_cursor_db()
+        try:
+            rows = conn.execute(
+                """
+                SELECT cursor_kind, peer_device_id, last_epoch, last_seq
+                FROM sync_transport_cursors
+                WHERE workspace_id = ? AND local_device_id = ?
+                """,
+                (ws, local_dev),
+            ).fetchall()
+        finally:
+            conn.close()
+        with self._lock:
+            for kind, peer_id, ep, seq in rows:
+                if kind == "outbound":
+                    self._outbound_seq = max(self._outbound_seq, int(seq))
+                elif kind == "peer" and peer_id:
+                    self._peer_cursors[str(peer_id)] = (int(ep), int(seq))
+
+    def _persist_cursor(self, cursor_kind: str, peer_device_id: str, epoch: int, seq: int) -> None:
+        if not self._cursor_db_path:
+            return
+        conn = self._connect_cursor_db()
+        try:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO sync_transport_cursors (
+                        workspace_id, local_device_id, cursor_kind, peer_device_id,
+                        last_epoch, last_seq, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        self._keys.workspace_id,
+                        self._keys.identity.device_id,
+                        cursor_kind,
+                        peer_device_id,
+                        int(epoch),
+                        int(seq),
+                        time.time(),
+                    ),
+                )
+        finally:
+            conn.close()
+
+    @property
+    def outbound_seq(self) -> int:
+        with self._lock:
+            return self._outbound_seq
 
     def get_peer_cursor(self, peer_device_id: str) -> Tuple[int, int]:
         with self._lock:
@@ -120,6 +222,7 @@ class EncryptedSyncTransport:
             seq_start = self._outbound_seq + 1
             seq_end = self._outbound_seq + item_count
             self._outbound_seq = seq_end
+            self._persist_cursor("outbound", "", epoch, seq_end)
 
         batch_id = f"sync_{uuid.uuid4().hex[:12]}"
         canonical_aad = build_canonical_aad(
@@ -315,6 +418,7 @@ class EncryptedSyncTransport:
 
         with self._lock:
             self._peer_cursors[envelope.sender_device_id] = (envelope.epoch, envelope.seq_end)
+            self._persist_cursor("peer", envelope.sender_device_id, envelope.epoch, envelope.seq_end)
 
         return DecryptedSyncBatch(
             batch_id=envelope.batch_id,

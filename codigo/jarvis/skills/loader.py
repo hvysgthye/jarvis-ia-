@@ -68,7 +68,7 @@ class SkillLoader:
         requires_conf = _parse_bool_value(meta.get("requires_confirmation", "false"))
 
         spec = DeclarativeSkillSpec(
-            skill_id=f"sk_decl_{uuid.uuid4().hex[:8]}",
+            skill_id=f"sk_decl_{uuid.uuid4().hex}",
             name=name,
             description=description,
             instructions=instructions,

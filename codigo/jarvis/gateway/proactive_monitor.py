@@ -5,11 +5,12 @@ de Google Drive hacia MemoryEngine (FTS5/Vector) y envía alertas proactivas al
 propietario vía WhatsApp.
 """
 
+from collections import OrderedDict
 from dataclasses import dataclass
 import threading
 import time
 import uuid
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from jarvis.agents.contracts import AgentTaskRequest, ExecutionContext
 
@@ -69,7 +70,8 @@ class ProactiveOmnichannelMonitor:
         self._hud_notifier = hud_notifier
 
         self._lock = threading.RLock()
-        self._seen_email_ids: Set[str] = set()
+        self._max_seen_emails: int = 5000
+        self._seen_email_ids: "OrderedDict[str, float]" = OrderedDict()
         self._last_result: Optional[ProactiveCheckResult] = None
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -124,7 +126,7 @@ class ProactiveOmnichannelMonitor:
         if self._gmail_capability is not None:
             try:
                 gmail_req = AgentTaskRequest(
-                    task_id=f"proactive_gmail_{uuid.uuid4().hex[:8]}",
+                    task_id=f"proactive_gmail_{uuid.uuid4().hex}",
                     mission_id=f"proactive_{int(now)}",
                     agent_type="GMAIL_CAPABILITY",
                     objective="Supervisión proactiva de correos no leídos",
@@ -150,7 +152,10 @@ class ProactiveOmnichannelMonitor:
                                 continue
                             if self._is_urgent_email(msg):
                                 if msg_id:
-                                    self._seen_email_ids.add(msg_id)
+                                    self._seen_email_ids[msg_id] = now
+                                    self._seen_email_ids.move_to_end(msg_id)
+                                    while len(self._seen_email_ids) > self._max_seen_emails:
+                                        self._seen_email_ids.popitem(last=False)
                                 subj = str(msg.get("subject") or "(Sin asunto)")
                                 sender = str(msg.get("from") or "Remitente desconocido")
                                 urgent_subjects.append(subj)
@@ -182,7 +187,7 @@ class ProactiveOmnichannelMonitor:
                 if folder:
                     drive_params["folder_id"] = folder
                 drive_req = AgentTaskRequest(
-                    task_id=f"proactive_drive_{uuid.uuid4().hex[:8]}",
+                    task_id=f"proactive_drive_{uuid.uuid4().hex}",
                     mission_id=f"proactive_{int(now)}",
                     agent_type="GDRIVE_CAPABILITY",
                     objective="Sincronización proactiva de carpeta de conocimiento en Drive",

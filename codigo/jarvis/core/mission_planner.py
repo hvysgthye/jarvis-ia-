@@ -39,8 +39,8 @@ class MissionPlanner:
     """Planificador del Core que descompone la intención en un DAG de tareas ejecutables."""
 
     def build_mission_dag(self, intent: ParsedIntent, context: EnrichedContext) -> MissionDAG:
-        mission_id = f"mission_{uuid.uuid4().hex[:8]}"
-        task_id = f"task_{uuid.uuid4().hex[:8]}"
+        mission_id = f"mission_{uuid.uuid4().hex}"
+        task_id = f"task_{uuid.uuid4().hex}"
 
         memory_snippets = []
         if getattr(context, "active_memory_snippets", None):

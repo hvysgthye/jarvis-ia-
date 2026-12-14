@@ -845,6 +845,21 @@ def test_live_gemini_adapter_e2e_preserves_output_and_json_mode(tmp_path, monkey
             )
         ),
     )
+    from jarvis.memory.embedding import GeminiEmbeddingProvider
+
+    emb_transport = httpx.MockTransport(
+        lambda _req: httpx.Response(200, json={"embedding": {"values": [0.1, 0.2, 0.3, 0.4]}})
+    )
+    monkeypatch.setattr(
+        SystemProviders,
+        "provide_embedding_provider",
+        staticmethod(
+            lambda _cfg: GeminiEmbeddingProvider(
+                api_key="AIzaSyFakeTestKeyForMockTransport12345",
+                transport=emb_transport,
+            )
+        ),
+    )
 
     monkeypatch.setenv("JARVIS_AUTH_ENABLED", "true")
     monkeypatch.setenv("JARVIS_INFRA_MODE", "real")

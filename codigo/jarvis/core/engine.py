@@ -3,6 +3,7 @@ Motor Principal (CoreEngine) del Core Oficial de JARVIS AI.
 Facade central que coordina el flujo completo según el Diseño Técnico (Misión 003).
 """
 
+from collections.abc import Mapping
 import logging
 import time
 import uuid
@@ -37,6 +38,8 @@ from .lifecycle import CoreState
 from .services import CoreServices
 from jarvis.events.subscribers import EventSubscriber, SubscriberPool
 from jarvis.observability.tracing import DistributedTracing
+from jarvis.resilience.circuit_breaker import CircuitBreaker, CircuitBreakerOpenException
+from jarvis.resilience.contracts import CircuitState
 
 _core_logger = logging.getLogger(__name__)
 
@@ -79,6 +82,11 @@ class CoreEngine(EventSubscriber):
         self._conversation_store = getattr(services, "conversation_store", None)
         self._confirmation_store = getattr(services, "confirmation_store", None) or PendingConfirmationStore()
         self._trace_sink: Optional[Callable[[Any], None]] = None
+        self._storage_breaker = CircuitBreaker(failure_threshold=3, reset_timeout_seconds=10.0)
+
+    @property
+    def storage_circuit_breaker(self) -> CircuitBreaker:
+        return self._storage_breaker
 
     def set_trace_sink(self, trace_sink: Optional[Callable[[Any], None]]) -> None:
         self._trace_sink = trace_sink
@@ -134,7 +142,7 @@ class CoreEngine(EventSubscriber):
         if self._event_bus:
             from jarvis.events.contracts import SystemEvent
             event = SystemEvent(
-                event_id=event_id or f"evt_{uuid.uuid4().hex[:8]}",
+                event_id=event_id or f"evt_{uuid.uuid4().hex}",
                 timestamp=time.time(),
                 correlation_id=correlation_id,
                 causation_id=causation_id,
@@ -145,7 +153,17 @@ class CoreEngine(EventSubscriber):
                 metadata={},
                 workspace_id=workspace_id
             )
-            self._event_bus.publish(event)
+            try:
+                self._storage_breaker.execute(lambda: self._event_bus.publish(event))
+            except CircuitBreakerOpenException as cb_exc:
+                raise EventStorageException(f"Storage CircuitBreaker OPEN: {cb_exc}") from cb_exc
+            except InvalidEventPayloadException:
+                # Error de validación de payload de una sola misión: NO cuenta como caída de almacenamiento
+                if self._storage_breaker._failure_count > 0:
+                    self._storage_breaker._failure_count -= 1
+                    if self._storage_breaker._failure_count < self._storage_breaker._failure_threshold:
+                        self._storage_breaker._state = CircuitState.CLOSED
+                raise
             return event
         return None
 
@@ -179,8 +197,8 @@ class CoreEngine(EventSubscriber):
         """Procesa una solicitud estructurada proveniente del Gateway (ADR-007)."""
         timestamp_now = time.time()
         req_id = (request.request_id.strip() if request and request.request_id and request.request_id.strip() 
-                  else f"req_{uuid.uuid4().hex[:8]}")
-        exec_id = f"exec_{uuid.uuid4().hex[:8]}"
+                  else f"req_{uuid.uuid4().hex}")
+        exec_id = f"exec_{uuid.uuid4().hex}"
 
         trace_ctx = DistributedTracing.create_trace_context(correlation_id=req_id)
         if getattr(self, "_logger_ext", None):
@@ -472,19 +490,51 @@ class CoreEngine(EventSubscriber):
                 timestamp=timestamp_now
             )
 
-        except (EventStorageException, InvalidEventPayloadException) as e:
-
-            self._lifecycle.set_failed()
+        except InvalidEventPayloadException as e:
+            # Aislamiento por misión (Fase 4): un payload inválido falla SOLO esta misión sin congelar CoreState.FAILED
+            _core_logger.warning("Payload inválido aislado en misión '%s': %s", req_id, e)
+            try:
+                self._publish_event(
+                    "MissionFailed",
+                    correlation_id=req_id,
+                    causation_id=current_causation if current_causation else req_id,
+                    payload={"code": "INVALID_EVENT_PAYLOAD", "message": str(e)[:300]},
+                    workspace_id=request.workspace_id,
+                )
+            except Exception:  # noqa: BLE001
+                pass
             return CoreResponse(
                 request_id=req_id,
                 status=CoreStatus.ERROR,
                 execution_id=exec_id,
-                text_output="Fallo catastrófico en la infraestructura de eventos.",
+                text_output="Payload inválido en la misión; fallo aislado sin degradar el servidor.",
+                error=CoreErrorDetails(
+                    code="INVALID_EVENT_PAYLOAD",
+                    message=str(e),
+                ),
+                timestamp=timestamp_now,
+            )
+
+        except EventStorageException as e:
+            # Aislamiento con CircuitBreaker auto-recuperable (CLOSED -> OPEN -> HALF_OPEN -> CLOSED);
+            # jamás congela el servidor permanentemente en CoreState.FAILED.
+            _core_logger.error(
+                "Fallo de almacenamiento aislado en misión '%s' (breaker=%s): %s",
+                req_id,
+                self._storage_breaker.state.name,
+                e,
+            )
+            return CoreResponse(
+                request_id=req_id,
+                status=CoreStatus.ERROR,
+                execution_id=exec_id,
+                text_output="Fallo transitorio en la infraestructura de eventos; circuito auto-recuperable activo.",
                 error=CoreErrorDetails(
                     code="EVENT_INFRASTRUCTURE_FAILURE",
-                    message=str(e)
+                    message=str(e),
+                    details={"storage_circuit_state": self._storage_breaker.state.name},
                 ),
-                timestamp=timestamp_now
+                timestamp=timestamp_now,
             )
 
         except Exception as e:
@@ -610,7 +660,7 @@ class CoreEngine(EventSubscriber):
             return CoreResponse(
                 request_id=mission_id,
                 status=CoreStatus.ERROR,
-                execution_id=f"rej_{uuid.uuid4().hex[:8]}",
+                execution_id=f"rej_{uuid.uuid4().hex}",
                 text_output=reason or "Misión rechazada por el operador.",
                 error=CoreErrorDetails(code="MISSION_REJECTED", message=reason or "Rejected by user"),
                 timestamp=time.time(),
@@ -764,15 +814,25 @@ class CoreEngine(EventSubscriber):
         self._orchestrator.recover_swarm(events)
 
         skipped_terminal = []
+        awaiting_confirmation = []
         pending_missions = []
 
         for corr_id, evts in missions.items():
             evts_sorted = sorted(evts, key=lambda x: x.timestamp)
             event_types = set(e.event_type for e in evts_sorted)
 
-            # Una misión con MissionCompleted o MissionFailed NO debe recuperarse
-            if "MissionCompleted" in event_types or "MissionFailed" in event_types:
+            # Una misión terminal (Completed, Failed o Rejected) NO debe recuperarse
+            if (
+                "MissionCompleted" in event_types
+                or "MissionFailed" in event_types
+                or "MissionRejected" in event_types
+            ):
                 skipped_terminal.append(corr_id)
+                continue
+
+            # Misión pendiente de confirmación humana ADR-002: conservar en AWAITING_CONFIRMATION sin estrellar el lote
+            if "ConfirmationRequested" in event_types and "ConfirmationApproved" not in event_types:
+                awaiting_confirmation.append(corr_id)
                 continue
 
             # Misión incompleta: iniciada pero sin evento terminal
@@ -784,52 +844,113 @@ class CoreEngine(EventSubscriber):
             last_event = evts_sorted[-1]
             last_causation = last_event.event_id
 
-            # Extraer intent, metadatos y numero de pasos completados
+            # Extraer intent, metadatos, user_id original y numero de pasos completados
             intent = ""
             metadata = {}
+            original_user_id = ""
             start_step = 0
             for e in evts_sorted:
                 if e.event_type in ("MissionAccepted", "MissionReceived"):
                     payload = dict(e.payload or {})
+                    evt_meta = dict(e.metadata or {})
                     intent = payload.get("intent", intent)
                     metadata = payload.get("metadata", metadata)
+                    original_user_id = str(
+                        evt_meta.get("user_id")
+                        or payload.get("user_id")
+                        or (metadata.get("user_id") if isinstance(metadata, Mapping) else "")
+                        or original_user_id
+                    ).strip()
                 elif e.event_type == "AgentCompleted":
                     start_step += 1
 
+            effective_user_id = original_user_id or "system_recovery"
+            raw_meta = dict(metadata) if isinstance(metadata, Mapping) else {}
+            # Purgar siempre claves de bypass ADR-002 (preservando 'target' solo si proviene de evento MissionAccepted del servidor)
+            clean_recovered_meta = strip_untrusted_confirmation_keys(raw_meta)
+            if "target" in raw_meta and any(e.event_type == "MissionAccepted" for e in evts_sorted):
+                clean_recovered_meta["target"] = raw_meta["target"]
+
             # Emitir MissionRecoveryTriggered preservando lineage
-            rec_event_id = f"REC_{corr_id}_{uuid.uuid4().hex[:6]}"
+            rec_event_id = f"REC_{corr_id}_{uuid.uuid4().hex}"
             rec_evt = self._publish_event(
                 event_type="MissionRecoveryTriggered",
                 correlation_id=corr_id,
                 causation_id=last_causation,
-                payload={"intent": intent, "recovered_from": last_event.event_id, "previous_event_type": last_event.event_type},
+                payload={
+                    "intent": intent,
+                    "user_id": effective_user_id,
+                    "recovered_from": last_event.event_id,
+                    "previous_event_type": last_event.event_type,
+                },
                 workspace_id=workspace_id,
-                event_id=rec_event_id
+                event_id=rec_event_id,
             )
             current_causation = rec_evt.event_id if rec_evt else last_causation
 
-            # Reanudar ejecución de forma determinista
+            # Reanudar ejecución de forma determinista preservando user_id original y aislando fallos por misión
             recovery_req = CoreRequest(
                 request_id=corr_id,
                 channel_id="recovery",
-                user_id="system_recovery",
+                user_id=effective_user_id,
                 workspace_id=workspace_id,
                 message=intent,
-                metadata=dict(metadata),
-                timestamp=time.time()
+                metadata=clean_recovered_meta,
+                timestamp=time.time(),
             )
 
-            intent_obj = self._intent_analyzer.analyze(recovery_req)
-            context = self._context_manager.resolve_context(recovery_req, intent_obj).with_metadata(
-                correlation_id=corr_id,
-                causation_id=current_causation,
-                is_recovery=True,
-                start_step=start_step,
-            )
+            try:
+                intent_obj = self._intent_analyzer.analyze(recovery_req)
+                context = self._context_manager.resolve_context(recovery_req, intent_obj).with_metadata(
+                    correlation_id=corr_id,
+                    causation_id=current_causation,
+                    is_recovery=True,
+                    start_step=start_step,
+                )
 
-            plan = self._task_router.resolve_route(intent_obj, context)
-            self._gatekeeper.verify_authorization(plan)
-            result = self._orchestrator.execute_plan(plan, context)
+                plan = self._task_router.resolve_route(intent_obj, context)
+                self._gatekeeper.verify_authorization(plan)
+                result = self._orchestrator.execute_plan(plan, context)
+            except UserConfirmationRequiredException as conf_exc:
+                awaiting_confirmation.append(corr_id)
+                try:
+                    self._publish_event(
+                        event_type="ConfirmationRequested",
+                        correlation_id=corr_id,
+                        causation_id=current_causation,
+                        payload={
+                            "mission_id": corr_id,
+                            "reason": conf_exc.confirmation_reason or conf_exc.message,
+                            "recovered": True,
+                        },
+                        workspace_id=workspace_id,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                continue
+            except Exception as rec_exc:  # noqa: BLE001
+                err_text = str(rec_exc)
+                try:
+                    self._publish_event(
+                        event_type="MissionFailed",
+                        correlation_id=corr_id,
+                        causation_id=current_causation,
+                        payload={
+                            "recovered": True,
+                            "code": "RECOVERY_EXECUTION_ERROR",
+                            "message": err_text[:300],
+                        },
+                        workspace_id=workspace_id,
+                        event_id=f"MF_{corr_id}_{uuid.uuid4().hex}",
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                recovered_results.append({
+                    "mission_id": corr_id,
+                    "status": "FAILED",
+                    "error": err_text,
+                })
+                continue
 
             if not result.success:
                 error_msg = (
@@ -871,13 +992,15 @@ class CoreEngine(EventSubscriber):
             recovered_results.append({
                 "mission_id": corr_id,
                 "status": "COMPLETED",
-                "execution_id": result.execution_id
+                "execution_id": result.execution_id,
+                "user_id": effective_user_id,
             })
 
         return {
             "workspace_id": workspace_id,
             "recovered": recovered_results,
             "skipped": skipped_terminal,
-            "total_evaluated": len(missions)
+            "awaiting_confirmation": awaiting_confirmation,
+            "total_evaluated": len(missions),
         }
 

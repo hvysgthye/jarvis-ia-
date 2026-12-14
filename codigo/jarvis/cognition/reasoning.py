@@ -23,7 +23,7 @@ class HypothesisGenerator:
         target_cap = context_data.get("target", "UNKNOWN")
         
         h1 = Hypothesis(
-            hypothesis_id=f"hyp_{uuid.uuid4().hex[:8]}",
+            hypothesis_id=f"hyp_{uuid.uuid4().hex}",
             description=f"Estrategia directa basada en herramientas para '{target_goal}'",
             confidence_score=0.85,
             target_capability=target_cap,
@@ -31,7 +31,7 @@ class HypothesisGenerator:
             required_steps=["Ejecutar capability principal"]
         )
         h2 = Hypothesis(
-            hypothesis_id=f"hyp_{uuid.uuid4().hex[:8]}",
+            hypothesis_id=f"hyp_{uuid.uuid4().hex}",
             description=f"Estrategia reflexiva multagente para '{target_goal}'",
             confidence_score=0.75,
             required_steps=["Descomponer subtareas", "Consensuar agentes", "Validar resultado"]
@@ -49,7 +49,7 @@ class DecisionEngine:
     """Motor final de decision deliberativa."""
     def make_decision(self, selected_hypothesis: Hypothesis, rationale: str) -> ReasoningPlan:
         return ReasoningPlan(
-            plan_id=f"rplan_{uuid.uuid4().hex[:8]}",
+            plan_id=f"rplan_{uuid.uuid4().hex}",
             selected_hypothesis=selected_hypothesis,
             rationale=rationale,
             confidence=selected_hypothesis.confidence_score

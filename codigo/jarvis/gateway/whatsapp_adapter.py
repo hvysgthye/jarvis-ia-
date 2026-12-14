@@ -610,7 +610,7 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
         policy = self.get_policy_state(workspace_id)
         req = AgentTaskRequest(
             task_id=f"wa_out_{uuid.uuid4().hex[:10]}",
-            mission_id=f"wa_out_{uuid.uuid4().hex[:8]}",
+            mission_id=f"wa_out_{uuid.uuid4().hex}",
             agent_type="WHATSAPP_CAPABILITY",
             objective="Enviar respuesta WhatsApp",
             execution_context=ExecutionContext(
@@ -925,7 +925,7 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
         reason: str,
         auto_send: bool,
     ) -> WhatsAppRoutingResult:
-        draft_id = f"wa_draft_{uuid.uuid4().hex[:8]}"
+        draft_id = f"wa_draft_{uuid.uuid4().hex}"
         proposed_reply = self._compose_knowledge_reply(
             request.sender_name, request.text, snippets, is_draft=True
         )

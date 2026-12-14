@@ -355,7 +355,35 @@ class SystemEventBus(EventPublisher):
             except Exception as sign_exc:
                 logger.error(f"Failed to sign audit event {event.event_type}: {sign_exc}")
 
-        # 1. Almacenar el evento (Sincrono, antes de encolar)
+        # 1. Pre-verificar capacidad de cola ANTES de persistir para evitar eventos huérfanos en SQLite
+        if not self._worker_threads:
+            self.start()
+
+        partition_idx = hash(event.workspace_id) % self.num_partitions
+
+        with self._lock:
+            global_subs = list(self._global_subscribers)
+            specific_subs = list(self._subscribers.get(event.event_type, []))
+
+        all_subs = global_subs + specific_subs
+        needs_fast = any(s.pool_type == SubscriberPool.FAST or getattr(s.pool_type, 'value', None) == "fast" for s in all_subs)
+        needs_io = any(s.pool_type == SubscriberPool.IO_BOUND or getattr(s.pool_type, 'value', None) == "io_bound" for s in all_subs)
+        needs_cpu = any(s.pool_type == SubscriberPool.CPU_BOUND or getattr(s.pool_type, 'value', None) == "cpu_bound" for s in all_subs)
+
+        if needs_fast and self._fast_queues[partition_idx].full():
+            raise EventBusBackpressureException(
+                f"EventBus FAST partition {partition_idx} is full. Backpressure aplicada."
+            )
+        if needs_io and self._io_queues[partition_idx].full():
+            raise EventBusBackpressureException(
+                f"EventBus IO_BOUND partition {partition_idx} is full. Backpressure aplicada."
+            )
+        if needs_cpu and self._cpu_queues[partition_idx].full():
+            raise EventBusBackpressureException(
+                f"EventBus CPU_BOUND partition {partition_idx} is full. Backpressure aplicada."
+            )
+
+        # 2. Almacenar el evento (Sincrono, solo tras confirmar capacidad en colas)
         if self._store:
             try:
                 self._store.append(event)
@@ -366,21 +394,7 @@ class SystemEventBus(EventPublisher):
                 else:
                     logger.error(f"Fallo al persistir evento {event.event_id}: {e}")
 
-        # 2. Encolar para dispatch asincrono particionado
-        if not self._worker_threads:
-            self.start()
-            
-        partition_idx = hash(event.workspace_id) % self.num_partitions
-        
-        with self._lock:
-            global_subs = list(self._global_subscribers)
-            specific_subs = list(self._subscribers.get(event.event_type, []))
-            
-        all_subs = global_subs + specific_subs
-        needs_fast = any(s.pool_type == SubscriberPool.FAST or getattr(s.pool_type, 'value', None) == "fast" for s in all_subs)
-        needs_io = any(s.pool_type == SubscriberPool.IO_BOUND or getattr(s.pool_type, 'value', None) == "io_bound" for s in all_subs)
-        needs_cpu = any(s.pool_type == SubscriberPool.CPU_BOUND or getattr(s.pool_type, 'value', None) == "cpu_bound" for s in all_subs)
-        
+        # 3. Encolar para dispatch asincrono particionado
         if needs_fast:
             try:
                 self._fast_queues[partition_idx].put_nowait(event)

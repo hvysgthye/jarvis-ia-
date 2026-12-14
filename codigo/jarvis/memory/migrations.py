@@ -566,7 +566,7 @@ class MemorySchemaMigrator:
         if not self.verify_integrity(backup_path):
             raise ValueError(f"Backup file failed PRAGMA integrity_check: {backup_path}")
 
-        tmp_target = f"{self.db_path}.rollback_{uuid.uuid4().hex[:8]}"
+        tmp_target = f"{self.db_path}.rollback_{uuid.uuid4().hex}"
         src_conn = sqlite3.connect(backup_path, timeout=10.0)
         try:
             dst_conn = sqlite3.connect(tmp_target, timeout=10.0)

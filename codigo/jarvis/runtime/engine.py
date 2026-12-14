@@ -32,7 +32,7 @@ class RuntimeEngine:
     """Motor central de runtime y observabilidad operacional de JARVIS AI."""
 
     def __init__(self, container: Optional[DependencyContainer] = None, event_bus: Optional[SystemEventBus] = None):
-        self._runtime_id = f"rt_{uuid.uuid4().hex[:8]}"
+        self._runtime_id = f"rt_{uuid.uuid4().hex}"
         self._container = container or DependencyContainer.build_default()
         
         self._event_bus = event_bus or self._container.resolve("SystemEventBus")
@@ -48,7 +48,7 @@ class RuntimeEngine:
     def _publish_event(self, event_type: str, payload: dict = None):
         if self._event_bus:
             event = SystemEvent(
-                event_id=f"evt_{uuid.uuid4().hex[:8]}",
+                event_id=f"evt_{uuid.uuid4().hex}",
                 timestamp=time.time(),
                 correlation_id=self._runtime_id,
                 causation_id=None,
@@ -347,6 +347,19 @@ class RuntimeEngine:
         if core_engine.state in (CoreState.UNINITIALIZED, CoreState.SHUTDOWN):
             core_engine.start()
             self._started_core = True
+
+        # Recuperación determinista de misiones pendientes al arranque (Fase 4)
+        if (
+            self._container.config.infrastructure_mode == "real"
+            and os.environ.get("JARVIS_AUTO_RECOVER_ON_BOOT", "true").strip().lower() not in ("0", "false", "no")
+        ):
+            from jarvis.events.workspace_registry import WorkspaceRegistry
+
+            for ws_id in WorkspaceRegistry.list_authorized(include_reserved=False):
+                try:
+                    core_engine.recover_state(workspace_id=ws_id)
+                except Exception as rec_exc:  # noqa: BLE001
+                    _logger.warning("Auto-recovery en arranque omitido para workspace '%s': %s", ws_id, rec_exc)
 
         self._state = RuntimeState.RUNNING
         try:

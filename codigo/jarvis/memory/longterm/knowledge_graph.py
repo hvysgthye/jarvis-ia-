@@ -17,7 +17,7 @@ class KnowledgeGraphManager:
 
     def add_node(self, workspace_id: str, name: str, category: str, attributes: Optional[Dict] = None) -> KnowledgeNode:
         self._ensure_workspace(workspace_id)
-        n_id = f"node_{uuid.uuid4().hex[:8]}"
+        n_id = f"node_{uuid.uuid4().hex}"
         from types import MappingProxyType
         safe_attrs = MappingProxyType(attributes.copy() if attributes else {})
         node = KnowledgeNode(node_id=n_id, workspace_id=workspace_id, name=name, category=category, attributes=safe_attrs)
@@ -31,7 +31,7 @@ class KnowledgeGraphManager:
         if source_id not in self._nodes[workspace_id] or target_id not in self._nodes[workspace_id]:
             raise ValueError(f"Cross-workspace contamination or unknown node detected. Both nodes must exist in workspace {workspace_id}")
             
-        e_id = f"edge_{uuid.uuid4().hex[:8]}"
+        e_id = f"edge_{uuid.uuid4().hex}"
         edge = KnowledgeEdge(
             edge_id=e_id, 
             workspace_id=workspace_id, 

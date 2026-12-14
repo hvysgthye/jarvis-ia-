@@ -14,6 +14,7 @@ Garantías:
 - Apagado ordenado (`RUNNING -> DRAINING -> STOPPED`) con `PRAGMA wal_checkpoint(PASSIVE)` y liberación de lock.
 """
 
+from collections import deque
 from dataclasses import dataclass
 from enum import Enum
 import os
@@ -163,7 +164,8 @@ class AutonomyDaemonStore:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA secure_delete = ON")
-        conn.execute("PRAGMA busy_timeout = 10000")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA synchronous = NORMAL")
         return conn
 
     def _init_schema(self) -> None:
@@ -969,7 +971,7 @@ class AutonomyDaemonRunner:
         self._lock = threading.RLock()
         self._state: DaemonLifecycleState = DaemonLifecycleState.INIT
         self._active_tick = threading.Event()
-        self._tick_durations_ms: List[float] = []
+        self._tick_durations_ms: "deque[float]" = deque(maxlen=1000)
         self._recovery_duration_ms: float = 0.0
         self._drain_duration_ms: float = 0.0
         self._counters: Dict[str, int] = {

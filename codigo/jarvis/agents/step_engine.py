@@ -51,7 +51,7 @@ class StepEngine:
     def _publish_event(self, event_type: str, correlation_id: str, causation_id: Optional[str], payload: Dict[str, Any], workspace_id: str):
         if self._event_bus:
             event = SystemEvent(
-                event_id=f"evt_{uuid.uuid4().hex[:8]}",
+                event_id=f"evt_{uuid.uuid4().hex}",
                 timestamp=time.time(),
                 correlation_id=correlation_id,
                 causation_id=causation_id,

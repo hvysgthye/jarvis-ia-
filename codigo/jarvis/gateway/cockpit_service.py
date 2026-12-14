@@ -10,11 +10,12 @@ Garantías:
 - Cero exposición de texto eliminado, secretos o PII en reportes de auditoría de borrado.
 """
 
+from collections import OrderedDict, deque
 from dataclasses import dataclass, replace
 from enum import Enum
 import threading
 import time
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Optional, Sequence, Tuple
 import uuid
 
 from jarvis.agents.contracts import BudgetSnapshot, ToolExecutionTrace
@@ -134,20 +135,29 @@ def _require_non_empty(value: str, field_name: str) -> str:
 class CockpitTelemetryService:
     """Servicio thread-safe de telemetría de presupuesto, aprobaciones ADR-002 y auditoría de borrado."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        max_budgets: int = 2000,
+        max_approvals: int = 2000,
+        max_audit_entries: int = 5000,
+    ) -> None:
         self._lock = threading.RLock()
-        # (workspace_id, user_id, mission_id) -> MissionBudgetTelemetry
-        self._budgets: Dict[Tuple[str, str, str], MissionBudgetTelemetry] = {}
-        # action_id -> PendingApprovalEntry
-        self._approvals: Dict[str, PendingApprovalEntry] = {}
-        # Registro auditable append-only de resoluciones ADR-002
-        self._approval_audit_log: List[ApprovalAuditRecord] = []
-        # (workspace_id, user_id, idempotency_key) -> ApprovalAuditRecord
-        self._idempotency_index: Dict[Tuple[str, str, str], ApprovalAuditRecord] = {}
-        # Registro auditable append-only de pruebas de borrado (solo metadatos, 0 contenido)
-        self._deletion_audit_log: List[DeletionAuditEntry] = []
-        # Registro auditable append-only de trazas de herramientas gobernadas (ADR-031)
-        self._tool_trace_log: List[ToolExecutionTrace] = []
+        self._max_budgets = max(10, int(max_budgets))
+        self._max_approvals = max(10, int(max_approvals))
+        self._max_audit_entries = max(10, int(max_audit_entries))
+        # (workspace_id, user_id, mission_id) -> MissionBudgetTelemetry (acotado LRU)
+        self._budgets: "OrderedDict[Tuple[str, str, str], MissionBudgetTelemetry]" = OrderedDict()
+        # action_id -> PendingApprovalEntry (acotado LRU)
+        self._approvals: "OrderedDict[str, PendingApprovalEntry]" = OrderedDict()
+        # Registro auditable acotado de resoluciones ADR-002
+        self._approval_audit_log: "deque[ApprovalAuditRecord]" = deque(maxlen=self._max_audit_entries)
+        # (workspace_id, user_id, idempotency_key) -> ApprovalAuditRecord (acotado LRU)
+        self._idempotency_index: "OrderedDict[Tuple[str, str, str], ApprovalAuditRecord]" = OrderedDict()
+        # Registro auditable acotado de pruebas de borrado (solo metadatos, 0 contenido)
+        self._deletion_audit_log: "deque[DeletionAuditEntry]" = deque(maxlen=self._max_audit_entries)
+        # Registro auditable acotado de trazas de herramientas gobernadas (ADR-031)
+        self._tool_trace_log: "deque[ToolExecutionTrace]" = deque(maxlen=self._max_audit_entries)
 
     def record_budget_snapshot(
         self,
@@ -186,7 +196,11 @@ class CockpitTelemetryService:
             captured_at=float(snapshot.captured_at),
         )
         with self._lock:
-            self._budgets[(ws, uid, snapshot.mission_id)] = entry
+            key = (ws, uid, snapshot.mission_id)
+            self._budgets[key] = entry
+            self._budgets.move_to_end(key)
+            while len(self._budgets) > self._max_budgets:
+                self._budgets.popitem(last=False)
         return entry
 
     def list_budgets(
@@ -243,6 +257,9 @@ class CockpitTelemetryService:
             if aid in self._approvals:
                 raise ApprovalConflictError(f"action_id ya registrado: {aid}")
             self._approvals[aid] = entry
+            self._approvals.move_to_end(aid)
+            while len(self._approvals) > self._max_approvals:
+                self._approvals.popitem(last=False)
         return entry
 
     def _refresh_expired_locked(self, now_ts: float) -> None:
@@ -358,6 +375,9 @@ class CockpitTelemetryService:
             self._approvals[aid] = replace(entry, status=target_decision)
             self._approval_audit_log.append(audit_record)
             self._idempotency_index[idem_scope] = audit_record
+            self._idempotency_index.move_to_end(idem_scope)
+            while len(self._idempotency_index) > self._max_audit_entries:
+                self._idempotency_index.popitem(last=False)
             return audit_record
 
     def record_deletion_report(

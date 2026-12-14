@@ -18,7 +18,7 @@ class ExperienceCollector:
 
     def record_experience(self, mission_id: str, action_taken: str, success: bool, metrics: Optional[Dict[str, float]] = None) -> Experience:
         exp = Experience(
-            experience_id=f"exp_{uuid.uuid4().hex[:8]}",
+            experience_id=f"exp_{uuid.uuid4().hex}",
             workspace_id="default",
             causation_id="unknown",
             correlation_id=mission_id,
@@ -43,7 +43,7 @@ class PatternMiner:
             successful_count = sum(1 for e in experiences if e.success)
             ratio = successful_count / len(experiences)
             p = Pattern(
-                pattern_id=f"pat_{uuid.uuid4().hex[:8]}",
+                pattern_id=f"pat_{uuid.uuid4().hex}",
                 workspace_id="default",
                 causation_id="unknown",
                 correlation_id="unknown",

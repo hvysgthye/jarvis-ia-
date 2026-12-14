@@ -36,24 +36,35 @@ class PersistentEventStore(EventStore):
         self._init_db()
 
     def _get_conn(self) -> sqlite3.Connection:
+        if self._closed:
+            raise EventStorageException("PersistentEventStore is closed.")
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            return conn
         with self._lock:
             if self._closed:
                 raise EventStorageException("PersistentEventStore is closed.")
-            if not hasattr(self._local, "conn"):
-                # WAL mode allows better concurrency; track all thread connections for deterministic close()
-                conn = sqlite3.connect(self.db_path, isolation_level=None, check_same_thread=False)
-                conn.execute("PRAGMA journal_mode=WAL")
+            conn = getattr(self._local, "conn", None)
+            if conn is None:
+                # WAL mode + busy_timeout + synchronous=NORMAL para lectores concurrentes sin bloqueo global
+                conn = sqlite3.connect(self.db_path, isolation_level=None, timeout=5.0, check_same_thread=False)
+                conn.execute("PRAGMA journal_mode = WAL")
+                conn.execute("PRAGMA busy_timeout = 5000")
+                conn.execute("PRAGMA synchronous = NORMAL")
                 self._local.conn = conn
                 self._connections.append(conn)
-            return self._local.conn
+            return conn
 
     def _init_db(self):
         if self.db_path and self.db_path != ":memory:" and not str(self.db_path).startswith("file:"):
             parent = os.path.dirname(os.path.abspath(self.db_path))
             if parent:
                 os.makedirs(parent, exist_ok=True)
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
         try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute("PRAGMA synchronous = NORMAL")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS system_events (
                     event_id TEXT PRIMARY KEY,
@@ -71,6 +82,12 @@ class PersistentEventStore(EventStore):
             """)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_workspace ON system_events(workspace_id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_type_workspace ON system_events(event_type, workspace_id)")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_events_ws_corr ON system_events(workspace_id, correlation_id, timestamp)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_events_ws_type_id ON system_events(workspace_id, event_type, timestamp DESC)"
+            )
             conn.commit()
         except sqlite3.Error as e:
             raise EventStorageException(f"Failed to initialize persistent store: {e}")
@@ -166,51 +183,160 @@ class PersistentEventStore(EventStore):
 
     def get(self, event_id: str, workspace_id: Optional[str] = None) -> Optional[SystemEvent]:
         self._validate_workspace(workspace_id)
-        with self._lock:
-            conn = self._get_conn()
-            try:
-                cursor = conn.execute("SELECT * FROM system_events WHERE event_id = ? AND workspace_id = ?", (event_id, workspace_id))
-                row = cursor.fetchone()
-                if row:
-                    return self._row_to_event(row)
-            except sqlite3.Error as e:
-                raise EventStorageException(f"Failed to get event: {e}")
-            return None
+        conn = self._get_conn()
+        try:
+            cursor = conn.execute(
+                "SELECT * FROM system_events WHERE event_id = ? AND workspace_id = ?",
+                (event_id, workspace_id),
+            )
+            row = cursor.fetchone()
+            if row:
+                return self._row_to_event(row)
+        except sqlite3.Error as e:
+            raise EventStorageException(f"Failed to get event: {e}")
+        return None
 
     def list(self, workspace_id: Optional[str] = None) -> List[SystemEvent]:
         self._validate_workspace(workspace_id)
-        with self._lock:
-            conn = self._get_conn()
-            try:
-                cursor = conn.execute("SELECT * FROM system_events WHERE workspace_id = ? ORDER BY timestamp ASC", (workspace_id,))
-                return [self._row_to_event(row) for row in cursor.fetchall()]
-            except sqlite3.Error as e:
-                raise EventStorageException(f"Failed to list events: {e}")
+        conn = self._get_conn()
+        try:
+            cursor = conn.execute(
+                "SELECT * FROM system_events WHERE workspace_id = ? ORDER BY timestamp ASC",
+                (workspace_id,),
+            )
+            return [self._row_to_event(row) for row in cursor.fetchall()]
+        except sqlite3.Error as e:
+            raise EventStorageException(f"Failed to list events: {e}")
 
     def query(self, event_type: str, workspace_id: Optional[str] = None) -> List[SystemEvent]:
         self._validate_workspace(workspace_id)
-        with self._lock:
-            conn = self._get_conn()
-            try:
-                cursor = conn.execute("SELECT * FROM system_events WHERE event_type = ? AND workspace_id = ? ORDER BY timestamp ASC", (event_type, workspace_id))
-                return [self._row_to_event(row) for row in cursor.fetchall()]
-            except sqlite3.Error as e:
-                raise EventStorageException(f"Failed to query events: {e}")
+        conn = self._get_conn()
+        try:
+            cursor = conn.execute(
+                "SELECT * FROM system_events WHERE event_type = ? AND workspace_id = ? ORDER BY timestamp ASC",
+                (event_type, workspace_id),
+            )
+            return [self._row_to_event(row) for row in cursor.fetchall()]
+        except sqlite3.Error as e:
+            raise EventStorageException(f"Failed to query events: {e}")
 
     def check_correlation_exists(self, correlation_id: str) -> bool:
-        with self._lock:
-            conn = self._get_conn()
-            cursor = conn.cursor()
-            cursor.execute("SELECT 1 FROM system_events WHERE correlation_id = ? LIMIT 1", (correlation_id,))
-            return cursor.fetchone() is not None
+        conn = self._get_conn()
+        cursor = conn.execute(
+            "SELECT 1 FROM system_events WHERE correlation_id = ? LIMIT 1",
+            (correlation_id,),
+        )
+        return cursor.fetchone() is not None
 
     def get_events_by_correlation(self, correlation_id: str, workspace_id: str) -> List[SystemEvent]:
         self._validate_workspace(workspace_id)
-        with self._lock:
-            conn = self._get_conn()
-            cursor = conn.cursor()
-            cursor.execute("SELECT * FROM system_events WHERE workspace_id = ? AND correlation_id = ? ORDER BY timestamp ASC", (workspace_id, correlation_id))
-            return [self._row_to_event(r) for r in cursor.fetchall()]
+        conn = self._get_conn()
+        cursor = conn.execute(
+            "SELECT * FROM system_events WHERE workspace_id = ? AND correlation_id = ? ORDER BY timestamp ASC",
+            (workspace_id, correlation_id),
+        )
+        return [self._row_to_event(r) for r in cursor.fetchall()]
+
+    def list_mission_summaries(
+        self,
+        workspace_id: str,
+        *,
+        limit: int = 25,
+        cursor: Optional[float] = None,
+    ) -> Tuple[List[dict], Optional[float]]:
+        """
+        Paginación SQL O(limit) de misiones recientes por workspace sin cargar el historial completo en RAM.
+        Retorna `(summaries, next_cursor)` ordenados por `updated_at DESC`.
+        """
+        self._validate_workspace(workspace_id)
+        page_size = max(1, min(int(limit), 200))
+        conn = self._get_conn()
+        try:
+            if cursor is not None:
+                corr_rows = conn.execute(
+                    """
+                    SELECT correlation_id, MAX(timestamp) AS max_ts
+                    FROM system_events
+                    WHERE workspace_id = ? AND correlation_id != ''
+                    GROUP BY correlation_id
+                    HAVING MAX(timestamp) < ?
+                    ORDER BY max_ts DESC
+                    LIMIT ?
+                    """,
+                    (workspace_id, float(cursor), page_size + 1),
+                ).fetchall()
+            else:
+                corr_rows = conn.execute(
+                    """
+                    SELECT correlation_id, MAX(timestamp) AS max_ts
+                    FROM system_events
+                    WHERE workspace_id = ? AND correlation_id != ''
+                    GROUP BY correlation_id
+                    ORDER BY max_ts DESC
+                    LIMIT ?
+                    """,
+                    (workspace_id, page_size + 1),
+                ).fetchall()
+
+            has_more = len(corr_rows) > page_size
+            page_corrs = corr_rows[:page_size]
+            if not page_corrs:
+                return [], None
+
+            corr_ids = [str(r[0]) for r in page_corrs]
+            placeholders = ",".join("?" for _ in corr_ids)
+            evt_rows = conn.execute(
+                f"""
+                SELECT correlation_id, event_type, timestamp, payload
+                FROM system_events
+                WHERE workspace_id = ? AND correlation_id IN ({placeholders})
+                ORDER BY timestamp ASC, rowid ASC
+                """,
+                (workspace_id, *corr_ids),
+            ).fetchall()
+        except sqlite3.Error as e:
+            raise EventStorageException(f"Failed to list mission summaries: {e}")
+
+        grouped: dict[str, dict[str, Any]] = {}
+        for cid, max_ts in page_corrs:
+            grouped[str(cid)] = {
+                "mission_id": str(cid),
+                "workspace_id": workspace_id,
+                "intent": "",
+                "event_types": [],
+                "updated_at": float(max_ts),
+                "pending_action": None,
+                "last_output": None,
+            }
+
+        for cid, etype, ts, raw_payload in evt_rows:
+            bucket = grouped.get(str(cid))
+            if bucket is None:
+                continue
+            bucket["event_types"].append(str(etype))
+            bucket["updated_at"] = max(bucket["updated_at"], float(ts))
+            try:
+                payload = json.loads(raw_payload) if raw_payload else {}
+            except json.JSONDecodeError:
+                payload = {}
+            if etype == "MissionReceived" and isinstance(payload, dict):
+                bucket["intent"] = str(payload.get("intent", ""))[:240]
+            elif etype == "ConfirmationRequested" and isinstance(payload, dict):
+                bucket["pending_action"] = {
+                    "tool": payload.get("tool") or payload.get("action") or "sensitive_action",
+                    "reason": payload.get("reason") or payload.get("description") or "Confirmation required",
+                }
+            elif etype in ("MissionCompleted", "MissionFailed", "MissionRejected") and isinstance(payload, dict):
+                bucket["last_output"] = (
+                    payload.get("output")
+                    or payload.get("text_output")
+                    or payload.get("reason")
+                    or payload.get("error")
+                )
+
+        summaries = [grouped[cid] for cid in corr_ids if cid in grouped]
+        next_cursor = float(page_corrs[-1][1]) if has_more and page_corrs else None
+        return summaries, next_cursor
 
     def get_events_after_rowid(
         self,
@@ -242,12 +368,11 @@ class PersistentEventStore(EventStore):
 
         query += " ORDER BY rowid ASC"
 
-        with self._lock:
-            conn = self._get_conn()
-            try:
-                rows = conn.execute(query, tuple(params)).fetchall()
-            except sqlite3.Error as e:
-                raise EventStorageException(f"Failed to replay events after rowid {last_rowid}: {e}")
+        conn = self._get_conn()
+        try:
+            rows = conn.execute(query, tuple(params)).fetchall()
+        except sqlite3.Error as e:
+            raise EventStorageException(f"Failed to replay events after rowid {last_rowid}: {e}")
 
         results: List[Tuple[int, SystemEvent]] = []
         for row in rows:

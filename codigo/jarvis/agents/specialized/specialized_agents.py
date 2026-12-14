@@ -66,7 +66,7 @@ class _BaseSpecializedAgent(BaseAgent):
         elapsed = max(0.0, now - start_time) if start_time is not None else 0.0
         steps = list(steps_history or [])
         report = ExecutionReport(
-            report_id=f"rep_{uuid.uuid4().hex[:8]}",
+            report_id=f"rep_{uuid.uuid4().hex}",
             task_id=request.task_id,
             mission_id=request.mission_id,
             agent_type=self.agent_type,

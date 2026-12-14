@@ -113,7 +113,7 @@ class AgentExecutor:
     def _publish_event(self, event_type: str, correlation_id: str, causation_id: Optional[str], payload: Dict[str, Any], workspace_id: str) -> Optional[SystemEvent]:
         if self._event_bus:
             event = SystemEvent(
-                event_id=f"evt_{uuid.uuid4().hex[:8]}",
+                event_id=f"evt_{uuid.uuid4().hex}",
                 timestamp=time.time(),
                 correlation_id=correlation_id,
                 causation_id=causation_id,
@@ -281,7 +281,7 @@ class AgentExecutor:
             )
 
             report = ExecutionReport(
-                report_id=f"rep_{uuid.uuid4().hex[:8]}",
+                report_id=f"rep_{uuid.uuid4().hex}",
                 task_id=request.task_id,
                 mission_id=request.mission_id,
                 agent_type=request.agent_type,
@@ -311,7 +311,7 @@ class AgentExecutor:
             total_time = time.time() - start_time
             self._publish_event("AgentRequiresConfirmation", correlation_id=request.mission_id, causation_id=current_cause if current_cause else request.task_id, payload={"reason": e.message}, workspace_id=request.execution_context.workspace_id)
             report = ExecutionReport(
-                report_id=f"rep_{uuid.uuid4().hex[:8]}",
+                report_id=f"rep_{uuid.uuid4().hex}",
                 task_id=request.task_id,
                 mission_id=request.mission_id,
                 agent_type=request.agent_type,
@@ -338,7 +338,7 @@ class AgentExecutor:
             total_time = time.time() - start_time
             self._publish_event("AgentFailed", correlation_id=request.mission_id, causation_id=current_cause if current_cause else request.task_id, payload={"error": e.message}, workspace_id=request.execution_context.workspace_id)
             report = ExecutionReport(
-                report_id=f"rep_{uuid.uuid4().hex[:8]}",
+                report_id=f"rep_{uuid.uuid4().hex}",
                 task_id=request.task_id,
                 mission_id=request.mission_id,
                 agent_type=request.agent_type,
@@ -363,7 +363,7 @@ class AgentExecutor:
             total_time = time.time() - start_time
             # No podemos publicar evento de fallo porque la infraestructura falló o el payload era inválido
             report = ExecutionReport(
-                report_id=f"rep_{uuid.uuid4().hex[:8]}",
+                report_id=f"rep_{uuid.uuid4().hex}",
                 task_id=request.task_id,
                 mission_id=request.mission_id,
                 agent_type=request.agent_type,

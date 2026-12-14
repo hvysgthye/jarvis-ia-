@@ -140,7 +140,7 @@ class OutputParser:
             raise ValueError("Workspace injection detected. Aborting parsing.")
             
         h = Hypothesis(
-            hypothesis_id=f"hyp_{uuid.uuid4().hex[:8]}",
+            hypothesis_id=f"hyp_{uuid.uuid4().hex}",
             description=str(data["hypothesis_description"]),
             confidence_score=float(data["confidence"]),
             target_capability=str(data["target_capability"]),
@@ -148,7 +148,7 @@ class OutputParser:
             required_steps=[]
         )
         return ReasoningPlan(
-            plan_id=f"rplan_{uuid.uuid4().hex[:8]}",
+            plan_id=f"rplan_{uuid.uuid4().hex}",
             selected_hypothesis=h,
             rationale=str(data["rationale"]),
             confidence=float(data["confidence"])
@@ -163,7 +163,7 @@ class OutputParser:
                 
         import time
         return ReflectionReport(
-            reflection_id=f"refl_{uuid.uuid4().hex[:8]}",
+            reflection_id=f"refl_{uuid.uuid4().hex}",
             mission_id=mission_id,
             what_worked=data["what_worked"],
             what_failed=data["what_failed"],

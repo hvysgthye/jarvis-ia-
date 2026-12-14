@@ -16,8 +16,16 @@ class WorkspaceRegistry:
     _db_path: Optional[str] = None
 
     @classmethod
-    def _ensure_schema(cls, db_path: str) -> None:
+    def _connect(cls, db_path: str) -> sqlite3.Connection:
         conn = sqlite3.connect(db_path, timeout=5.0)
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        return conn
+
+    @classmethod
+    def _ensure_schema(cls, db_path: str) -> None:
+        conn = cls._connect(db_path)
         try:
             conn.execute(
                 """
@@ -61,7 +69,7 @@ class WorkspaceRegistry:
             if not parent.exists():
                 parent.mkdir(parents=True, exist_ok=True)
             cls._ensure_schema(db_path)
-            conn = sqlite3.connect(db_path, timeout=5.0)
+            conn = cls._connect(db_path)
             try:
                 rows = conn.execute("SELECT workspace_id FROM authorized_workspaces").fetchall()
                 for (ws_id,) in rows:
@@ -78,7 +86,7 @@ class WorkspaceRegistry:
             if not db_path:
                 return
             cls._ensure_schema(db_path)
-            conn = sqlite3.connect(db_path, timeout=5.0)
+            conn = cls._connect(db_path)
             try:
                 rows = conn.execute("SELECT workspace_id FROM authorized_workspaces").fetchall()
                 for (ws_id,) in rows:
@@ -95,7 +103,7 @@ class WorkspaceRegistry:
             db_path = cls._db_available()
             if db_path:
                 cls._ensure_schema(db_path)
-                conn = sqlite3.connect(db_path, timeout=5.0)
+                conn = cls._connect(db_path)
                 try:
                     conn.execute(
                         "INSERT OR IGNORE INTO authorized_workspaces (workspace_id, created_at) VALUES (?, ?)",
@@ -120,7 +128,7 @@ class WorkspaceRegistry:
             db_path = cls._db_available()
             if db_path:
                 cls._ensure_schema(db_path)
-                conn = sqlite3.connect(db_path, timeout=5.0)
+                conn = cls._connect(db_path)
                 try:
                     conn.execute(
                         "DELETE FROM authorized_workspaces WHERE workspace_id = ?",

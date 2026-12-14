@@ -29,9 +29,11 @@ class ConversationStore:
             parent = os.path.dirname(os.path.abspath(self.db_path))
             if parent:
                 os.makedirs(parent, exist_ok=True)
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute("PRAGMA synchronous = NORMAL")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS conversation_turns (
@@ -58,8 +60,10 @@ class ConversationStore:
                 raise RuntimeError("ConversationStore is closed.")
             conn = getattr(self._local, "conn", None)
             if conn is None:
-                conn = sqlite3.connect(self.db_path, isolation_level=None, check_same_thread=False)
-                conn.execute("PRAGMA journal_mode=WAL")
+                conn = sqlite3.connect(self.db_path, isolation_level=None, timeout=5.0, check_same_thread=False)
+                conn.execute("PRAGMA journal_mode = WAL")
+                conn.execute("PRAGMA busy_timeout = 5000")
+                conn.execute("PRAGMA synchronous = NORMAL")
                 self._local.conn = conn
                 self._connections.append(conn)
             return conn
@@ -75,7 +79,7 @@ class ConversationStore:
                 conn = self._get_conn()
                 conn.execute(
                     "INSERT INTO conversation_turns (turn_id, workspace_id, session_id, role, content, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
-                    (f"turn_{uuid.uuid4().hex[:8]}", ws, sid, role, str(content), now),
+                    (f"turn_{uuid.uuid4().hex}", ws, sid, role, str(content), now),
                 )
             else:
                 turns = self._memory_turns.setdefault((ws, sid), [])

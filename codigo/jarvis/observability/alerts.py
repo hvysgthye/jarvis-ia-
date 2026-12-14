@@ -17,7 +17,7 @@ class AlertManager:
 
     def raise_alert(self, severity: str, component: str, reason: str) -> Alert:
         alert = Alert(
-            alert_id=f"alt_{uuid.uuid4().hex[:8]}",
+            alert_id=f"alt_{uuid.uuid4().hex}",
             severity=severity,
             component=component,
             reason=reason,

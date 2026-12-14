@@ -13,7 +13,7 @@ class SkillExtractor:
 
     def extract_skill(self, pattern: Pattern, skill_name: str, steps: List[str]) -> Skill:
         return Skill(
-            skill_id=f"sk_{uuid.uuid4().hex[:8]}",
+            skill_id=f"sk_{uuid.uuid4().hex}",
             workspace_id=pattern.workspace_id,
             causation_id=pattern.causation_id,
             correlation_id=pattern.correlation_id,

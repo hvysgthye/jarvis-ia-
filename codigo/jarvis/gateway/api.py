@@ -48,7 +48,11 @@ from jarvis.core.confirmation_store import RESERVED_CONFIRMATION_KEYS
 from jarvis.core.exceptions import CoreException
 from jarvis.core.lifecycle import CoreState
 from jarvis.events.contracts import SystemEvent
-from jarvis.events.exceptions import SecurityPolicyException, WorkspaceAccessDeniedException
+from jarvis.events.exceptions import (
+    EventBusBackpressureException,
+    SecurityPolicyException,
+    WorkspaceAccessDeniedException,
+)
 from jarvis.events.subscribers import EventSubscriber, SubscriberPool
 from jarvis.events.workspace_registry import WorkspaceRegistry
 from jarvis.memory.contracts import EvaluationVerdict, MemoryQuery, MemoryType, PrivacyClassification
@@ -242,7 +246,8 @@ _rag_store_override: Optional[LocalRAGStore] = None
 _default_rag_store: Optional[LocalRAGStore] = None
 _voice_pipeline_override: Optional[LocalVoicePipeline] = None
 _rag_delete_lock = threading.RLock()
-_rag_delete_idempotency: dict[tuple[str, str, str], tuple[str, dict[str, Any]]] = {}
+_RAG_DELETE_IDEMPOTENCY_MAX = 2048
+_rag_delete_idempotency: "OrderedDict[tuple[str, str, str], tuple[str, dict[str, Any]]]" = OrderedDict()
 _sync_endpoints_registry: dict[str, SyncNodeEndpoint] = {}
 
 
@@ -777,6 +782,13 @@ def create_mission(
 
     try:
         bus.publish(evt)
+    except EventBusBackpressureException as bp_exc:
+        _logger.warning("EventBus backpressure in workspace '%s': %s", ws_id, bp_exc)
+        raise HTTPException(
+            status_code=503,
+            detail="Event queue overloaded; please retry shortly",
+            headers={"Retry-After": "2"},
+        )
     except (WorkspaceAccessDeniedException, SecurityPolicyException) as exc:
         _logger.warning("Mission rejected by security/governance policy in workspace '%s': %s", ws_id, exc)
         raise HTTPException(status_code=403, detail="Operation denied by security policy")
@@ -1179,17 +1191,40 @@ def prometheus_metrics(
 @app.get("/api/v1/missions")
 async def list_workspace_missions(
     limit: int = Query(default=25, ge=1, le=100),
+    cursor: Optional[float] = Query(default=None),
     x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
     authorization: Optional[str] = Header(None, alias="Authorization"),
     container: Any = Depends(get_container),
 ):
-    """Lista misiones recientes del workspace autenticado sin fuga multi-tenant."""
+    """Lista misiones recientes del workspace con paginación SQL O(limit) sin fuga multi-tenant."""
     ws_id = x_workspace_id.strip()
     _authenticate_http_request(authorization, ws_id, "read", container)
     if not WorkspaceRegistry.is_authorized(ws_id):
         raise HTTPException(status_code=403, detail="Workspace not authorized")
 
     store = container.resolve("EventStore")
+    if hasattr(store, "list_mission_summaries"):
+        raw_summaries, next_cursor = await anyio.to_thread.run_sync(
+            lambda: store.list_mission_summaries(ws_id, limit=limit, cursor=cursor)
+        )
+        missions = []
+        for data in raw_summaries:
+            evt_types = data["event_types"]
+            status_label = _derive_mission_status(evt_types)
+            missions.append(
+                {
+                    "mission_id": data["mission_id"],
+                    "workspace_id": data["workspace_id"],
+                    "status": status_label,
+                    "intent": data["intent"],
+                    "updated_at": data["updated_at"],
+                    "last_event_type": evt_types[-1] if evt_types else "",
+                    "pending_action": data["pending_action"] if status_label == "AWAITING_CONFIRMATION" else None,
+                    "last_output": data["last_output"],
+                }
+            )
+        return {"workspace_id": ws_id, "missions": missions, "next_cursor": next_cursor}
+
     events = await anyio.to_thread.run_sync(store.list, ws_id)
 
     grouped: dict = {}
@@ -1224,6 +1259,8 @@ async def list_workspace_missions(
 
     missions = []
     for data in grouped.values():
+        if cursor is not None and data["updated_at"] >= cursor:
+            continue
         evt_types = data["event_types"]
         status_label = _derive_mission_status(evt_types)
         missions.append(
@@ -1239,7 +1276,9 @@ async def list_workspace_missions(
             }
         )
     missions.sort(key=lambda item: item["updated_at"], reverse=True)
-    return {"workspace_id": ws_id, "missions": missions[:limit]}
+    page = missions[:limit]
+    next_cursor = page[-1]["updated_at"] if len(missions) > limit and page else None
+    return {"workspace_id": ws_id, "missions": page, "next_cursor": next_cursor}
 
 
 @app.get("/api/v1/system/status")
@@ -2368,8 +2407,8 @@ async def list_gmail_messages_quick(
     agent_engine = container.resolve("AgentEngine")
     gmail_cap = agent_engine.capability_registry.resolve("GMAIL_CAPABILITY")
     req = AgentTaskRequest(
-        task_id=f"gw_gm_{uuid.uuid4().hex[:8]}",
-        mission_id=f"gw_gm_{uuid.uuid4().hex[:8]}",
+        task_id=f"gw_gm_{uuid.uuid4().hex}",
+        mission_id=f"gw_gm_{uuid.uuid4().hex}",
         agent_type="GMAIL_CAPABILITY",
         objective="Listar correos Gmail",
         parameters={"action": "list_messages", "query": resolved_query, "max_results": max_results},
@@ -2422,8 +2461,8 @@ async def list_gdrive_files_quick(
     agent_engine = container.resolve("AgentEngine")
     drive_cap = agent_engine.capability_registry.resolve("GDRIVE_CAPABILITY")
     req = AgentTaskRequest(
-        task_id=f"gw_gd_{uuid.uuid4().hex[:8]}",
-        mission_id=f"gw_gd_{uuid.uuid4().hex[:8]}",
+        task_id=f"gw_gd_{uuid.uuid4().hex}",
+        mission_id=f"gw_gd_{uuid.uuid4().hex}",
         agent_type="GDRIVE_CAPABILITY",
         objective="Listar archivos Google Drive",
         parameters={
@@ -2541,6 +2580,65 @@ async def create_system_backup(
         "scheduler": _to_json_safe(scheduler),
         "backups": _to_json_safe(backups),
     }
+
+
+@app.post("/api/v1/system/backups/bundle")
+async def create_system_backup_bundle(
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Crea un bundle atómico verificado (SHA-256 + integrity_check) de todas las bases SQLite activas."""
+    ws_id = x_workspace_id.strip()
+    _authenticate_http_request(authorization, ws_id, "write", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    bm = container.resolve("BackupManager")
+    try:
+        bundle = await anyio.to_thread.run_sync(bm.create_multi_db_bundle)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    backups = await anyio.to_thread.run_sync(bm.list_sqlite_backups)
+    return {
+        "workspace_id": ws_id,
+        "bundle": _to_json_safe(bundle),
+        "backups": _to_json_safe(backups),
+    }
+
+
+class BackupRestorePayload(BaseModel):
+    bundle_id: str = Field(..., min_length=1, max_length=200)
+
+
+@app.post("/api/v1/system/backups/restore")
+async def restore_system_backup_bundle(
+    payload: BackupRestorePayload,
+    x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Restaura un bundle multi-DB verificado en vivo mediante `sqlite3.Connection.backup()` (requiere permiso 'approve')."""
+    ws_id = x_workspace_id.strip()
+    _authenticate_http_request(authorization, ws_id, "approve", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    bundle_id = payload.bundle_id.strip()
+    if "/" in bundle_id or "\\" in bundle_id or ".." in bundle_id or not bundle_id.startswith("jarvis_bundle_"):
+        raise HTTPException(status_code=400, detail="Invalid bundle_id")
+
+    bm = container.resolve("BackupManager")
+    backups_root = os.path.realpath(bm._resolve_backup_dir())
+    bundle_path = os.path.realpath(os.path.join(backups_root, bundle_id))
+    if os.path.commonpath([backups_root, bundle_path]) != backups_root or not os.path.isdir(bundle_path):
+        raise HTTPException(status_code=404, detail="Backup bundle not found")
+
+    try:
+        report = await anyio.to_thread.run_sync(bm.restore_bundle, bundle_path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"workspace_id": ws_id, **_to_json_safe(report)}
 
 
 def _run_deep_io_probe(component: str, probe_fn: Callable[[], dict]) -> dict:
@@ -3623,6 +3721,9 @@ def intelligence_delete_document(
     }
     with _rag_delete_lock:
         _rag_delete_idempotency[idem_scope] = (document_id, response_body)
+        _rag_delete_idempotency.move_to_end(idem_scope)
+        while len(_rag_delete_idempotency) > _RAG_DELETE_IDEMPOTENCY_MAX:
+            _rag_delete_idempotency.popitem(last=False)
     return response_body
 
 

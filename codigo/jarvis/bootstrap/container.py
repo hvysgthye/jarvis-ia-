@@ -245,11 +245,26 @@ class DependencyContainer:
         from jarvis.persistence.sqlite_snapshot_engine import SQLiteSnapshotEngine
 
         backup_retention = int(os.environ.get("JARVIS_BACKUP_RETENTION", "7") or 7)
+        if cfg.infrastructure_mode == "real":
+            extra_dbs = {
+                "vector": cfg.vector_db_path,
+                "telemetry": getattr(cfg, "telemetry_db_path", "telemetry.db"),
+                "rag": SystemProviders._resolve_sqlite_sibling(cfg, "JARVIS_RAG_DB_PATH", "rag_local.db"),
+                "sync_outbox": SystemProviders._resolve_sqlite_sibling(
+                    cfg, "JARVIS_SYNC_OUTBOX_DB_PATH", "sync_outbox.db"
+                ),
+            }
+            bm_vault_path = vault_path
+        else:
+            extra_dbs = {}
+            bm_vault_path = None
         container.register_factory(
             "BackupManager",
-            lambda c, _ret=backup_retention: BackupManager(
+            lambda c, _ret=backup_retention, _extra=extra_dbs, _vp=bm_vault_path: BackupManager(
                 db_path=cfg.db_path if cfg.infrastructure_mode == "real" else None,
                 max_backups=_ret,
+                extra_db_paths=_extra,
+                vault_path=_vp,
             ),
             Scope.SINGLETON,
         )

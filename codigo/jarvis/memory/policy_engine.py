@@ -36,7 +36,7 @@ class MemoryPolicyEngine:
                 reason="Violacin de poltica: se detectaron credenciales o secretos en el contenido."
             )
             
-        memory_id = f"mem_{uuid.uuid4().hex[:8]}"
+        memory_id = f"mem_{uuid.uuid4().hex}"
 
         requires_perm_ack = any(
             re.search(rf"\b{kw}\b", content_clean.lower()) for kw in self.PERMANENT_KEYWORDS

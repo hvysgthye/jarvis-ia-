@@ -25,8 +25,10 @@ class SQLiteSnapshotEngine(SnapshotEngine):
                 raise RuntimeError("SQLiteSnapshotEngine is closed.")
             conn = getattr(self._local, "conn", None)
             if conn is None:
-                conn = sqlite3.connect(self.db_path, isolation_level=None)
-                conn.execute("PRAGMA journal_mode=WAL")
+                conn = sqlite3.connect(self.db_path, isolation_level=None, timeout=5.0)
+                conn.execute("PRAGMA journal_mode = WAL")
+                conn.execute("PRAGMA busy_timeout = 5000")
+                conn.execute("PRAGMA synchronous = NORMAL")
                 self._local.conn = conn
                 self._connections.append(conn)
             return conn
@@ -36,8 +38,11 @@ class SQLiteSnapshotEngine(SnapshotEngine):
             parent = os.path.dirname(os.path.abspath(self.db_path))
             if parent:
                 os.makedirs(parent, exist_ok=True)
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
         try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute("PRAGMA synchronous = NORMAL")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS mission_checkpoints (
@@ -55,7 +60,7 @@ class SQLiteSnapshotEngine(SnapshotEngine):
             conn.close()
 
     def create_snapshot(self, runtime_id: str, state_name: str, payload: Dict[str, Any]) -> SnapshotData:
-        snap_id = f"snap_{uuid.uuid4().hex[:8]}"
+        snap_id = f"snap_{uuid.uuid4().hex}"
         timestamp = time.time()
         conn = self._get_conn()
         conn.execute(

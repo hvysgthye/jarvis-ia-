@@ -13,7 +13,7 @@ class RequestNormalizer:
     """Transforma InboundChannelRequest en la estructura tipada e inmutable CoreRequest."""
 
     def normalize(self, request: InboundChannelRequest) -> CoreRequest:
-        req_id = f"req_{uuid.uuid4().hex[:8]}"
+        req_id = f"req_{uuid.uuid4().hex}"
         timestamp_now = request.timestamp if request.timestamp > 0 else time.time()
 
         metadata = request.channel_metadata.copy() if request.channel_metadata else {}
