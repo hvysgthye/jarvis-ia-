@@ -158,12 +158,13 @@ class StepEngine:
         # 4. Validar política (ADR-002)
         self.validate_policy(request, tool)
 
-        self._publish_event("StepStarted", correlation_id=request.task_id, causation_id=request.task_id, payload={"tool_id": tool_id}, workspace_id=ctx.workspace_id)
+        corr_id = request.mission_id or request.task_id
+        self._publish_event("StepStarted", correlation_id=corr_id, causation_id=request.task_id, payload={"tool_id": tool_id}, workspace_id=ctx.workspace_id)
 
         # 5. Ejecutar herramienta determinista (con ToolCache aislado por workspace)
         call_id = f"call_{state.current_step_index + 1}_{tool.tool_id}"
         tool_call = ToolCall(call_id=call_id, tool_name=tool.name, parameters=parameters)
-        self._publish_event("ToolCalled", correlation_id=request.task_id, causation_id=request.task_id, payload={"tool_name": tool.name}, workspace_id=ctx.workspace_id)
+        self._publish_event("ToolCalled", correlation_id=corr_id, causation_id=request.task_id, payload={"tool_name": tool.name}, workspace_id=ctx.workspace_id)
 
         cache_key = None
         tool_res = None
@@ -178,9 +179,9 @@ class StepEngine:
                 elif cache_key is not None:
                     self._tool_cache.put_scoped(ctx.workspace_id, cache_key, tool_res)
         if tool_res.success:
-            self._publish_event("ToolSucceeded", correlation_id=request.task_id, causation_id=request.task_id, payload={"tool_name": tool.name}, workspace_id=ctx.workspace_id)
+            self._publish_event("ToolSucceeded", correlation_id=corr_id, causation_id=request.task_id, payload={"tool_name": tool.name}, workspace_id=ctx.workspace_id)
         else:
-            self._publish_event("ToolFailed", correlation_id=request.task_id, causation_id=request.task_id, payload={"tool_name": tool.name, "error": tool_res.error_message}, workspace_id=ctx.workspace_id)
+            self._publish_event("ToolFailed", correlation_id=corr_id, causation_id=request.task_id, payload={"tool_name": tool.name, "error": tool_res.error_message}, workspace_id=ctx.workspace_id)
 
         step_res = StepResult(
             step_index=state.current_step_index + 1,
@@ -194,6 +195,6 @@ class StepEngine:
         # 6. Registrar en estado local
         new_state = state.add_step_result(step_res)
         
-        self._publish_event("StepExecuted", correlation_id=request.task_id, causation_id=request.task_id, payload={"success": step_res.success}, workspace_id=ctx.workspace_id)
+        self._publish_event("StepExecuted", correlation_id=corr_id, causation_id=request.task_id, payload={"success": step_res.success}, workspace_id=ctx.workspace_id)
 
         return step_res, new_state

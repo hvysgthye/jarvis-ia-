@@ -810,27 +810,144 @@ class IntelligenceGateway:
             selected_model = request.model or adapter.config.model
             provider_label = "local"
         else:
-            if request.prefer_local and self._local_adapter is not None and is_trusted_local_base_url(self._local_adapter.config.base_url):
-                adapter = self._local_adapter
-                provider_label = "local"
-            elif self._remote_adapter is not None:
-                adapter = self._remote_adapter
-                provider_label = "remote"
-            elif self._local_adapter is not None and is_trusted_local_base_url(self._local_adapter.config.base_url):
-                adapter = self._local_adapter
-                provider_label = "local"
+            candidates: List[Tuple[str, OpenAICompatibleAdapter]] = []
+            if request.prefer_local:
+                if self._local_adapter is not None and is_trusted_local_base_url(self._local_adapter.config.base_url):
+                    candidates.append(("local", self._local_adapter))
+                if self._remote_adapter is not None:
+                    candidates.append(("remote", self._remote_adapter))
             else:
+                if self._remote_adapter is not None:
+                    candidates.append(("remote", self._remote_adapter))
+                if self._local_adapter is not None and is_trusted_local_base_url(self._local_adapter.config.base_url):
+                    candidates.append(("local", self._local_adapter))
+
+            if not candidates:
                 raise GatewayRoutingViolationError(
                     "No hay proveedores configurados en IntelligenceGateway.",
                     reason="no_providers_configured",
                     privacy_scope=scope,
                     workspace_id=ws,
                 )
+
+            if len(candidates) > 1:
+                last_exc: Optional[Exception] = None
+                selected_stream: Optional[Iterator[str]] = None
+                selected_rag_sids: Tuple[str, ...] = ()
+                selected_rag_alerts: Tuple[str, ...] = ()
+                resolved_model = ""
+
+                for cand_label, cand_adapter in candidates:
+                    cand_model = request.model or cand_adapter.config.model
+                    eff_messages, rag_sids, rag_alerts = self._augment_messages_with_rag(
+                        request,
+                        workspace_id=ws,
+                        user_id=uid,
+                        routed_local=(cand_label == "local"),
+                    )
+                    adapter_req = OpenAICompatibleRequest(
+                        messages=eff_messages,
+                        model=cand_model,
+                        temperature=request.temperature,
+                        max_tokens=request.max_tokens,
+                        privacy_scope=scope,
+                        workspace_id=ws,
+                        stream=True,
+                    )
+                    cand_raw_stream: Optional[Iterator[str]] = None
+                    try:
+                        cand_raw_stream = cand_adapter.stream_chat_complete(adapter_req)
+                        cand_iter = iter(cand_raw_stream)
+                        try:
+                            first_chunk: Optional[str] = next(cand_iter)
+                            has_first = True
+                        except StopIteration:
+                            first_chunk = None
+                            has_first = False
+
+                        class _PrefetchedStream:
+                            def __init__(
+                                self,
+                                first: Optional[str],
+                                present: bool,
+                                iterator: Iterator[str],
+                                closable: Any,
+                            ) -> None:
+                                self._first = first
+                                self._present = present
+                                self._iterator = iterator
+                                self._closable = closable
+
+                            def __iter__(self) -> Iterator[str]:
+                                return self
+
+                            def __next__(self) -> str:
+                                if self._present:
+                                    self._present = False
+                                    assert self._first is not None
+                                    return self._first
+                                return next(self._iterator)
+
+                            def close(self) -> None:
+                                close_fn = getattr(self._closable, "close", None)
+                                if callable(close_fn):
+                                    close_fn()
+
+                        provider_label = cand_label
+                        resolved_model = cand_model
+                        selected_rag_sids = rag_sids
+                        selected_rag_alerts = rag_alerts
+                        selected_stream = _PrefetchedStream(first_chunk, has_first, cand_iter, cand_raw_stream)
+                        break
+                    except PrivacyEgressViolationError as exc:
+                        raise GatewayRoutingViolationError(
+                            sanitize_secrets(str(exc), known_secrets),
+                            reason="privacy_egress_violation",
+                            privacy_scope=scope,
+                            workspace_id=ws,
+                        ) from exc
+                    except Exception as exc:  # noqa: BLE001
+                        close_fn = getattr(cand_raw_stream, "close", None)
+                        if callable(close_fn):
+                            try:
+                                close_fn()
+                            except Exception as _close_exc:  # noqa: BLE001
+                                _logger.debug("Suppressed non-fatal exception: %s", _close_exc)
+                        last_exc = exc
+                        continue
+
+                if selected_stream is None:
+                    raise RuntimeError(
+                        sanitize_secrets(
+                            f"Todos los proveedores de IntelligenceGateway fallaron en streaming: {last_exc}",
+                            known_secrets,
+                        )
+                    ) from last_exc
+
+                return self._stream_event_generator(
+                    raw_stream=selected_stream,
+                    request_id=req_id,
+                    workspace_id=ws,
+                    user_id=uid,
+                    provider_label=provider_label,
+                    model=resolved_model,
+                    privacy_scope=scope,
+                    degraded_model=degraded_model,
+                    route_name=effective_route,
+                    known_secrets=known_secrets,
+                    cancel_event=cancel_event or threading.Event(),
+                    max_queue_size=int(max_queue_size),
+                    consumer_timeout_s=float(consumer_timeout_s),
+                    rag_source_ids=selected_rag_sids,
+                    rag_injection_alerts=selected_rag_alerts,
+                )
+
+            provider_label, adapter = candidates[0]
             selected_model = request.model or adapter.config.model
 
         assert adapter is not None
         resolved_model = selected_model or adapter.config.model
-        eff_messages, _rag_sids, _rag_alerts = self._augment_messages_with_rag(
+        eff_messages, rag_sids, rag_alerts = self._augment_messages_with_rag(
             request,
             workspace_id=ws,
             user_id=uid,
@@ -871,6 +988,8 @@ class IntelligenceGateway:
             cancel_event=cancel_event or threading.Event(),
             max_queue_size=int(max_queue_size),
             consumer_timeout_s=float(consumer_timeout_s),
+            rag_source_ids=rag_sids,
+            rag_injection_alerts=rag_alerts,
         )
 
     def _stream_event_generator(
@@ -889,6 +1008,8 @@ class IntelligenceGateway:
         cancel_event: threading.Event,
         max_queue_size: int,
         consumer_timeout_s: float,
+        rag_source_ids: Tuple[str, ...] = (),
+        rag_injection_alerts: Tuple[str, ...] = (),
     ) -> Iterator[IntelligenceStreamEvent]:
         chunk_queue: "queue.Queue[str]" = queue.Queue(maxsize=max_queue_size)
         backpressure_event = threading.Event()
@@ -955,6 +1076,8 @@ class IntelligenceGateway:
                     "degraded_model": degraded_model,
                     "route_name": route_name,
                     "availability_state": RuntimeAvailabilityState.PASS.value,
+                    "rag_source_ids": list(rag_source_ids),
+                    "rag_injection_alerts": list(rag_injection_alerts),
                 },
             )
 
@@ -1049,6 +1172,8 @@ class IntelligenceGateway:
                     "total_latency_ms": total_latency_ms,
                     "tokens_per_s": tokens_per_s,
                     "availability_state": RuntimeAvailabilityState.PASS.value,
+                    "rag_source_ids": list(rag_source_ids),
+                    "rag_injection_alerts": list(rag_injection_alerts),
                 },
             )
         finally:

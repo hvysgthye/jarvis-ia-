@@ -378,6 +378,25 @@ class GovernedToolRegistry:
         except Exception:
             if reservation is not None and budget is not None:
                 budget.release(reservation.reservation_id)
+            self._record_trace(
+                ToolExecutionTrace(
+                    tool_call_id=call_id,
+                    mission_id=proposal.mission_id,
+                    worker_id=proposal.worker_id,
+                    tool_name=proposal.tool_name,
+                    effect_class=effect_class,
+                    workspace_id=proposal.workspace_id,
+                    user_id=proposal.user_id,
+                    sanitized_args=sanitized_args,
+                    args_digest=args_digest,
+                    sandbox_verdict="EXECUTION_ERROR",
+                    approval_request_id=approval_id,
+                    exit_status=1,
+                    duration_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+                    budget_delta_tool_calls=0,
+                    recorded_at=time.time(),
+                )
+            )
             raise
 
         if approval_id:
@@ -453,9 +472,17 @@ def create_default_governed_registry(
     )
 
     # 1B. Filesystem read_only: read_file
+    _MAX_READ_FILE_BYTES = 1_048_576  # 1 MiB hard cap
+
     def _handle_read_file(proposal: ToolCallProposal) -> Tuple[Dict[str, Any], Tuple[str, ...], str, int]:
         rel = str(proposal.arguments.get("path", "") or "")
-        max_bytes = int(proposal.arguments.get("max_bytes", 32_768))
+        raw_max_bytes = proposal.arguments.get("max_bytes", 32_768)
+        if isinstance(raw_max_bytes, bool):
+            raise ValueError("max_bytes debe ser un entero positivo.")
+        max_bytes = int(raw_max_bytes)
+        if max_bytes <= 0:
+            raise ValueError("max_bytes debe ser > 0.")
+        max_bytes = min(max_bytes, _MAX_READ_FILE_BYTES)
         safe_file = sandbox.resolve_safe_path(proposal.workspace_id, proposal.user_id, rel, must_exist=True)
         with open(safe_file, "rb") as fh:
             raw = fh.read(max_bytes + 1)
@@ -500,12 +527,29 @@ def create_default_governed_registry(
     )
 
     # 2. Comandos locales en lista blanca (read_only)
+    _MAX_COMMAND_TIMEOUT_S = 30.0
+    _MAX_COMMAND_OUTPUT_BYTES = 1_048_576  # 1 MiB hard cap
+
     def _handle_command(proposal: ToolCallProposal) -> Tuple[Dict[str, Any], Tuple[str, ...], str, int]:
         argv_raw = proposal.arguments.get("argv", ())
         if not isinstance(argv_raw, Sequence) or isinstance(argv_raw, (str, bytes)):
             raise SandboxViolationError("argv debe ser una lista de argumentos.", verdict="SHELL_INJECTION_BLOCKED")
-        timeout_s = float(proposal.arguments.get("timeout_s", 5.0))
-        max_output_bytes = int(proposal.arguments.get("max_output_bytes", 32_768))
+        raw_timeout = proposal.arguments.get("timeout_s", 5.0)
+        if isinstance(raw_timeout, bool):
+            raise ValueError("timeout_s debe ser un número positivo.")
+        timeout_s = float(raw_timeout)
+        if not (timeout_s > 0.0 and timeout_s < float("inf")):
+            raise ValueError("timeout_s debe ser un número finito > 0.")
+        timeout_s = min(timeout_s, _MAX_COMMAND_TIMEOUT_S)
+
+        raw_max_output = proposal.arguments.get("max_output_bytes", 32_768)
+        if isinstance(raw_max_output, bool):
+            raise ValueError("max_output_bytes debe ser un entero positivo.")
+        max_output_bytes = int(raw_max_output)
+        if max_output_bytes <= 0:
+            raise ValueError("max_output_bytes debe ser > 0.")
+        max_output_bytes = min(max_output_bytes, _MAX_COMMAND_OUTPUT_BYTES)
+
         offline_mode = bool(proposal.arguments.get("offline_mode", False))
         res = sandbox.run_whitelisted_command(
             SandboxExecutionRequest(

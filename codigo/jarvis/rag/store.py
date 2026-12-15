@@ -95,7 +95,7 @@ class LocalRAGStore:
         *,
         embedding_provider: Optional[EmbeddingProvider] = None,
         tombstone_journal_path: Optional[str] = None,
-        embedding_model_id: str = "deterministic-local-128",
+        embedding_model_id: Optional[str] = None,
         governance_master_key: Optional[bytes] = None,
         secret_vault: Optional[EncodedSecretProvider] = None,
     ):
@@ -103,10 +103,28 @@ class LocalRAGStore:
             raise ValueError("LocalRAGStore requiere una ruta de archivo SQLite persistente.")
         self.db_path = os.path.abspath(db_path)
         self._lock = threading.RLock()
-        self._embedding_provider: EmbeddingProvider = (
-            embedding_provider or DeterministicEmbeddingProvider(dimensions=128)
-        )
-        self._embedding_model_id = embedding_model_id
+        if embedding_provider is None:
+            infra_mode = os.environ.get("JARVIS_INFRA_MODE", "").strip().lower()
+            if infra_mode == "real":
+                raise RuntimeError(
+                    "Fallback silencioso a DeterministicEmbeddingProvider prohibido cuando "
+                    "JARVIS_INFRA_MODE=real; inyecte un EmbeddingProvider real explícito."
+                )
+            self._embedding_provider: EmbeddingProvider = DeterministicEmbeddingProvider(dimensions=128)
+        else:
+            self._embedding_provider = embedding_provider
+
+        if embedding_model_id and embedding_model_id.strip():
+            self._embedding_model_id = embedding_model_id.strip()
+        else:
+            self._embedding_model_id = str(
+                getattr(self._embedding_provider, "model", None)
+                or (
+                    "deterministic-local-128"
+                    if isinstance(self._embedding_provider, DeterministicEmbeddingProvider)
+                    else type(self._embedding_provider).__name__
+                )
+            )
         self.tombstone_journal_path = (
             os.path.abspath(tombstone_journal_path)
             if tombstone_journal_path

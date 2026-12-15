@@ -145,7 +145,10 @@ def test_p1_1_concurrent_confirmation_store_and_rag_no_sqlite_busy(tmp_path: Pat
     assert race_results.count("ALREADY_CONSUMED") == 7
 
     # 3. Concurrencia de ingesta/consulta en LocalRAGStore sin SQLITE_BUSY
-    rag = LocalRAGStore(str(tmp_path / "rag_conc.db"))
+    rag = LocalRAGStore(
+        str(tmp_path / "rag_conc.db"),
+        embedding_provider=DeterministicEmbeddingProvider(dimensions=128),
+    )
 
     def _rag_worker(idx: int) -> int:
         rag.ingest_document(

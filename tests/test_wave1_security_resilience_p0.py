@@ -67,7 +67,11 @@ def test_p0_1_rag_dek_scope_persistence_across_restart_and_real_adr016_deletion(
 
     db_path = tmp_path / "rag_p01.db"
     vault = FileBackedSecretProvider(vault_path=tmp_path / "oauth_vault.json")
-    store = LocalRAGStore(str(db_path), secret_vault=vault)
+    store = LocalRAGStore(
+        str(db_path),
+        embedding_provider=DeterministicEmbeddingProvider(dimensions=128),
+        secret_vault=vault,
+    )
 
     doc1 = store.ingest_document(
         workspace_id="ws_p01",
@@ -99,7 +103,11 @@ def test_p0_1_rag_dek_scope_persistence_across_restart_and_real_adr016_deletion(
 
     # Simular reinicio del proceso: reabrir vault y LocalRAGStore desde disco
     vault_restarted = FileBackedSecretProvider(vault_path=tmp_path / "oauth_vault.json")
-    store_restarted = LocalRAGStore(str(db_path), secret_vault=vault_restarted)
+    store_restarted = LocalRAGStore(
+        str(db_path),
+        embedding_provider=DeterministicEmbeddingProvider(dimensions=128),
+        secret_vault=vault_restarted,
+    )
 
     dek1 = store_restarted._governance.get_record_dek("ws_p01", doc1.document_id)
     dek2 = store_restarted._governance.get_record_dek("ws_p01", doc2.document_id)
@@ -138,11 +146,17 @@ def test_p0_1_production_requires_master_key_and_derives_deterministically(
     monkeypatch.delenv("JARVIS_SECRET_MASTER_KEY_FILE", raising=False)
 
     with pytest.raises(ValueError, match="JARVIS_SECRET_MASTER_KEY"):
-        LocalRAGStore(str(tmp_path / "prod_fail.db"))
+        LocalRAGStore(
+            str(tmp_path / "prod_fail.db"),
+            embedding_provider=DeterministicEmbeddingProvider(dimensions=128),
+        )
 
     monkeypatch.setenv("JARVIS_SECRET_MASTER_KEY", "prod-master-key-super-secret-0123456789")
     db_path = tmp_path / "prod_ok.db"
-    s1 = LocalRAGStore(str(db_path))
+    s1 = LocalRAGStore(
+        str(db_path),
+        embedding_provider=DeterministicEmbeddingProvider(dimensions=128),
+    )
     doc = s1.ingest_document(
         workspace_id="ws_prod",
         user_id="bob",
@@ -150,7 +164,10 @@ def test_p0_1_production_requires_master_key_and_derives_deterministically(
         content="# Plan\nContenido productivo.\n",
         doc_format=DocumentFormat.MARKDOWN,
     )
-    s2 = LocalRAGStore(str(db_path))
+    s2 = LocalRAGStore(
+        str(db_path),
+        embedding_provider=DeterministicEmbeddingProvider(dimensions=128),
+    )
     assert s2._governance.get_record_dek("ws_prod", doc.document_id) is not None
 
 
@@ -248,7 +265,10 @@ def test_p0_2_legacy_v4_migration_replaces_global_source_id_unique_and_allows_cr
         conn.close()
 
     # Dos tenants distintos pueden ingerir exactamente el mismo documento sin IntegrityError
-    store = LocalRAGStore(str(db_path))
+    store = LocalRAGStore(
+        str(db_path),
+        embedding_provider=DeterministicEmbeddingProvider(dimensions=128),
+    )
     same_md = "# Política Compartida\nRegla idéntica para dos workspaces aislados.\n"
     d_a = store.ingest_document(
         workspace_id="ws_tenant_a",
@@ -285,7 +305,10 @@ def test_p0_2_http_documents_endpoint_allows_same_content_across_tenants(
     WorkspaceRegistry.register(ws_b)
     monkeypatch.setenv("JARVIS_AUTH_ENABLED", "false")
 
-    rag_store = LocalRAGStore(str(tmp_path / "rag_http_p02.db"))
+    rag_store = LocalRAGStore(
+        str(tmp_path / "rag_http_p02.db"),
+        embedding_provider=DeterministicEmbeddingProvider(dimensions=128),
+    )
     orig_overrides = dict(gateway_api.app.dependency_overrides)
     gateway_api.app.dependency_overrides[gateway_api.get_container] = lambda: object()
     gateway_api.register_rag_store(rag_store)

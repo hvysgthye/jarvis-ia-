@@ -251,8 +251,9 @@ def test_task_a2_step_engine_tool_failure_emits_tool_failed_with_error_message()
         assert step_res.tool_result is not None
         assert step_res.tool_result.error_message == "Fallo controlado de herramienta A2"
 
-        events = store.get_events_by_correlation("task_a2_tool", ws_id)
+        events = store.get_events_by_correlation("mission_a2_tool", ws_id)
         tool_failed = next(e for e in events if e.event_type == "ToolFailed")
+        assert tool_failed.causation_id == "task_a2_tool"
         assert tool_failed.payload["error"] == "Fallo controlado de herramienta A2"
     finally:
         bus.stop()

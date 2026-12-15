@@ -94,6 +94,7 @@ class ModelRouter(BaseLLMAdapter):
                 tools=request.tools,
                 workspace_id=request.workspace_id,
                 stream=request.stream,
+                response_format=request.response_format,
             )
 
         max_chars = remaining * 4
@@ -110,6 +111,7 @@ class ModelRouter(BaseLLMAdapter):
             tools=request.tools,
             workspace_id=request.workspace_id,
             stream=request.stream,
+            response_format=request.response_format,
         )
 
     def _record_usage(self, workspace_id: str, response: LLMResponse, failover_occurred: bool) -> None:
@@ -229,49 +231,51 @@ class ModelRouter(BaseLLMAdapter):
             emitted = False
             emitted_chunks: List[str] = []
             try:
-                stream_iter = breaker.execute(lambda target=adapter: target.generate_stream(bounded_request))
+                stream_iter = iter(adapter.generate_stream(bounded_request))
+                first_chunk: Optional[str] = None
+                for candidate in stream_iter:
+                    if candidate:
+                        first_chunk = candidate
+                        break
+
+                if first_chunk is None:
+                    breaker.record_failure()
+                    errors.append(f"{adapter.provider_name}: Stream vacío sin chunks")
+                    continue
+
+                # Consumir el primer chunk real antes de cerrar HALF_OPEN -> CLOSED
+                breaker.record_success()
+                emitted = True
+                emitted_chunks.append(first_chunk)
+                yield first_chunk
+
                 for chunk in stream_iter:
                     if not chunk:
                         continue
-                    emitted = True
                     emitted_chunks.append(chunk)
                     yield chunk
 
-                if emitted:
-                    # Marcar éxito limpio en CircuitBreaker si estaba en HALF_OPEN
-                    if breaker.state == CircuitState.HALF_OPEN:
-                        breaker.execute(lambda: True)
-                    comp_tokens = self._estimate_tokens("".join(emitted_chunks))
-                    self._record_usage(
-                        bounded_request.workspace_id,
-                        LLMResponse(
-                            text_output="",
-                            model_name=adapter.default_model,
-                            provider_name=adapter.provider_name,
-                            success=True,
-                            usage_tokens={
-                                "prompt_tokens": prompt_tokens,
-                                "completion_tokens": comp_tokens,
-                                "total_tokens": prompt_tokens + comp_tokens,
-                            },
-                        ),
-                        failover_occurred=(idx > 0),
-                    )
-                    return
-
-                # Stream vacío sin chunks -> registrar fallo y permitir failover
-                try:
-                    breaker.execute(lambda: (_ for _ in ()).throw(RuntimeError("Stream vacío sin chunks")))
-                except Exception as empty_exc:  # noqa: BLE001
-                    errors.append(f"{adapter.provider_name}: {empty_exc}")
+                comp_tokens = self._estimate_tokens("".join(emitted_chunks))
+                self._record_usage(
+                    bounded_request.workspace_id,
+                    LLMResponse(
+                        text_output="",
+                        model_name=adapter.default_model,
+                        provider_name=adapter.provider_name,
+                        success=True,
+                        usage_tokens={
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": comp_tokens,
+                            "total_tokens": prompt_tokens + comp_tokens,
+                        },
+                    ),
+                    failover_occurred=(idx > 0),
+                )
+                return
             except CircuitBreakerOpenException as exc:
                 errors.append(f"{adapter.provider_name}: {exc}")
             except Exception as exc:  # noqa: BLE001
-                # Registrar fallo en el CircuitBreaker del adaptador
-                try:
-                    breaker.execute(lambda err=exc: (_ for _ in ()).throw(err))
-                except Exception as _exc:  # noqa: BLE001
-                    _logger.debug("Suppressed non-fatal exception: %s", _exc)
+                breaker.record_failure()
 
                 if emitted:
                     comp_tokens = self._estimate_tokens("".join(emitted_chunks))

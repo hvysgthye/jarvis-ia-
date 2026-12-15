@@ -91,6 +91,15 @@ def test_prometheus_export_and_gateway_sre_endpoints(tmp_path, monkeypatch):
         metadata={"workspace_id": "ws_sre_a", "workspaces": ["ws_sre_a"]},
     )
     token_a = session_mgr.create_session(identity_a)
+    auditor_tok = session_mgr.create_session(
+        UserIdentity(
+            user_id="auditor_sre",
+            username="auditor_sre",
+            role=Role.AUDITOR,
+            permissions=["read", "audit"],
+            metadata={"workspace_id": "ws_sre_a", "workspaces": ["ws_sre_a"]},
+        )
+    )
 
     app.dependency_overrides[get_container] = lambda: container
     try:
@@ -107,7 +116,11 @@ def test_prometheus_export_and_gateway_sre_endpoints(tmp_path, monkeypatch):
             unauth_metrics = client.get("/metrics")
             assert unauth_metrics.status_code == 401
 
-            auth_metrics = client.get("/metrics", headers={"Authorization": f"Bearer {token_a}"})
+            # P1-5: /metrics expone métricas globales -> exige permiso audit/admin
+            op_metrics = client.get("/metrics", headers={"Authorization": f"Bearer {token_a}"})
+            assert op_metrics.status_code == 403
+
+            auth_metrics = client.get("/metrics", headers={"Authorization": f"Bearer {auditor_tok}"})
             assert auth_metrics.status_code == 200
             assert "jarvis_core_ready 1.0" in auth_metrics.text
             assert "jarvis_eventbus_running 1.0" in auth_metrics.text

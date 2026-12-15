@@ -154,16 +154,16 @@ class CoreEngine(EventSubscriber):
                 workspace_id=workspace_id
             )
             try:
-                self._storage_breaker.execute(lambda: self._event_bus.publish(event))
+                self._storage_breaker.execute(
+                    lambda: self._event_bus.publish(event),
+                    ignored_exceptions=(
+                        InvalidEventPayloadException,
+                        WorkspaceAccessDeniedException,
+                        SecurityPolicyException,
+                    ),
+                )
             except CircuitBreakerOpenException as cb_exc:
                 raise EventStorageException(f"Storage CircuitBreaker OPEN: {cb_exc}") from cb_exc
-            except InvalidEventPayloadException:
-                # Error de validación de payload de una sola misión: NO cuenta como caída de almacenamiento
-                if self._storage_breaker._failure_count > 0:
-                    self._storage_breaker._failure_count -= 1
-                    if self._storage_breaker._failure_count < self._storage_breaker._failure_threshold:
-                        self._storage_breaker._state = CircuitState.CLOSED
-                raise
             return event
         return None
 
@@ -239,7 +239,14 @@ class CoreEngine(EventSubscriber):
         try:
             
             try:
-                evt = self._publish_event("MissionAccepted", correlation_id=req_id, causation_id=current_causation, payload={"intent": sanitized_request.message}, workspace_id=sanitized_request.workspace_id, event_id=f"MA_{req_id}")
+                evt = self._publish_event(
+                    "MissionAccepted",
+                    correlation_id=req_id,
+                    causation_id=current_causation,
+                    payload={"intent": sanitized_request.message},
+                    workspace_id=sanitized_request.workspace_id,
+                    event_id=f"MA_{sanitized_request.workspace_id}_{req_id}",
+                )
             except EventStorageException as e:
                 cause = e.__cause__
                 if cause and ("EventAlreadyExistsException" in str(type(cause)) or "EventAlreadyExistsException" in str(cause)):
@@ -478,6 +485,19 @@ class CoreEngine(EventSubscriber):
             )
 
         except WorkspaceAccessDeniedException as e:
+            self._emit_mission_trace(
+                mission_id=req_id,
+                workspace_id=request.workspace_id,
+                user_id=request.user_id,
+                target=str(
+                    (resolved_plan.assigned_target if resolved_plan is not None else None)
+                    or (resolved_intent.target_capability if resolved_intent is not None else None)
+                    or "core_mission"
+                ),
+                verdict="WORKSPACE_ACCESS_DENIED",
+                exit_status=1,
+                duration_ms=(time.time() - request.timestamp) * 1000.0,
+            )
             return CoreResponse(
                 request_id=req_id,
                 status=CoreStatus.ERROR,
@@ -503,6 +523,19 @@ class CoreEngine(EventSubscriber):
                 )
             except Exception as _exc:  # noqa: BLE001
                 _core_logger.debug("Suppressed non-fatal exception: %s", _exc)
+            self._emit_mission_trace(
+                mission_id=req_id,
+                workspace_id=request.workspace_id,
+                user_id=request.user_id,
+                target=str(
+                    (resolved_plan.assigned_target if resolved_plan is not None else None)
+                    or (resolved_intent.target_capability if resolved_intent is not None else None)
+                    or "core_mission"
+                ),
+                verdict="INVALID_EVENT_PAYLOAD",
+                exit_status=1,
+                duration_ms=(time.time() - request.timestamp) * 1000.0,
+            )
             return CoreResponse(
                 request_id=req_id,
                 status=CoreStatus.ERROR,
@@ -524,6 +557,19 @@ class CoreEngine(EventSubscriber):
                 self._storage_breaker.state.name,
                 e,
             )
+            self._emit_mission_trace(
+                mission_id=req_id,
+                workspace_id=request.workspace_id,
+                user_id=request.user_id,
+                target=str(
+                    (resolved_plan.assigned_target if resolved_plan is not None else None)
+                    or (resolved_intent.target_capability if resolved_intent is not None else None)
+                    or "core_mission"
+                ),
+                verdict="EVENT_INFRASTRUCTURE_FAILURE",
+                exit_status=1,
+                duration_ms=(time.time() - request.timestamp) * 1000.0,
+            )
             return CoreResponse(
                 request_id=req_id,
                 status=CoreStatus.ERROR,
@@ -540,9 +586,26 @@ class CoreEngine(EventSubscriber):
         except Exception as e:
             try:
                 self._publish_event("MissionFailed", correlation_id=req_id, causation_id=current_causation if current_causation else req_id, payload={"code": "UNHANDLED_INTERNAL_ERROR", "message": str(e)}, workspace_id=request.workspace_id)
-            except (EventStorageException, InvalidEventPayloadException, WorkspaceAccessDeniedException, SecurityPolicyException):
-                self._lifecycle.set_failed()
-                pass # Prevent crash loop if this fails too
+            except (EventStorageException, InvalidEventPayloadException, WorkspaceAccessDeniedException, SecurityPolicyException) as pub_exc:
+                # Nunca congelar CoreState.FAILED de forma irreversible: el CircuitBreaker ya aísla fallos de storage.
+                _core_logger.warning(
+                    "No se pudo publicar MissionFailed para misión '%s' (motor sigue operativo): %s",
+                    req_id,
+                    pub_exc,
+                )
+            self._emit_mission_trace(
+                mission_id=req_id,
+                workspace_id=request.workspace_id,
+                user_id=request.user_id,
+                target=str(
+                    (resolved_plan.assigned_target if resolved_plan is not None else None)
+                    or (resolved_intent.target_capability if resolved_intent is not None else None)
+                    or "core_mission"
+                ),
+                verdict="UNHANDLED_INTERNAL_ERROR",
+                exit_status=1,
+                duration_ms=(time.time() - request.timestamp) * 1000.0,
+            )
             return CoreResponse(
                 request_id=req_id,
                 status=CoreStatus.ERROR,
@@ -1047,9 +1110,11 @@ class CoreEngine(EventSubscriber):
 
             try:
                 intent_obj = self._intent_analyzer.analyze(recovery_req)
+                rec_trace_ctx = DistributedTracing.create_trace_context(correlation_id=corr_id)
                 context = self._context_manager.resolve_context(recovery_req, intent_obj).with_metadata(
                     correlation_id=corr_id,
                     causation_id=current_causation,
+                    trace_context=rec_trace_ctx,
                     is_recovery=True,
                     start_step=start_step,
                 )

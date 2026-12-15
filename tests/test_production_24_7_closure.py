@@ -245,6 +245,15 @@ def test_production_gateway_endpoints_rbac_and_deep_health(tmp_path, monkeypatch
     container = DependencyContainer.build_default(cfg)
     sess_mgr = container.resolve("SessionManager")
 
+    admin_tok = sess_mgr.create_session(
+        UserIdentity(
+            user_id="usr_admin_247",
+            username="admin247",
+            role=Role.ADMIN,
+            permissions=["read", "write", "execute", "approve", "audit", "admin"],
+            metadata={"workspaces": [ws_allowed]},
+        )
+    )
     operator_tok = sess_mgr.create_session(
         UserIdentity(
             user_id="usr_op_247",
@@ -264,6 +273,10 @@ def test_production_gateway_endpoints_rbac_and_deep_health(tmp_path, monkeypatch
         )
     )
 
+    admin_headers: Dict[str, str] = {
+        "Authorization": f"Bearer {admin_tok}",
+        "X-Workspace-ID": ws_allowed,
+    }
     op_headers: Dict[str, str] = {
         "Authorization": f"Bearer {operator_tok}",
         "X-Workspace-ID": ws_allowed,
@@ -288,29 +301,32 @@ def test_production_gateway_endpoints_rbac_and_deep_health(tmp_path, monkeypatch
                 headers={"Authorization": f"Bearer {operator_tok}", "X-Workspace-ID": ws_other},
             ).status_code == 403
 
-            # 403 permiso write insuficiente para guest
+            # 403 permiso admin insuficiente para guest y operator en endpoints globales (P1-5)
             assert client.post("/api/v1/integrations/omnicanal/monitor/start", headers=guest_headers).status_code == 403
             assert client.post("/api/v1/system/backups", headers=guest_headers).status_code == 403
+            assert client.post("/api/v1/integrations/omnicanal/monitor/start", headers=op_headers).status_code == 403
+            assert client.get("/api/v1/system/backups", headers=op_headers).status_code == 403
+            assert client.post("/api/v1/system/backups", headers=op_headers).status_code == 403
 
-            # 200 monitor start/stop
-            r_start = client.post("/api/v1/integrations/omnicanal/monitor/start", headers=op_headers)
+            # 200 monitor start/stop (admin)
+            r_start = client.post("/api/v1/integrations/omnicanal/monitor/start", headers=admin_headers)
             assert r_start.status_code == 200
             assert r_start.json()["running"] is True
             assert r_start.json()["action"] == "start"
 
-            r_stop = client.post("/api/v1/integrations/omnicanal/monitor/stop", headers=op_headers)
+            r_stop = client.post("/api/v1/integrations/omnicanal/monitor/stop", headers=admin_headers)
             assert r_stop.status_code == 200
             assert r_stop.json()["running"] is False
             assert r_stop.json()["action"] == "stop"
 
-            # 200 backups create & list
-            r_bak_create = client.post("/api/v1/system/backups", headers=op_headers)
+            # 200 backups create & list (admin)
+            r_bak_create = client.post("/api/v1/system/backups", headers=admin_headers)
             assert r_bak_create.status_code == 200
             bak_body = r_bak_create.json()
             assert bak_body["integrity_ok"] is True
             assert any(b["filename"] == bak_body["backup_file"] for b in bak_body["backups"])
 
-            r_bak_list = client.get("/api/v1/system/backups", headers=op_headers)
+            r_bak_list = client.get("/api/v1/system/backups", headers=admin_headers)
             assert r_bak_list.status_code == 200
             assert len(r_bak_list.json()["backups"]) >= 1
             assert "scheduler" in r_bak_list.json()

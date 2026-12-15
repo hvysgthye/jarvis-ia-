@@ -220,80 +220,82 @@ class EncryptedSyncTransport:
             wek = self._keys.get_wek(epoch)
             seq_start = self._outbound_seq + 1
             seq_end = self._outbound_seq + item_count
+
+            batch_id = f"sync_{uuid.uuid4().hex[:12]}"
+            canonical_aad = build_canonical_aad(
+                workspace_id=ws_id,
+                sender_device_id=self._keys.identity.device_id,
+                epoch=epoch,
+                seq_start=seq_start,
+                seq_end=seq_end,
+                envelope_type=envelope_type,
+                timestamp_utc=ts,
+            )
+
+            # 1. Cifrar payload con Batch DEK aleatoria + AES-256-GCM + AAD canónico
+            batch_dek = AESGCM.generate_key(bit_length=256)
+            payload_nonce = os.urandom(_NONCE_SIZE)
+            plaintext_doc = {
+                "records": [
+                    {
+                        "memory_id": rec.memory_id,
+                        "workspace_id": rec.workspace_id,
+                        "memory_type": rec.memory_type.value,
+                        "content": rec.content,
+                        "tags": list(rec.tags),
+                        "timestamp": rec.timestamp,
+                        "privacy_classification": rec.privacy_classification.value,
+                    }
+                    for rec in eligible_records
+                ],
+                "tombstones": [
+                    {
+                        "tombstone_id": t.tombstone_id,
+                        "memory_id": t.memory_id,
+                        "workspace_id": t.workspace_id,
+                        "deleted_at": t.deleted_at,
+                        "epoch": t.epoch,
+                    }
+                    for t in eligible_tombstones
+                ],
+            }
+            payload_plain = json.dumps(plaintext_doc, separators=(",", ":"), sort_keys=True).encode("utf-8")
+            payload_ct_and_tag = AESGCM(batch_dek).encrypt(payload_nonce, payload_plain, canonical_aad)
+
+            # 2. Envolver Batch DEK con WEK_epoch bajo el mismo AAD canónico
+            wrap_nonce = os.urandom(_NONCE_SIZE)
+            wrapped_dek = AESGCM(wek).encrypt(wrap_nonce, batch_dek, canonical_aad)
+
+            # Empaquetado binario: [wrap_nonce (12) | len(wrapped_dek) (2) | wrapped_dek | payload_ct] + gcm_tag (16)
+            payload_ct = payload_ct_and_tag[:-_GCM_TAG_SIZE]
+            gcm_tag = payload_ct_and_tag[-_GCM_TAG_SIZE:]
+            packed_ciphertext = (
+                wrap_nonce + len(wrapped_dek).to_bytes(2, "big") + wrapped_dek + payload_ct
+            )
+
+            # 3. Firma Ed25519 del sobre completo antes de avanzar/persistir el cursor outbound
+            signed_bytes = canonical_aad + payload_nonce + packed_ciphertext + gcm_tag
+            signature = self._keys.identity.sign(signed_bytes)
+
+            envelope = SyncEnvelopeBatch(
+                batch_id=batch_id,
+                workspace_id=ws_id,
+                sender_device_id=self._keys.identity.device_id,
+                epoch=epoch,
+                seq_start=seq_start,
+                seq_end=seq_end,
+                canonical_aad=canonical_aad,
+                nonce=payload_nonce,
+                ciphertext=packed_ciphertext,
+                gcm_tag=gcm_tag,
+                ed25519_signature=signature,
+                envelope_type=envelope_type,
+                timestamp_utc=ts,
+            )
+
             self._outbound_seq = seq_end
             self._persist_cursor("outbound", "", epoch, seq_end)
-
-        batch_id = f"sync_{uuid.uuid4().hex[:12]}"
-        canonical_aad = build_canonical_aad(
-            workspace_id=ws_id,
-            sender_device_id=self._keys.identity.device_id,
-            epoch=epoch,
-            seq_start=seq_start,
-            seq_end=seq_end,
-            envelope_type=envelope_type,
-            timestamp_utc=ts,
-        )
-
-        # 1. Cifrar payload con Batch DEK aleatoria + AES-256-GCM + AAD canónico
-        batch_dek = AESGCM.generate_key(bit_length=256)
-        payload_nonce = os.urandom(_NONCE_SIZE)
-        plaintext_doc = {
-            "records": [
-                {
-                    "memory_id": rec.memory_id,
-                    "workspace_id": rec.workspace_id,
-                    "memory_type": rec.memory_type.value,
-                    "content": rec.content,
-                    "tags": list(rec.tags),
-                    "timestamp": rec.timestamp,
-                    "privacy_classification": rec.privacy_classification.value,
-                }
-                for rec in eligible_records
-            ],
-            "tombstones": [
-                {
-                    "tombstone_id": t.tombstone_id,
-                    "memory_id": t.memory_id,
-                    "workspace_id": t.workspace_id,
-                    "deleted_at": t.deleted_at,
-                    "epoch": t.epoch,
-                }
-                for t in eligible_tombstones
-            ],
-        }
-        payload_plain = json.dumps(plaintext_doc, separators=(",", ":"), sort_keys=True).encode("utf-8")
-        payload_ct_and_tag = AESGCM(batch_dek).encrypt(payload_nonce, payload_plain, canonical_aad)
-
-        # 2. Envolver Batch DEK con WEK_epoch bajo el mismo AAD canónico
-        wrap_nonce = os.urandom(_NONCE_SIZE)
-        wrapped_dek = AESGCM(wek).encrypt(wrap_nonce, batch_dek, canonical_aad)
-
-        # Empaquetado binario: [wrap_nonce (12) | len(wrapped_dek) (2) | wrapped_dek | payload_ct] + gcm_tag (16)
-        payload_ct = payload_ct_and_tag[:-_GCM_TAG_SIZE]
-        gcm_tag = payload_ct_and_tag[-_GCM_TAG_SIZE:]
-        packed_ciphertext = (
-            wrap_nonce + len(wrapped_dek).to_bytes(2, "big") + wrapped_dek + payload_ct
-        )
-
-        # 3. Firma Ed25519 del sobre completo
-        signed_bytes = canonical_aad + payload_nonce + packed_ciphertext + gcm_tag
-        signature = self._keys.identity.sign(signed_bytes)
-
-        return SyncEnvelopeBatch(
-            batch_id=batch_id,
-            workspace_id=ws_id,
-            sender_device_id=self._keys.identity.device_id,
-            epoch=epoch,
-            seq_start=seq_start,
-            seq_end=seq_end,
-            canonical_aad=canonical_aad,
-            nonce=payload_nonce,
-            ciphertext=packed_ciphertext,
-            gcm_tag=gcm_tag,
-            ed25519_signature=signature,
-            envelope_type=envelope_type,
-            timestamp_utc=ts,
-        )
+            return envelope
 
     def receive_delta_batch(
         self,
@@ -416,6 +418,16 @@ class EncryptedSyncTransport:
             )
 
         with self._lock:
+            cur_epoch, cur_seq = self._peer_cursors.get(envelope.sender_device_id, (0, 0))
+            if envelope.epoch < cur_epoch:
+                raise SyncSecurityError(
+                    "Retroceso de epoch concurrente detectado para el dispositivo par (TOCTOU bloqueado)."
+                )
+            if envelope.epoch == cur_epoch and envelope.seq_start <= cur_seq:
+                raise SyncSecurityError(
+                    f"Replay concurrente detectado (TOCTOU bloqueado): "
+                    f"seq_start={envelope.seq_start} <= last_seq={cur_seq}."
+                )
             self._peer_cursors[envelope.sender_device_id] = (envelope.epoch, envelope.seq_end)
             self._persist_cursor("peer", envelope.sender_device_id, envelope.epoch, envelope.seq_end)
 

@@ -3,8 +3,9 @@ Cortacircuitos de Protección (CircuitBreaker).
 Fase III — Programa E.
 """
 
+import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Tuple, Type
 from .contracts import CircuitState
 
 
@@ -14,7 +15,7 @@ class CircuitBreakerOpenException(Exception):
 
 
 class CircuitBreaker:
-    """Implementación de la Máquina de Estados Closed -> Open -> HalfOpen."""
+    """Implementación thread-safe de la Máquina de Estados Closed -> Open -> HalfOpen."""
 
     def __init__(self, failure_threshold: int = 3, reset_timeout_seconds: float = 5.0):
         self._failure_threshold = failure_threshold
@@ -22,28 +23,48 @@ class CircuitBreaker:
         self._state = CircuitState.CLOSED
         self._failure_count = 0
         self._last_failure_time = 0.0
+        self._lock = threading.RLock()
 
     @property
     def state(self) -> CircuitState:
-        if self._state == CircuitState.OPEN:
-            if time.time() - self._last_failure_time > self._reset_timeout:
-                self._state = CircuitState.HALF_OPEN
-        return self._state
+        with self._lock:
+            if self._state == CircuitState.OPEN:
+                if time.time() - self._last_failure_time > self._reset_timeout:
+                    self._state = CircuitState.HALF_OPEN
+            return self._state
 
-    def execute(self, action: Callable[[], Any]) -> Any:
-        current_st = self.state
-        if current_st == CircuitState.OPEN:
-            raise CircuitBreakerOpenException("CircuitBreaker en estado OPEN. Solicitud rechazada.")
-
-        try:
-            result = action()
+    def record_success(self) -> None:
+        """Registra un éxito confirmado (cierra HALF_OPEN -> CLOSED de forma atómica)."""
+        with self._lock:
             if self._state == CircuitState.HALF_OPEN:
                 self._state = CircuitState.CLOSED
                 self._failure_count = 0
-            return result
-        except Exception as e:
+
+    def record_failure(self) -> None:
+        """Registra un fallo real de infraestructura/proveedor de forma atómica."""
+        with self._lock:
             self._failure_count += 1
             self._last_failure_time = time.time()
-            if self._failure_count >= self._failure_threshold:
+            if self._state == CircuitState.HALF_OPEN or self._failure_count >= self._failure_threshold:
                 self._state = CircuitState.OPEN
+
+    def execute(
+        self,
+        action: Callable[[], Any],
+        *,
+        ignored_exceptions: Tuple[Type[BaseException], ...] = (),
+    ) -> Any:
+        with self._lock:
+            current_st = self.state
+            if current_st == CircuitState.OPEN:
+                raise CircuitBreakerOpenException("CircuitBreaker en estado OPEN. Solicitud rechazada.")
+
+        try:
+            result = action()
+            self.record_success()
+            return result
+        except Exception as e:
+            if ignored_exceptions and isinstance(e, ignored_exceptions):
+                raise e
+            self.record_failure()
             raise e

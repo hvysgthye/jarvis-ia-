@@ -24,7 +24,10 @@ from pydantic import BaseModel, Field, field_validator
 from starlette import status
 
 from jarvis.adapters.local_runtime import (
+    LocalModelRuntimeProvider,
     LocalModelUnavailableError,
+    LocalRoutingProfile,
+    LocalRuntimeBackend,
     LocalRuntimeContractError,
 )
 from jarvis.adapters.openai_compatible import (
@@ -58,6 +61,7 @@ from jarvis.events.subscribers import EventSubscriber, SubscriberPool
 from jarvis.events.workspace_registry import WorkspaceRegistry
 from jarvis.memory.contracts import EvaluationVerdict, MemoryQuery, MemoryType, PrivacyClassification
 from jarvis.memory.device_keys import DeviceKeySecurityError
+from jarvis.memory.embedding import GeminiEmbeddingProvider, OllamaEmbeddingProvider
 from jarvis.memory.encrypted_sync import SyncSecurityError
 from jarvis.memory.sync_network import (
     SyncChannelKind,
@@ -292,6 +296,15 @@ def register_rag_store(store: Optional[LocalRAGStore]) -> None:
         _rag_delete_idempotency.clear()
 
 
+def _resolve_ollama_base_url() -> str:
+    return (
+        os.environ.get("OLLAMA_BASE_URL")
+        or os.environ.get("OLLAMA_HOST")
+        or os.environ.get("JARVIS_OLLAMA_HOST")
+        or "http://127.0.0.1:11434"
+    ).strip()
+
+
 def get_rag_store() -> LocalRAGStore:
     """Retorna el `LocalRAGStore` activo para endpoints documentales ADR-029."""
     global _default_rag_store
@@ -304,7 +317,22 @@ def get_rag_store() -> LocalRAGStore:
         return from_di
     if _default_rag_store is None:
         db_path = os.environ.get("JARVIS_RAG_DB_PATH", os.path.join("data", "rag_local.db")).strip()
-        _default_rag_store = LocalRAGStore(db_path)
+        infra_mode = os.environ.get("JARVIS_INFRA_MODE", "").strip().lower()
+        if infra_mode == "real":
+            emb_pref = os.environ.get("JARVIS_EMBEDDING_PROVIDER", "").strip().lower()
+            if emb_pref in ("deterministic", "mock"):
+                raise RuntimeError(
+                    "DeterministicEmbeddingProvider prohibido en JARVIS_INFRA_MODE=real; "
+                    "configure 'ollama' o 'gemini'."
+                )
+            gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+            if emb_pref == "gemini" and gemini_key:
+                embedder: Any = GeminiEmbeddingProvider(api_key=gemini_key)
+            else:
+                embedder = OllamaEmbeddingProvider(host_url=_resolve_ollama_base_url())
+            _default_rag_store = LocalRAGStore(db_path, embedding_provider=embedder)
+        else:
+            _default_rag_store = LocalRAGStore(db_path)
     return _default_rag_store
 
 
@@ -365,12 +393,13 @@ def get_intelligence_gateway() -> IntelligenceGateway:
 
     offline_raw = os.environ.get("JARVIS_OFFLINE_MODE", "false").strip().lower()
     offline_mode = offline_raw in ("true", "1", "yes", "on")
-    local_url = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip()
+    local_url = _resolve_ollama_base_url()
     local_model = (
         os.environ.get("JARVIS_OLLAMA_MODEL")
         or os.environ.get("OLLAMA_MODEL")
         or "llama3"
     ).strip() or "llama3"
+    trusted_local = is_trusted_local_base_url(local_url)
     local_adapter = (
         OpenAICompatibleAdapter(
             OpenAICompatibleConfig(
@@ -379,12 +408,25 @@ def get_intelligence_gateway() -> IntelligenceGateway:
                 offline_mode=offline_mode,
             )
         )
-        if is_trusted_local_base_url(local_url)
+        if trusted_local
         else None
     )
+    local_runtime_provider = None
+    if trusted_local:
+        fast_model = (os.environ.get("JARVIS_LOCAL_FAST_MODEL") or local_model).strip() or local_model
+        delib_model = (os.environ.get("JARVIS_LOCAL_DELIBERATIVE_MODEL") or local_model).strip() or local_model
+        local_runtime_provider = LocalModelRuntimeProvider(
+            backend=LocalRuntimeBackend.OLLAMA,
+            base_url=local_url,
+            profile=LocalRoutingProfile(
+                fast_model=fast_model,
+                deliberative_model=delib_model,
+            ),
+        )
     return IntelligenceGateway(
         local_adapter=local_adapter,
         remote_adapter=None,
+        local_runtime_provider=local_runtime_provider,
         rag_store=get_rag_store(),
         offline_mode=offline_mode,
     )

@@ -190,6 +190,7 @@ class SystemProviders:
         host_url = (
             os.environ.get("OLLAMA_BASE_URL")
             or os.environ.get("OLLAMA_HOST")
+            or os.environ.get("JARVIS_OLLAMA_HOST")
             or getattr(config, "ollama_host", "http://127.0.0.1:11434")
         )
         return OllamaEmbeddingProvider(host_url=host_url)
@@ -253,6 +254,7 @@ class SystemProviders:
         local_url = (
             os.environ.get("OLLAMA_BASE_URL")
             or os.environ.get("OLLAMA_HOST")
+            or os.environ.get("JARVIS_OLLAMA_HOST")
             or getattr(config, "ollama_host", "http://127.0.0.1:11434")
             or "http://127.0.0.1:11434"
         ).strip()
