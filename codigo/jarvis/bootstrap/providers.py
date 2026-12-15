@@ -218,7 +218,10 @@ class SystemProviders:
         return CockpitTelemetryService()
 
     @staticmethod
-    def provide_rag_store(config: SystemConfiguration):
+    def provide_rag_store(
+        config: SystemConfiguration,
+        secret_vault: Optional[Any] = None,
+    ):
         from jarvis.rag import LocalRAGStore
 
         rag_db = SystemProviders._resolve_sqlite_sibling(config, "JARVIS_RAG_DB_PATH", "rag_local.db")
@@ -228,6 +231,7 @@ class SystemProviders:
             rag_db,
             embedding_provider=embedder,
             embedding_model_id=model_id,
+            secret_vault=secret_vault,
         )
 
     @staticmethod

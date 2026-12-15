@@ -116,6 +116,16 @@ _SENSITIVE_ENV_FRAGMENTS: Tuple[str, ...] = (
 _DEFAULT_READONLY_GIT_SUBCOMMANDS: FrozenSet[str] = frozenset(
     {"status", "diff", "log", "rev-parse", "branch", "show"}
 )
+_FORBIDDEN_GIT_FLAGS: FrozenSet[str] = frozenset(
+    {"--no-index", "--ext-diff", "--textconv", "--git-dir", "--work-tree"}
+)
+_PYTEST_PATH_FLAGS: FrozenSet[str] = frozenset(
+    {"--rootdir", "-c", "--confcutdir", "--basetemp"}
+)
+_PYTEST_VALUE_FLAGS: FrozenSet[str] = frozenset(
+    {"-k", "-m", "-p", "-o", "-W", "--tb", "--maxfail", "--durations", "--override-ini", "--log-level"}
+)
+_WIN_DIR_SWITCH_RE = re.compile(r"^/[a-zA-Z0-9](?::[-a-zA-Z]+)?$")
 
 # Flags de intérprete Python prohibidos en LocalToolSandbox porque permiten evadir
 # sitecustomize.py (-S, -I, -E), ejecutar código inline (-c, --command), lanzar
@@ -250,7 +260,7 @@ def _jarvis_sandbox_audit_hook(event, args):
                 mode = args[1] if len(args) > 1 else None
                 flags = args[2] if len(args) > 2 else 0
                 norm = _normalize_target(raw_path)
-                if norm is None or _is_inside_workspace(norm):
+                if norm is None or _is_inside_workspace(norm) or (_devnull_norm and norm == _devnull_norm):
                     return
                 is_write = False
                 if isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+")):
@@ -814,6 +824,54 @@ class LocalToolSandbox:
                     f"Subcomando git fuera de la lista blanca read_only: {args[1:]!r}.",
                     verdict="COMMAND_NOT_WHITELISTED",
                 )
+            for g_arg in args[1:]:
+                g_flag = g_arg.strip().lower().split("=", 1)[0]
+                if g_flag in _FORBIDDEN_GIT_FLAGS:
+                    raise SandboxViolationError(
+                        f"Flag peligroso de git '{g_arg}' bloqueado fail-closed en LocalToolSandbox.",
+                        verdict="PATH_TRAVERSAL_BLOCKED",
+                        details={"flag": g_arg},
+                    )
+
+        if exe_name in ("ls", "dir"):
+            for arg in args[1:]:
+                stripped = arg.strip()
+                if not stripped:
+                    continue
+                if stripped.startswith("-"):
+                    continue
+                if exe_name == "dir" and _WIN_DIR_SWITCH_RE.match(stripped):
+                    continue
+                self.resolve_safe_path(workspace_id, user_id, stripped, must_exist=False)
+
+        if exe_name == "pytest":
+            expect_path_val = False
+            expect_non_path_val = False
+            for arg in args[1:]:
+                stripped = arg.strip()
+                if not stripped:
+                    continue
+                if expect_path_val:
+                    expect_path_val = False
+                    self.resolve_safe_path(workspace_id, user_id, stripped, must_exist=False)
+                    continue
+                if expect_non_path_val:
+                    expect_non_path_val = False
+                    continue
+                if stripped.startswith("-"):
+                    flag_name, has_eq, flag_val = stripped.partition("=")
+                    flag_low = flag_name.lower()
+                    if flag_low in _PYTEST_PATH_FLAGS:
+                        if has_eq:
+                            self.resolve_safe_path(workspace_id, user_id, flag_val, must_exist=False)
+                        else:
+                            expect_path_val = True
+                    elif flag_low in _PYTEST_VALUE_FLAGS and not has_eq:
+                        expect_non_path_val = True
+                    continue
+                node_path = stripped.split("::", 1)[0]
+                if node_path:
+                    self.resolve_safe_path(workspace_id, user_id, node_path, must_exist=False)
 
         if exe_name in ("python", "python3", _normalize_exe_name(sys.executable)):
             if len(args) < 2:
@@ -883,11 +941,13 @@ class LocalToolSandbox:
             offline_mode=request.offline_mode,
         )
 
-        # Resolver ruta de ejecutable Python actual cuando se invoque "python" / "python3"
+        # Resolver ruta de ejecutable Python actual (y forzar pytest vía `sys.executable -m pytest`)
         resolved_argv = list(args)
         exe_norm = _normalize_exe_name(resolved_argv[0])
-        is_python_exec = exe_norm in ("python", "python3", _normalize_exe_name(sys.executable))
-        if exe_norm in ("python", "python3"):
+        is_python_exec = exe_norm in ("python", "python3", "pytest", _normalize_exe_name(sys.executable))
+        if exe_norm == "pytest":
+            resolved_argv = [sys.executable, "-m", "pytest", *resolved_argv[1:]]
+        elif exe_norm in ("python", "python3"):
             resolved_argv[0] = sys.executable
 
         scope_upper = (request.privacy_scope or "PRIVATE").strip().upper()
@@ -948,16 +1008,26 @@ class LocalToolSandbox:
         stderr_str = sanitize_tool_text(raw_err.decode("utf-8", errors="replace"))
         duration_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
+        combined_diag = f"{stderr_str}\n{stdout_str}"
         if timed_out:
             verdict = "TIMEOUT_KILLED"
             allowed = False
-        elif "LOCAL_ONLY sandbox blocked outbound network connection" in stderr_str:
+        elif (
+            "PermissionError: LOCAL_ONLY sandbox blocked outbound network connection" in combined_diag
+            or "LOCAL_ONLY sandbox blocked outbound network connection" in stderr_str
+        ):
             verdict = "NETWORK_EGRESS_BLOCKED"
             allowed = False
-        elif "Sandbox blocked filesystem access outside workspace" in stderr_str:
+        elif (
+            "PermissionError: Sandbox blocked filesystem access outside workspace" in combined_diag
+            or "Sandbox blocked filesystem access outside workspace" in stderr_str
+        ):
             verdict = "PATH_TRAVERSAL_BLOCKED"
             allowed = False
-        elif "Sandbox blocked nested subprocess call" in stderr_str:
+        elif (
+            "PermissionError: Sandbox blocked nested subprocess call" in combined_diag
+            or "Sandbox blocked nested subprocess call" in stderr_str
+        ):
             verdict = "SHELL_INJECTION_BLOCKED"
             allowed = False
         elif exit_code == 0:
@@ -967,6 +1037,7 @@ class LocalToolSandbox:
             verdict = "EXECUTION_ERROR"
             allowed = True
 
+        err_diag = stderr_str or stdout_str
         return SandboxExecutionResult(
             request_id=request.request_id,
             allowed=allowed,
@@ -978,5 +1049,5 @@ class LocalToolSandbox:
             timed_out=timed_out,
             duration_ms=duration_ms,
             resolved_path=real_root,
-            error=stderr_str[:500] if not allowed and stderr_str else None,
+            error=err_diag[:500] if not allowed and err_diag else None,
         )

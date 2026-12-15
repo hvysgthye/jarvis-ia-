@@ -7,6 +7,7 @@ aislado estrictamente por workspace_id y filtrado por lifecycle_state != 'DELETE
 
 import heapq
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -26,6 +27,8 @@ from .embedding import (
     vector_norm,
 )
 from .vector_provider import VectorStorageProvider
+
+_logger = logging.getLogger(__name__)
 
 _SELECT_COLUMNS = (
     "memory_id, workspace_id, memory_type, content, tags, metadata, "
@@ -397,13 +400,20 @@ class PersistentVectorProvider(VectorStorageProvider):
         if not query_text:
             return []
 
-        vec_hits = self.search_similar(
-            workspace_id=workspace_id,
-            query_text=query_text,
-            limit=max(limit * 2, 10),
-            threshold=threshold,
-            memory_types=memory_types,
-        )
+        try:
+            vec_hits = self.search_similar(
+                workspace_id=workspace_id,
+                query_text=query_text,
+                limit=max(limit * 2, 10),
+                threshold=threshold,
+                memory_types=memory_types,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _logger.warning(
+                "Vector search failed during PersistentVectorProvider.search_hybrid; degrading to FTS5 BM25: %s",
+                exc,
+            )
+            vec_hits = []
         bm25_hits = self.search_bm25(
             workspace_id=workspace_id,
             query_text=query_text,

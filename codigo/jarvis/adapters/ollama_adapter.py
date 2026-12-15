@@ -137,12 +137,18 @@ class OllamaAdapter(BaseLLMAdapter):
         return payload
 
     def _parse_response(self, res_data: Dict[str, Any], model_name: str, is_chat: bool, latency_ms: float) -> LLMResponse:
+        if not isinstance(res_data, dict):
+            raise RuntimeError(
+                f"Respuesta JSON inválida desde Ollama: se esperaba objeto, recibido {type(res_data).__name__}"
+            )
         tool_calls: List[ToolCallRequest] = []
         if is_chat:
-            msg = res_data.get("message") or {}
+            raw_msg = res_data.get("message")
+            msg = raw_msg if isinstance(raw_msg, dict) else {}
             output_text = str(msg.get("content") or res_data.get("response") or "")
-            raw_tcs = msg.get("tool_calls") or []
-            for idx, tc in enumerate(raw_tcs):
+            raw_tcs = msg.get("tool_calls")
+            tcs_list = raw_tcs if isinstance(raw_tcs, list) else []
+            for idx, tc in enumerate(tcs_list):
                 if not isinstance(tc, dict):
                     continue
                 fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
@@ -164,8 +170,14 @@ class OllamaAdapter(BaseLLMAdapter):
         else:
             output_text = str(res_data.get("response", ""))
 
-        prompt_tok = int(res_data.get("prompt_eval_count", 0) or 0)
-        eval_tok = int(res_data.get("eval_count", 0) or 0)
+        try:
+            prompt_tok = int(res_data.get("prompt_eval_count", 0) or 0)
+        except (TypeError, ValueError):
+            prompt_tok = 0
+        try:
+            eval_tok = int(res_data.get("eval_count", 0) or 0)
+        except (TypeError, ValueError):
+            eval_tok = 0
         return LLMResponse(
             text_output=output_text,
             model_name=model_name,
@@ -210,7 +222,16 @@ class OllamaAdapter(BaseLLMAdapter):
                 if resp.status_code >= 400:
                     last_error = RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
                     break
-                res_data = resp.json()
+                try:
+                    res_data = resp.json()
+                except (ValueError, json.JSONDecodeError) as exc:
+                    last_error = RuntimeError(f"Respuesta JSON malformada desde Ollama: {exc}")
+                    break
+                if not isinstance(res_data, dict):
+                    last_error = RuntimeError(
+                        f"Respuesta JSON inválida desde Ollama: se esperaba objeto, recibido {type(res_data).__name__}"
+                    )
+                    break
                 latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
                 return self._parse_response(res_data, model_name, is_chat, latency_ms)
             except (httpx.TimeoutException, httpx.TransportError, OSError) as exc:
@@ -247,14 +268,34 @@ class OllamaAdapter(BaseLLMAdapter):
             else self._build_generate_payload(request, model_name, stream=True)
         )
 
-        with self._make_client() as client:
-            with client.stream("POST", endpoint, headers={"Content-Type": "application/json"}, json=payload) as resp:
-                if resp.status_code >= 400:
-                    raise RuntimeError(f"Ollama stream HTTP {resp.status_code}")
-                for line in resp.iter_lines():
-                    if not line:
-                        continue
-                    chunk = json.loads(line)
-                    text = ((chunk.get("message") or {}).get("content") if is_chat else chunk.get("response")) or ""
-                    if text:
-                        yield str(text)
+        try:
+            with self._make_client() as client:
+                with client.stream("POST", endpoint, headers={"Content-Type": "application/json"}, json=payload) as resp:
+                    if resp.status_code >= 400:
+                        body_preview = resp.read().decode("utf-8", errors="replace")[:200]
+                        raise RuntimeError(f"Ollama stream HTTP {resp.status_code}: {body_preview}")
+                    for line in resp.iter_lines():
+                        if not line or not line.strip():
+                            continue
+                        try:
+                            chunk = json.loads(line)
+                        except (ValueError, json.JSONDecodeError) as exc:
+                            raise RuntimeError(
+                                f"Chunk NDJSON malformado en streaming Ollama ({self._host_url}): {exc}"
+                            ) from exc
+                        if not isinstance(chunk, dict):
+                            raise RuntimeError(
+                                f"Chunk NDJSON inválido en streaming Ollama ({self._host_url}): se esperaba objeto JSON"
+                            )
+                        if is_chat:
+                            raw_msg = chunk.get("message")
+                            msg = raw_msg if isinstance(raw_msg, dict) else {}
+                            text = msg.get("content") or ""
+                        else:
+                            text = chunk.get("response") or ""
+                        if text:
+                            yield str(text)
+        except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPError, OSError) as exc:
+            raise RuntimeError(
+                f"Error de comunicación en streaming con Ollama ({self._host_url}): {exc}"
+            ) from exc

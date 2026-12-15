@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import secrets
+import sqlite3
 import threading
 import time
 from typing import Any, Callable, Optional, Protocol, Set, Tuple
@@ -76,6 +77,7 @@ from jarvis.rag import (
 )
 from jarvis.resilience.rate_limiter import RateLimiter, RateLimiterExceededException
 from jarvis.security.contracts import UserIdentity
+from jarvis.security.signature import EventSigner
 from jarvis.voice import (
     LocalVoicePipeline,
     PCMFrame,
@@ -761,7 +763,33 @@ def create_mission(
             raise HTTPException(status_code=429, detail=f"Rate limit exceeded for workspace '{ws_id}'")
         raise e
 
-    correlation_id = x_idempotency_key if x_idempotency_key else f"MISSION_{uuid.uuid4().hex}"
+    idem_key = x_idempotency_key.strip() if isinstance(x_idempotency_key, str) and x_idempotency_key.strip() else None
+    correlation_id = idem_key if idem_key else f"MISSION_{uuid.uuid4().hex}"
+    if idem_key:
+        try:
+            ev_store = container.resolve("EventStore")
+            if ev_store.check_correlation_exists(correlation_id) and not ev_store.get_events_by_correlation(correlation_id, ws_id):
+                raise HTTPException(
+                    status_code=409,
+                    detail="X-Idempotency-Key conflict: correlation_id already used in another workspace",
+                )
+        except HTTPException:
+            raise
+        except Exception as _exc:  # noqa: BLE001
+            _logger.debug("EventStore cross-workspace idempotency check skipped: %s", _exc)
+
+        try:
+            conf_store = container.resolve("PendingConfirmationStore")
+            if hasattr(conf_store, "has_plan_in_other_workspace") and conf_store.has_plan_in_other_workspace(correlation_id, ws_id):
+                raise HTTPException(
+                    status_code=409,
+                    detail="X-Idempotency-Key conflict: correlation_id already used in another workspace",
+                )
+        except HTTPException:
+            raise
+        except Exception as _exc:  # noqa: BLE001
+            _logger.debug("PendingConfirmationStore cross-workspace idempotency check skipped: %s", _exc)
+
     evt_metadata = {"source": "api"}
     if identity is not None:
         evt_metadata["user_id"] = identity.user_id
@@ -882,7 +910,12 @@ def confirm_mission(
             raise HTTPException(status_code=409, detail=exc.message)
         if exc.code == "CONFIRMATION_INTEGRITY_ERROR":
             raise HTTPException(status_code=403, detail=exc.message)
+        if exc.code == "CORE_NOT_READY":
+            raise HTTPException(status_code=503, detail=exc.message)
         raise HTTPException(status_code=400, detail=exc.message)
+    except (RuntimeError, sqlite3.Error) as exc:
+        _logger.error("Controlled error confirming mission '%s' in workspace '%s': %s", mission_id, ws_id, exc)
+        raise HTTPException(status_code=503, detail="Mission confirmation runtime unavailable") from exc
 
     status_label = "COMPLETED"
     if not payload.approved or (resp.error and resp.error.code == "MISSION_REJECTED"):
@@ -1282,6 +1315,16 @@ async def list_workspace_missions(
     return {"workspace_id": ws_id, "missions": page, "next_cursor": next_cursor}
 
 
+def _mask_phone_pii(phone: str) -> str:
+    """Enmascara números telefónicos PII dejando únicamente los últimos 4 dígitos para perfiles no-admin."""
+    cleaned = str(phone or "").strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) <= 4:
+        return "*" * len(cleaned)
+    return ("*" * (len(cleaned) - 4)) + cleaned[-4:]
+
+
 @app.get("/api/v1/system/status")
 def get_system_status(
     x_workspace_id: str = Header(..., alias="X-Workspace-ID"),
@@ -1290,9 +1333,20 @@ def get_system_status(
 ):
     """Telemetría de estado de runtime, proveedores IA, skills y servidores MCP para el panel."""
     ws_id = x_workspace_id.strip()
-    _authenticate_http_request(authorization, ws_id, "read", container)
+    identity = _authenticate_http_request(authorization, ws_id, "read", container)
     if not WorkspaceRegistry.is_authorized(ws_id):
         raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    is_admin = False
+    if identity is None:
+        is_admin = True
+    else:
+        try:
+            rbac = container.resolve("RBACManager")
+            is_admin = bool(rbac.has_permission(identity, "admin"))
+        except Exception as _exc:  # noqa: BLE001
+            _logger.debug("RBACManager check failed during system/status PII masking: %s", _exc)
+            is_admin = False
 
     core_state = "UNKNOWN"
     bus_running = False
@@ -1394,11 +1448,12 @@ def get_system_status(
     }
     try:
         wa_adapter = container.resolve("WhatsAppChannelAdapter")
-        pol = wa_adapter.get_policy_state()
-        pending_items = wa_adapter.list_pending()
+        pol = wa_adapter.get_policy_state(workspace_id=ws_id)
+        pending_items = wa_adapter.list_pending(workspace_id=ws_id)
+        raw_owner_phone = str(getattr(pol, "owner_phone", ""))
         omnichannel_info = {
-            "whatsapp_configured": bool(getattr(pol, "owner_phone", "")),
-            "owner_phone": str(getattr(pol, "owner_phone", "")),
+            "whatsapp_configured": bool(raw_owner_phone),
+            "owner_phone": raw_owner_phone if is_admin else _mask_phone_pii(raw_owner_phone),
             "whitelist_count": len(getattr(pol, "whitelist_phones", ()) or ()),
             "pending_count": len(pending_items),
             "copilot_default": bool(getattr(pol, "copilot_default", True)),
@@ -2069,7 +2124,14 @@ async def search_workspace_memory(
     search_text = (q if q is not None else (query or "")).strip()
     mem_engine = container.resolve("MemoryEngine")
     mem_query = MemoryQuery(workspace_id=ws_id, query_text=search_text, limit=limit)
-    res = await anyio.to_thread.run_sync(mem_engine.query_context, mem_query)
+    try:
+        res = await anyio.to_thread.run_sync(mem_engine.query_context, mem_query)
+    except (RuntimeError, httpx.HTTPError, sqlite3.OperationalError) as exc:
+        _logger.error("Memory search failed in workspace '%s': %s", ws_id, exc)
+        raise HTTPException(
+            status_code=503,
+            detail="Memory embedding or storage provider unavailable",
+        ) from exc
     items = [
         {
             "memory_id": item.memory_id,
@@ -2109,17 +2171,28 @@ async def create_workspace_memory(
         meta["tags"] = list(payload.tags)
 
     mem_engine = container.resolve("MemoryEngine")
-    eval_res = await anyio.to_thread.run_sync(
-        mem_engine.evaluate_and_store,
-        ws_id,
-        payload.content.strip(),
-        mem_type,
-        meta,
-    )
-    if eval_res.verdict == EvaluationVerdict.DISCARD or eval_res.proposed_item is None:
-        raise HTTPException(status_code=400, detail=eval_res.reason)
-    if eval_res.requires_user_confirmation:
-        await anyio.to_thread.run_sync(mem_engine.save_confirmed_item, eval_res.proposed_item)
+    try:
+        eval_res = await anyio.to_thread.run_sync(
+            mem_engine.evaluate_and_store,
+            ws_id,
+            payload.content.strip(),
+            mem_type,
+            meta,
+        )
+        if eval_res.verdict == EvaluationVerdict.DISCARD or eval_res.proposed_item is None:
+            raise HTTPException(status_code=400, detail=eval_res.reason)
+        if eval_res.requires_user_confirmation:
+            await anyio.to_thread.run_sync(mem_engine.save_confirmed_item, eval_res.proposed_item)
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (RuntimeError, httpx.HTTPError, sqlite3.OperationalError) as exc:
+        _logger.error("Memory create failed in workspace '%s': %s", ws_id, exc)
+        raise HTTPException(
+            status_code=503,
+            detail="Memory embedding or storage provider unavailable",
+        ) from exc
 
     item = eval_res.proposed_item
     return {
@@ -2145,7 +2218,14 @@ async def delete_workspace_memory(
         raise HTTPException(status_code=403, detail="Workspace not authorized")
 
     mem_engine = container.resolve("MemoryEngine")
-    await anyio.to_thread.run_sync(mem_engine.forget, ws_id, memory_id)
+    try:
+        await anyio.to_thread.run_sync(mem_engine.forget, ws_id, memory_id)
+    except (RuntimeError, httpx.HTTPError, sqlite3.OperationalError) as exc:
+        _logger.error("Memory delete failed in workspace '%s': %s", ws_id, exc)
+        raise HTTPException(
+            status_code=503,
+            detail="Memory storage provider unavailable",
+        ) from exc
     return {"workspace_id": ws_id, "memory_id": memory_id, "deleted": True}
 
 
@@ -2620,9 +2700,14 @@ async def restore_system_backup_bundle(
     authorization: Optional[str] = Header(None, alias="Authorization"),
     container: Any = Depends(get_container),
 ):
-    """Restaura un bundle multi-DB verificado en vivo mediante `sqlite3.Connection.backup()` (requiere permiso 'approve')."""
+    """Restaura un bundle multi-DB verificado en vivo mediante `sqlite3.Connection.backup()` (requiere permiso 'admin')."""
     ws_id = x_workspace_id.strip()
-    _authenticate_http_request(authorization, ws_id, "approve", container)
+    if not ws_id:
+        raise HTTPException(status_code=400, detail="X-Workspace-ID header is required")
+    if ws_id in _RESERVED_WORKSPACES:
+        raise HTTPException(status_code=403, detail="Access denied: reserved workspace")
+
+    identity = _authenticate_permission_token(authorization, "admin", container)
     if not WorkspaceRegistry.is_authorized(ws_id):
         raise HTTPException(status_code=403, detail="Workspace not authorized")
 
@@ -2639,8 +2724,74 @@ async def restore_system_backup_bundle(
     try:
         report = await anyio.to_thread.run_sync(bm.restore_bundle, bundle_path)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    return {"workspace_id": ws_id, **_to_json_safe(report)}
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (sqlite3.Error, OSError) as exc:
+        _logger.error("Backup bundle restore failed for '%s': %s", bundle_id, exc)
+        raise HTTPException(status_code=503, detail="Backup restore failed due to storage error") from exc
+
+    admin_user_id = identity.user_id if identity is not None else "anonymous_admin"
+    audit_details = {
+        "action": "system_backup_restore",
+        "bundle_id": bundle_id,
+        "restored_count": int(report.get("restored_count", 0)) if isinstance(report, Mapping) else 0,
+        "integrity_ok": bool(report.get("integrity_ok", False)) if isinstance(report, Mapping) else False,
+        "admin_user_id": admin_user_id,
+    }
+    signed_audit = EventSigner.sign_event(
+        event_type="SystemBackupRestored",
+        user_id=admin_user_id,
+        workspace_id=ws_id,
+        details=audit_details,
+    )
+    audit_evt = SystemEvent(
+        event_id=signed_audit.event_id,
+        timestamp=signed_audit.timestamp,
+        correlation_id=f"restore_{bundle_id}",
+        causation_id=signed_audit.event_id,
+        aggregate_id="backup_manager",
+        aggregate_type="BackupManager",
+        event_type=signed_audit.event_type,
+        payload={
+            **audit_details,
+            "user_id": signed_audit.user_id,
+            "integrity_hash": signed_audit.integrity_hash,
+        },
+        metadata={
+            "source": "api",
+            "user_id": admin_user_id,
+            "integrity_hash": signed_audit.integrity_hash,
+            "signature_alg": "HMAC-SHA256",
+        },
+        workspace_id=ws_id,
+    )
+    published_audit = False
+    try:
+        bus = container.resolve("SystemEventBus")
+        bus.publish(audit_evt)
+        published_audit = True
+    except Exception as audit_exc:  # noqa: BLE001
+        _logger.warning("Failed to publish signed backup restore audit event via EventBus: %s", audit_exc)
+
+    if not published_audit:
+        try:
+            ev_store = container.resolve("EventStore")
+            ev_store.append(audit_evt)
+        except Exception as store_exc:  # noqa: BLE001
+            _logger.warning("Failed to append signed backup restore audit event to EventStore: %s", store_exc)
+
+    return {
+        "workspace_id": ws_id,
+        **_to_json_safe(report),
+        "audit_event": {
+            "event_id": signed_audit.event_id,
+            "event_type": signed_audit.event_type,
+            "user_id": signed_audit.user_id,
+            "workspace_id": signed_audit.workspace_id,
+            "details": audit_details,
+            "integrity_hash": signed_audit.integrity_hash,
+            "timestamp": signed_audit.timestamp,
+        },
+    }
 
 
 def _run_deep_io_probe(component: str, probe_fn: Callable[[], dict]) -> dict:
@@ -2996,6 +3147,23 @@ async def intelligence_chat_stream(
                     cancel_event.set()
                     break
                 yield item.to_sse()
+        except Exception as exc:  # noqa: BLE001
+            _logger.error("Unexpected SSE stream error in /v1/intelligence/chat/stream: %s", exc)
+            cancel_event.set()
+            try:
+                disconnected = await http_request.is_disconnected()
+            except Exception as _disc_exc:  # noqa: BLE001
+                _logger.debug("Disconnect check failed during SSE error emit: %s", _disc_exc)
+                disconnected = False
+            if not disconnected:
+                err_payload = json.dumps(
+                    {
+                        "reason_code": "SSE_STREAM_INTERNAL_ERROR",
+                        "detail": "Intelligence stream interrupted due to provider error",
+                    },
+                    ensure_ascii=False,
+                )
+                yield f"event: error\ndata: {err_payload}\n\n"
         finally:
             await anyio.to_thread.run_sync(_close_stream)
 
@@ -3603,7 +3771,16 @@ def intelligence_ingest_document(
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=400, detail="Invalid base64 in content_base64") from exc
     elif payload.content is not None:
-        raw_payload = payload.content.encode("latin-1") if doc_fmt == DocumentFormat.PDF else payload.content
+        if doc_fmt == DocumentFormat.PDF:
+            try:
+                raw_payload = payload.content.encode("latin-1")
+            except UnicodeEncodeError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail="PDF content must be latin-1 encodable or sent via content_base64",
+                ) from exc
+        else:
+            raw_payload = payload.content
     else:
         raise HTTPException(status_code=400, detail="Either content or content_base64 is required")
 
@@ -3626,6 +3803,19 @@ def intelligence_ingest_document(
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except sqlite3.IntegrityError as exc:
+        _logger.warning("RAG document integrity conflict in workspace '%s': %s", ws_id, exc)
+        raise HTTPException(status_code=409, detail="Document storage conflict") from exc
+    except (RuntimeError, httpx.HTTPError, sqlite3.OperationalError) as exc:
+        _logger.error("RAG document ingestion failed in workspace '%s': %s", ws_id, exc)
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "state": "BLOCKED",
+                "reason_code": "EMBEDDING_OR_STORAGE_UNAVAILABLE",
+                "detail": "Embedding or RAG storage provider unavailable",
+            },
+        ) from exc
 
     return {
         "document_id": ingested.document_id,
@@ -3950,8 +4140,23 @@ def intelligence_voice_turn(
         ) from exc
     except (VoicePrivacyViolationError, GatewayRoutingViolationError) as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except LocalRuntimeContractError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "state": "FAIL",
+                "reason_code": exc.reason_code,
+                "detail": str(exc),
+            },
+        ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (RuntimeError, httpx.HTTPError) as exc:
+        _logger.error("Intelligence voice turn failed due to provider error: %s", exc)
+        raise HTTPException(status_code=502, detail="Intelligence provider error") from exc
+    except Exception as exc:  # noqa: BLE001
+        _logger.error("Intelligence voice turn failed unexpectedly: %s", exc)
+        raise HTTPException(status_code=502, detail="Intelligence provider error") from exc
 
     return {
         "turn_id": telemetry.turn_id,

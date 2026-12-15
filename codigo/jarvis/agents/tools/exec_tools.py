@@ -19,7 +19,7 @@ from typing import Any, Dict, FrozenSet, Optional
 
 from jarvis.agents.contracts import SandboxExecutionRequest, ToolResult
 from jarvis.agents.tool_registry import BaseTool
-from jarvis.agents.tool_sandbox import LocalToolSandbox, SandboxViolationError
+from jarvis.agents.tool_sandbox import LocalToolSandbox, SandboxViolationError, _WIN_DIR_SWITCH_RE
 
 
 def _resolve_exec_workspace(workspace_id: str, workspace_root: Optional[Path]) -> Path:
@@ -249,8 +249,21 @@ class ShellCommandTool(BaseTool):
                     data={"exit_code": 0, "sandbox_verdict": "ALLOWED_OK"},
                 )
 
+            if cmd_name in ("ls", "dir"):
+                # Validar fail-closed todas las rutas posicionales antes de buscar el binario
+                for pos_arg in argv[1:]:
+                    stripped = pos_arg.strip()
+                    if not stripped or stripped.startswith("-"):
+                        continue
+                    if cmd_name == "dir" and _WIN_DIR_SWITCH_RE.match(stripped):
+                        continue
+                    self._sandbox.resolve_safe_path(workspace_id, user_id, stripped, must_exist=False)
+
             if cmd_name in ("python", "python3"):
                 resolved_argv = (sys.executable, *argv[1:])
+            elif cmd_name == "pytest":
+                # LocalToolSandbox forzará `[sys.executable, "-m", "pytest", ...]` con audit hook activo
+                resolved_argv = ("pytest", *argv[1:])
             else:
                 resolved_bin = shutil.which(raw_bin)
                 if not resolved_bin:

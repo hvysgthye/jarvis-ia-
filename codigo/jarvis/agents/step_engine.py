@@ -71,32 +71,64 @@ class StepEngine:
             raise AgentWorkspaceViolation("Workspace ID no especificado en la Task (ADR-003).")
 
     def validate_policy(self, request: AgentTaskRequest, tool: BaseTool) -> None:
-        """Paso 2 del Ciclo Constitucional: Validar políticas y detección ADR-002 con prueba HMAC."""
+        """Paso 2 del Ciclo Constitucional: Validar políticas y detección ADR-002 con prueba HMAC ligada al tool_id."""
         from jarvis.security.signature import EventSigner
 
         policies = request.execution_context.security_policies or {}
         proof_sig = str(policies.get("confirmation_proof") or "")
         confirmed_by = str(policies.get("confirmed_by") or "")
-        confirmed_target = str(policies.get("confirmed_target") or "")
-        is_user_confirmed = bool(
-            proof_sig
-            and confirmed_by
-            and EventSigner.verify_confirmation_plan(
-                request.mission_id,
-                request.execution_context.workspace_id,
-                {
-                    "mission_id": str(request.mission_id),
-                    "workspace_id": str(request.execution_context.workspace_id),
-                    "target_capability": confirmed_target,
-                    "approved_by": confirmed_by,
-                },
-                proof_sig,
+        confirmed_target = str(policies.get("confirmed_target") or "").strip()
+
+        raw_confirmed_tools = policies.get("confirmed_tools")
+        confirmed_tools_tuple: Tuple[str, ...] = ()
+        if isinstance(raw_confirmed_tools, (list, tuple, set, frozenset)):
+            confirmed_tools_tuple = tuple(
+                sorted({str(t).strip() for t in raw_confirmed_tools if str(t).strip()})
             )
-        )
+
+        target_matches = bool(confirmed_target and confirmed_target == tool.tool_id)
+        plan_tool_matches = bool(confirmed_tools_tuple and tool.tool_id in confirmed_tools_tuple)
+
+        is_user_confirmed = False
+        if proof_sig and confirmed_by and (target_matches or plan_tool_matches):
+            signed_payload: Dict[str, Any] = {
+                "mission_id": str(request.mission_id),
+                "workspace_id": str(request.execution_context.workspace_id),
+                "target_capability": confirmed_target,
+                "approved_by": confirmed_by,
+            }
+            if confirmed_tools_tuple:
+                signed_payload["confirmed_tools"] = list(confirmed_tools_tuple)
+            is_user_confirmed = bool(
+                EventSigner.verify_confirmation_plan(
+                    request.mission_id,
+                    request.execution_context.workspace_id,
+                    signed_payload,
+                    proof_sig,
+                )
+            )
+            if not is_user_confirmed and target_matches and confirmed_tools_tuple:
+                is_user_confirmed = bool(
+                    EventSigner.verify_confirmation_plan(
+                        request.mission_id,
+                        request.execution_context.workspace_id,
+                        {
+                            "mission_id": str(request.mission_id),
+                            "workspace_id": str(request.execution_context.workspace_id),
+                            "target_capability": confirmed_target,
+                            "approved_by": confirmed_by,
+                        },
+                        proof_sig,
+                    )
+                )
+
         if tool.requires_confirmation and not is_user_confirmed:
             raise AgentPolicyViolation(
                 f"La herramienta '{tool.name}' requiere autorización previa del usuario (ADR-002).",
-                details={"tool_id": tool.tool_id}
+                details={
+                    "tool_id": tool.tool_id,
+                    "confirmed_target": confirmed_target,
+                },
             )
 
     def execute_step(

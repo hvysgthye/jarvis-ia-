@@ -18,6 +18,7 @@ Invariantes garantizadas:
 import hashlib
 import heapq
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -53,7 +54,11 @@ from jarvis.rag.contracts import (
     SourceVerificationResult,
 )
 from jarvis.rag.exceptions import RAGScopeViolationError, SourceCitationError
+from jarvis.security.secrets import EncodedSecretProvider, derive_vault_subkey
 
+_logger = logging.getLogger(__name__)
+_RAG_GOVERNANCE_HKDF_SALT = b"jarvis-rag-governance-hkdf-salt-v1"
+_RAG_GOVERNANCE_HKDF_INFO = b"jarvis-rag-governance-dek-aes256-v1"
 _FTS_TOKEN_RE = re.compile(r"[0-9A-Za-zÁÉÍÓÚÜÑáéíóúüñ_]{2,}")
 _RAG_VECTOR_BATCH_SIZE = 256
 
@@ -90,6 +95,8 @@ class LocalRAGStore:
         embedding_provider: Optional[EmbeddingProvider] = None,
         tombstone_journal_path: Optional[str] = None,
         embedding_model_id: str = "deterministic-local-128",
+        governance_master_key: Optional[bytes] = None,
+        secret_vault: Optional[EncodedSecretProvider] = None,
     ):
         if not db_path or db_path == ":memory:" or str(db_path).startswith("file:"):
             raise ValueError("LocalRAGStore requiere una ruta de archivo SQLite persistente.")
@@ -117,9 +124,21 @@ class LocalRAGStore:
 
         MemorySchemaMigrator(self.db_path).migrate_v3_to_v4()
         self._ensure_blob_vector_schema()
+        resolved_master_key = (
+            bytes(governance_master_key)
+            if governance_master_key is not None
+            else derive_vault_subkey(
+                os.path.dirname(self.db_path),
+                salt=_RAG_GOVERNANCE_HKDF_SALT,
+                info=_RAG_GOVERNANCE_HKDF_INFO,
+                length=32,
+                secret_vault=secret_vault,
+            )
+        )
         self._governance = MemoryGovernanceController(
             db_path=self.db_path,
             tombstone_journal_path=self.tombstone_journal_path,
+            master_key=resolved_master_key,
         )
 
     def _ensure_blob_vector_schema(self) -> None:
@@ -245,8 +264,8 @@ class LocalRAGStore:
 
         with self._lock:
             self._governance.provision_record_dek(
-                document_id,
-                ws,
+                workspace_id=ws,
+                memory_id=document_id,
                 user_id=uid,
                 dek_epoch=dek_epoch,
                 privacy_classification=privacy_classification,
@@ -379,7 +398,14 @@ class LocalRAGStore:
         if not q_clean or limit <= 0:
             return ()
 
-        query_vec = self._embedding_provider.get_embedding(q_clean)
+        try:
+            query_vec = self._embedding_provider.get_embedding(q_clean)
+        except Exception as exc:  # noqa: BLE001
+            _logger.warning(
+                "Embedding provider failed during LocalRAGStore.query_hybrid; degrading to lexical FTS5 BM25: %s",
+                exc,
+            )
+            query_vec = []
         fts_expr = _build_fts_query(q_clean)
 
         with self._lock:
@@ -816,8 +842,12 @@ class LocalRAGStore:
                         (ws, uid, document_id),
                     )
                     conn.execute(
-                        "DELETE FROM memory_record_keys WHERE workspace_id = ? AND memory_id = ?",
-                        (ws, document_id),
+                        """
+                        DELETE FROM memory_record_keys
+                        WHERE (workspace_id = ? AND memory_id = ?)
+                           OR (workspace_id = ? AND memory_id = ?)
+                        """,
+                        (ws, document_id, document_id, ws),
                     )
                     conn.execute("INSERT INTO rag_chunks_fts(rag_chunks_fts) VALUES('rebuild')")
                     conn.execute(
@@ -860,8 +890,12 @@ class LocalRAGStore:
                 )
                 rem_dek = int(
                     conn.execute(
-                        "SELECT COUNT(*) FROM memory_record_keys WHERE workspace_id = ? AND memory_id = ?",
-                        (ws, document_id),
+                        """
+                        SELECT COUNT(*) FROM memory_record_keys
+                        WHERE (workspace_id = ? AND memory_id = ?)
+                           OR (workspace_id = ? AND memory_id = ?)
+                        """,
+                        (ws, document_id, document_id, ws),
                     ).fetchone()[0]
                 )
                 tomb_count = int(

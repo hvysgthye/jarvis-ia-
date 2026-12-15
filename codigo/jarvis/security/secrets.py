@@ -42,7 +42,7 @@ class EncodedSecretProvider(SecretProvider):
     def __init__(self, master_key: Optional[Union[bytes, str]] = None):
         self._vault: Dict[str, str] = {}
         self._lock = threading.RLock()
-        self._fernet, self._legacy_fernet = self._build_fernet_pair(master_key)
+        self._root_key_bytes, self._fernet, self._legacy_fernet = self._build_fernet_pair_with_root(master_key)
 
     @staticmethod
     def _derive_hkdf_fernet_key(key_bytes: bytes) -> bytes:
@@ -55,21 +55,39 @@ class EncodedSecretProvider(SecretProvider):
         return base64.urlsafe_b64encode(hkdf.derive(key_bytes))
 
     @classmethod
-    def _build_fernet_pair(cls, master_key: Optional[Union[bytes, str]]) -> Tuple[Fernet, Optional[Fernet]]:
+    def _build_fernet_pair_with_root(
+        cls, master_key: Optional[Union[bytes, str]]
+    ) -> Tuple[bytes, Fernet, Optional[Fernet]]:
         raw_key: Optional[Union[bytes, str]] = master_key
         if raw_key is None:
             raw_key = os.environ.get("JARVIS_SECRET_MASTER_KEY")
         if raw_key is None:
-            return Fernet(Fernet.generate_key()), None
+            generated = Fernet.generate_key()
+            return generated, Fernet(generated), None
 
-        key_bytes = raw_key.encode("utf-8") if isinstance(raw_key, str) else raw_key
+        key_bytes = raw_key.encode("utf-8") if isinstance(raw_key, str) else bytes(raw_key)
         try:
-            return Fernet(key_bytes), None
+            return key_bytes, Fernet(key_bytes), None
         except (ValueError, TypeError):
             primary = Fernet(cls._derive_hkdf_fernet_key(key_bytes))
             # Clave legacy SHA-256 sin sal únicamente para lectura migratoria transparente
             legacy = Fernet(base64.urlsafe_b64encode(hashlib.sha256(key_bytes).digest()))
-            return primary, legacy
+            return key_bytes, primary, legacy
+
+    @classmethod
+    def _build_fernet_pair(cls, master_key: Optional[Union[bytes, str]]) -> Tuple[Fernet, Optional[Fernet]]:
+        _, primary, legacy = cls._build_fernet_pair_with_root(master_key)
+        return primary, legacy
+
+    def derive_subkey(self, *, salt: bytes, info: bytes, length: int = 32) -> bytes:
+        """Deriva una subclave simétrica separada por dominio (HKDF-SHA256) desde la clave maestra del vault."""
+        hkdf = HKDF(
+            algorithm=hashes.SHA256(),
+            length=int(length),
+            salt=salt,
+            info=info,
+        )
+        return hkdf.derive(self._root_key_bytes)
 
     @classmethod
     def _build_fernet(cls, master_key: Optional[Union[bytes, str]]) -> Fernet:
@@ -129,6 +147,13 @@ class FileBackedSecretProvider(EncodedSecretProvider):
         env_key = os.environ.get("JARVIS_SECRET_MASTER_KEY", "").strip()
         if env_key:
             return env_key
+        env_key_file = os.environ.get("JARVIS_SECRET_MASTER_KEY_FILE", "").strip()
+        if env_key_file:
+            key_file_path = Path(env_key_file)
+            if key_file_path.is_file():
+                file_key = key_file_path.read_bytes().strip()
+                if file_key:
+                    return file_key
 
         is_production = os.environ.get("JARVIS_ENV", "test").strip().lower() == "production"
         if is_production:
@@ -202,3 +227,65 @@ class FileBackedSecretProvider(EncodedSecretProvider):
             self._vault.pop(key, None)
             if existed:
                 self._persist_locked()
+
+
+def derive_vault_subkey(
+    vault_dir: Union[str, Path],
+    *,
+    salt: bytes,
+    info: bytes,
+    length: int = 32,
+    secret_vault: Optional[EncodedSecretProvider] = None,
+) -> bytes:
+    """
+    Deriva una subclave simétrica persistente (HKDF-SHA256) desde el material raíz del vault
+    sin modificar `oauth_vault.json`:
+      1. `secret_vault.derive_subkey(...)` si se inyectó `FileBackedSecretProvider` o vault con clave persistente.
+      2. `JARVIS_SECRET_MASTER_KEY` / `JARVIS_SECRET_MASTER_KEY_FILE`.
+      3. En entornos no productivos: `.vault_key` persistente en `vault_dir` (creado atómicamente con 0o600).
+      4. En producción sin clave externa: fallo fail-closed (`ValueError`).
+    """
+    if isinstance(secret_vault, FileBackedSecretProvider):
+        return secret_vault.derive_subkey(salt=salt, info=info, length=length)
+
+    env_key = os.environ.get("JARVIS_SECRET_MASTER_KEY", "").strip()
+    root_bytes: Optional[bytes] = env_key.encode("utf-8") if env_key else None
+
+    if root_bytes is None:
+        env_key_file = os.environ.get("JARVIS_SECRET_MASTER_KEY_FILE", "").strip()
+        if env_key_file:
+            kf = Path(env_key_file)
+            if kf.is_file():
+                file_bytes = kf.read_bytes().strip()
+                if file_bytes:
+                    root_bytes = file_bytes
+
+    if root_bytes is None:
+        is_production = os.environ.get("JARVIS_ENV", "test").strip().lower() == "production"
+        if is_production:
+            raise ValueError(
+                "JARVIS_SECRET_MASTER_KEY is required in production; co-located .vault_key inside data directory is forbidden."
+            )
+        vdir = Path(vault_dir)
+        vdir.mkdir(parents=True, exist_ok=True)
+        key_path = vdir / ".vault_key"
+        if key_path.is_file():
+            existing = key_path.read_bytes().strip()
+            if existing:
+                root_bytes = existing
+        if root_bytes is None:
+            generated = Fernet.generate_key()
+            FileBackedSecretProvider._atomic_write_bytes(key_path, generated)
+            try:
+                os.chmod(key_path, 0o600)
+            except OSError:
+                pass
+            root_bytes = generated
+
+    hkdf = HKDF(
+        algorithm=hashes.SHA256(),
+        length=int(length),
+        salt=salt,
+        info=info,
+    )
+    return hkdf.derive(root_bytes)

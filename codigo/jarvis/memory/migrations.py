@@ -13,7 +13,7 @@ import hashlib
 import os
 import sqlite3
 import time
-from typing import Callable, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 import uuid
 
 
@@ -194,7 +194,7 @@ _V4_DDL_STATEMENTS: Tuple[Tuple[str, str], ...] = (
         """
         CREATE TABLE IF NOT EXISTS rag_chunks (
             chunk_id TEXT PRIMARY KEY,
-            source_id TEXT NOT NULL UNIQUE,
+            source_id TEXT NOT NULL,
             document_id TEXT NOT NULL,
             workspace_id TEXT NOT NULL,
             user_id TEXT NOT NULL,
@@ -208,7 +208,8 @@ _V4_DDL_STATEMENTS: Tuple[Tuple[str, str], ...] = (
             content TEXT NOT NULL,
             untrusted_flagged INTEGER NOT NULL DEFAULT 0,
             injection_signals TEXT NOT NULL DEFAULT '[]',
-            created_at REAL NOT NULL
+            created_at REAL NOT NULL,
+            UNIQUE(workspace_id, user_id, document_id, source_id)
         )
         """,
     ),
@@ -247,6 +248,7 @@ _V4_INDEX_STATEMENTS: Tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_rag_docs_ws_user_sha ON rag_documents(workspace_id, user_id, doc_sha256)",
     "CREATE INDEX IF NOT EXISTS idx_rag_chunks_ws_user_doc ON rag_chunks(workspace_id, user_id, document_id)",
     "CREATE INDEX IF NOT EXISTS idx_rag_chunks_ws_user_source ON rag_chunks(workspace_id, user_id, source_id)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_rag_chunks_scope_doc_source ON rag_chunks(workspace_id, user_id, document_id, source_id)",
     "CREATE INDEX IF NOT EXISTS idx_rag_emb_ws_user_doc ON rag_embeddings(workspace_id, user_id, document_id)",
 )
 
@@ -429,6 +431,92 @@ class MemorySchemaMigrator:
                 rolled_back=rolled_back,
             ) from exc
 
+    @staticmethod
+    def _rag_chunks_unique_index_columns(conn: sqlite3.Connection) -> List[Tuple[str, ...]]:
+        """Retorna las tuplas de columnas de todos los índices UNIQUE existentes en `rag_chunks`."""
+        unique_col_sets: List[Tuple[str, ...]] = []
+        idx_rows = conn.execute("PRAGMA index_list(rag_chunks)").fetchall()
+        for row in idx_rows:
+            # PRAGMA index_list: (seq, name, unique, origin, partial)
+            idx_name = str(row[1])
+            is_unique = bool(row[2])
+            if not is_unique:
+                continue
+            escaped_name = idx_name.replace('"', '""')
+            info_rows = conn.execute(f'PRAGMA index_info("{escaped_name}")').fetchall()
+            cols = tuple(str(r[2]).lower() for r in sorted(info_rows, key=lambda item: int(item[0])))
+            if cols:
+                unique_col_sets.append(cols)
+        return unique_col_sets
+
+    @classmethod
+    def _rag_chunks_has_legacy_global_unique(cls, conn: sqlite3.Connection) -> bool:
+        """Detecta si `rag_chunks` todavía posee una restricción UNIQUE global solo sobre `source_id`."""
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rag_chunks'"
+        ).fetchone()
+        if not exists:
+            return False
+        unique_sets = cls._rag_chunks_unique_index_columns(conn)
+        return ("source_id",) in unique_sets
+
+    @classmethod
+    def _rag_chunks_has_scoped_unique(cls, conn: sqlite3.Connection) -> bool:
+        """Verifica que `rag_chunks` tiene índice UNIQUE compuesto `(workspace_id, user_id, document_id, source_id)`."""
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rag_chunks'"
+        ).fetchone()
+        if not exists:
+            return False
+        unique_sets = cls._rag_chunks_unique_index_columns(conn)
+        return ("workspace_id", "user_id", "document_id", "source_id") in unique_sets
+
+    @staticmethod
+    def _rebuild_rag_chunks_scoped_unique(conn: sqlite3.Connection) -> None:
+        """Reconstruye `rag_chunks` eliminando `UNIQUE(source_id)` global y aplicando el índice compuesto por scope."""
+        conn.execute("DROP TABLE IF EXISTS rag_chunks_v4_migrated")
+        conn.execute(
+            """
+            CREATE TABLE rag_chunks_v4_migrated (
+                chunk_id TEXT PRIMARY KEY,
+                source_id TEXT NOT NULL,
+                document_id TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                chunk_sha256 TEXT NOT NULL,
+                page_start INTEGER,
+                page_end INTEGER,
+                line_start INTEGER NOT NULL,
+                line_end INTEGER NOT NULL,
+                heading_path TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL,
+                untrusted_flagged INTEGER NOT NULL DEFAULT 0,
+                injection_signals TEXT NOT NULL DEFAULT '[]',
+                created_at REAL NOT NULL,
+                UNIQUE(workspace_id, user_id, document_id, source_id)
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO rag_chunks_v4_migrated (
+                chunk_id, source_id, document_id, workspace_id, user_id,
+                chunk_index, chunk_sha256, page_start, page_end,
+                line_start, line_end, heading_path, content,
+                untrusted_flagged, injection_signals, created_at
+            )
+            SELECT
+                chunk_id, source_id, document_id, workspace_id, user_id,
+                chunk_index, chunk_sha256, page_start, page_end,
+                line_start, line_end, heading_path, content,
+                untrusted_flagged, injection_signals, created_at
+            FROM rag_chunks
+            """
+        )
+        conn.execute("DROP TABLE rag_chunks")
+        conn.execute("ALTER TABLE rag_chunks_v4_migrated RENAME TO rag_chunks")
+
     def _has_all_v4_tables(self) -> bool:
         conn = sqlite3.connect(self.db_path, timeout=5.0)
         try:
@@ -436,7 +524,13 @@ class MemorySchemaMigrator:
                 row[0]
                 for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
             }
-            return all(tbl in existing_tables for tbl in self.PHASE14_RAG_TABLES)
+            if not all(tbl in existing_tables for tbl in self.PHASE14_RAG_TABLES):
+                return False
+            if self._rag_chunks_has_legacy_global_unique(conn):
+                return False
+            if not self._rag_chunks_has_scoped_unique(conn):
+                return False
+            return True
         finally:
             conn.close()
 
@@ -445,7 +539,7 @@ class MemorySchemaMigrator:
         *,
         inject_failure_hook: Optional[Callable[[sqlite3.Connection], None]] = None,
     ) -> MigrationReport:
-        """Ejecuta migración idempotente v3 -> v4 (tablas RAG particionadas + FTS5) con backup y rollback."""
+        """Ejecuta migración idempotente v3 -> v4 (tablas RAG particionadas + FTS5 + UNIQUE compuesto) con backup y rollback."""
         if not os.path.exists(self.db_path):
             raise FileNotFoundError(f"SQLite database not found: {self.db_path}")
 
@@ -477,6 +571,8 @@ class MemorySchemaMigrator:
             with conn:
                 for _, ddl in _V4_DDL_STATEMENTS:
                     conn.execute(ddl)
+                if self._rag_chunks_has_legacy_global_unique(conn):
+                    self._rebuild_rag_chunks_scoped_unique(conn)
                 for idx_ddl in _V4_INDEX_STATEMENTS:
                     conn.execute(idx_ddl)
 

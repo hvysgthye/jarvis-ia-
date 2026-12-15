@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [switch]$WithClapSentinel,
     [switch]$RebuildFrontend,
@@ -147,10 +147,20 @@ function Start-TrackedProcess {
         [Environment]::SetEnvironmentVariable($k, [string]$EnvOverrides[$k], "Process")
     }
 
+    $QuotedArgs = @(
+        foreach ($arg in $ArgumentList) {
+            if ($null -ne $arg -and $arg -match '\s' -and -not ($arg.StartsWith('"') -and $arg.EndsWith('"'))) {
+                "`"$arg`""
+            } else {
+                $arg
+            }
+        }
+    )
+
     try {
         $proc = Start-Process `
             -FilePath $FilePath `
-            -ArgumentList $ArgumentList `
+            -ArgumentList $QuotedArgs `
             -WorkingDirectory $WorkingDirectory `
             -WindowStyle Hidden `
             -RedirectStandardOutput $outLog `

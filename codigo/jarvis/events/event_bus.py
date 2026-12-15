@@ -42,6 +42,7 @@ CRITICAL_EVENTS = {
     "RuntimeStopped",
     "CoreStarted",
     "CoreStopped",
+    "SystemBackupRestored",
 }
 
 SIGNED_AUDIT_EVENTS = frozenset(
@@ -52,6 +53,7 @@ SIGNED_AUDIT_EVENTS = frozenset(
         "MissionRejected",
         "MissionCompleted",
         "MissionFailed",
+        "SystemBackupRestored",
     }
 )
 

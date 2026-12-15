@@ -26,11 +26,22 @@ except ImportError:
     _sqlite_vec = None  # type: ignore[assignment]
 
 
+_FLOAT32_MAX_ABS = 3.4e38
+
+
 def pack_vector_f32(vec: Sequence[float]) -> bytes:
-    """Empaqueta un vector de floats a BLOB binario compacto float32 little-endian."""
+    """Empaqueta un vector de floats finitos en rango float32 a BLOB binario compacto little-endian."""
     if not vec:
         return b""
-    arr = array("f", (float(v) for v in vec))
+    validated: List[float] = []
+    for idx, raw_v in enumerate(vec):
+        val = float(raw_v)
+        if not math.isfinite(val) or abs(val) > _FLOAT32_MAX_ABS:
+            raise ValueError(
+                f"Elemento de vector inválido en índice {idx}: debe ser finito y abs(v) <= {_FLOAT32_MAX_ABS:g} (recibido {raw_v!r})"
+            )
+        validated.append(val)
+    arr = array("f", validated)
     if sys.byteorder != "little":
         arr.byteswap()
     return arr.tobytes()
@@ -62,7 +73,18 @@ def unpack_vector_f32(raw: Union[bytes, bytearray, memoryview, str, None]) -> Li
 
 
 def vector_norm(vec: Sequence[float]) -> float:
-    return math.sqrt(sum(v * v for v in vec)) if vec else 0.0
+    if not vec:
+        return 0.0
+    norm_sq = 0.0
+    for raw_v in vec:
+        v = float(raw_v)
+        if not math.isfinite(v):
+            return 0.0
+        norm_sq += v * v
+    if not math.isfinite(norm_sq) or norm_sq <= 0.0:
+        return 0.0
+    norm = math.sqrt(norm_sq)
+    return norm if math.isfinite(norm) else 0.0
 
 
 def cosine_similarity_f32(
@@ -72,7 +94,7 @@ def cosine_similarity_f32(
     legacy_json: Optional[str] = None,
 ) -> float:
     """Calcula similitud coseno directamente desde BLOB float32 (con fallback migratorio JSON)."""
-    if not query_vec or query_norm <= 0.0:
+    if not query_vec or not math.isfinite(query_norm) or query_norm <= 0.0:
         return 0.0
     if blob is not None:
         buf = bytes(blob)
@@ -91,11 +113,19 @@ def cosine_similarity_f32(
     dot = 0.0
     norm_sq = 0.0
     for a, b in zip(query_vec, vals):
+        if not (math.isfinite(a) and math.isfinite(b)):
+            return 0.0
         dot += a * b
         norm_sq += b * b
-    if norm_sq <= 0.0:
+    if not math.isfinite(norm_sq) or norm_sq <= 0.0 or not math.isfinite(dot):
         return 0.0
-    return dot / (query_norm * math.sqrt(norm_sq))
+    denom = query_norm * math.sqrt(norm_sq)
+    if not math.isfinite(denom) or denom <= 0.0:
+        return 0.0
+    sim = dot / denom
+    if not math.isfinite(sim):
+        return 0.0
+    return max(-1.0, min(1.0, sim))
 
 
 def try_load_sqlite_vec(conn: sqlite3.Connection) -> bool:

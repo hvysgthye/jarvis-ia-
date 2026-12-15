@@ -301,7 +301,10 @@ class DependencyContainer:
         )
         container.register_factory(
             "LocalRAGStore",
-            lambda c: SystemProviders.provide_rag_store(c.resolve("SystemConfiguration")),
+            lambda c: SystemProviders.provide_rag_store(
+                c.resolve("SystemConfiguration"),
+                secret_vault=c.resolve("SecretVault"),
+            ),
             Scope.SINGLETON,
         )
         container.register_factory(

@@ -280,16 +280,41 @@ class OpenAICompatibleAdapter:
                     ) from exc
 
                 if resp.status_code == 200:
-                    data = resp.json()
-                    choices = data.get("choices") or []
-                    first_choice = choices[0] if choices else {}
-                    msg = first_choice.get("message") or {}
+                    try:
+                        data = resp.json()
+                    except (ValueError, json.JSONDecodeError) as exc:
+                        raise RuntimeError(
+                            self._redact(
+                                f"Respuesta JSON malformada en {url}: {exc} (body={resp.text[:200]})"
+                            )
+                        ) from exc
+                    if not isinstance(data, dict):
+                        raise RuntimeError(
+                            self._redact(
+                                f"Respuesta JSON inválida en {url}: se esperaba objeto, recibido {type(data).__name__}"
+                            )
+                        )
+                    raw_choices = data.get("choices")
+                    choices = raw_choices if isinstance(raw_choices, list) else []
+                    first_choice = choices[0] if (choices and isinstance(choices[0], dict)) else {}
+                    raw_msg = first_choice.get("message")
+                    msg = raw_msg if isinstance(raw_msg, dict) else {}
                     content = str(msg.get("content") or msg.get("reasoning") or msg.get("reasoning_content") or "")
                     finish_reason = str(first_choice.get("finish_reason") or "stop")
-                    usage = data.get("usage") or {}
-                    prompt_tokens = int(usage.get("prompt_tokens") or 0)
-                    completion_tokens = int(usage.get("completion_tokens") or 0)
-                    total_tokens = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
+                    raw_usage = data.get("usage")
+                    usage = raw_usage if isinstance(raw_usage, dict) else {}
+                    try:
+                        prompt_tokens = int(usage.get("prompt_tokens") or 0)
+                    except (TypeError, ValueError):
+                        prompt_tokens = 0
+                    try:
+                        completion_tokens = int(usage.get("completion_tokens") or 0)
+                    except (TypeError, ValueError):
+                        completion_tokens = 0
+                    try:
+                        total_tokens = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
+                    except (TypeError, ValueError):
+                        total_tokens = prompt_tokens + completion_tokens
                     elapsed_ms = (time.perf_counter() - t0) * 1000.0
                     return OpenAICompatibleResponse(
                         model=str(data.get("model") or payload["model"]),
@@ -358,17 +383,32 @@ class OpenAICompatibleAdapter:
                             data_str = line[5:].strip()
                             if data_str == "[DONE]":
                                 return
-                            chunk = json.loads(data_str)
-                            choices: List[Dict[str, Any]] = chunk.get("choices") or []
-                            if not choices:
+                            try:
+                                chunk = json.loads(data_str)
+                            except (ValueError, json.JSONDecodeError) as exc:
+                                raise RuntimeError(
+                                    self._redact(
+                                        f"Chunk SSE JSON malformado en streaming {url}: {exc}"
+                                    )
+                                ) from exc
+                            if not isinstance(chunk, dict):
+                                raise RuntimeError(
+                                    self._redact(
+                                        f"Chunk SSE inválido en streaming {url}: se esperaba objeto JSON"
+                                    )
+                                )
+                            raw_choices = chunk.get("choices")
+                            if not isinstance(raw_choices, list) or not raw_choices:
                                 continue
-                            delta = choices[0].get("delta") or {}
+                            first_choice = raw_choices[0] if isinstance(raw_choices[0], dict) else {}
+                            raw_delta = first_choice.get("delta")
+                            delta = raw_delta if isinstance(raw_delta, dict) else {}
                             piece = delta.get("content") or delta.get("reasoning") or delta.get("reasoning_content")
                             if isinstance(piece, str) and piece:
                                 emitted_any = True
                                 yield piece
                         return
-                except (httpx.TimeoutException, httpx.TransportError) as exc:
+                except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPError) as exc:
                     if not emitted_any and attempt < max_attempts:
                         self._sleep_fn(self._backoff_delay(attempt - 1))
                         continue

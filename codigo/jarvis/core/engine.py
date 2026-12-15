@@ -573,210 +573,356 @@ class CoreEngine(EventSubscriber):
             raise WorkspaceAccessDeniedException("WORKSPACE INVALID: workspace_id requerido.")
 
         ws_id = workspace_id.strip()
-        frozen_plan = None
-        if self._confirmation_store is not None:
-            try:
-                frozen_plan = self._confirmation_store.consume_and_verify(
+        t_start = time.time()
+        trace_ctx = DistributedTracing.create_trace_context(correlation_id=mission_id)
+        if getattr(self, "_logger_ext", None):
+            self._logger_ext.info(
+                f"Confirming mission {mission_id} (approved={approved})",
+                trace_ctx=trace_ctx,
+            )
+
+        # Validar estado READY ANTES de consumir el plan single-use en PendingConfirmationStore
+        token = f"{mission_id}_confirm_{uuid.uuid4().hex[:6]}"
+        mission_acquired = False
+        if approved:
+            if not self._lifecycle.begin_mission(token):
+                raise CoreException(
+                    "Core no se encuentra READY para reanudar misión.",
+                    code="CORE_NOT_READY",
+                )
+            mission_acquired = True
+
+        try:
+            frozen_plan = None
+            if self._confirmation_store is not None:
+                try:
+                    frozen_plan = self._confirmation_store.consume_and_verify(
+                        mission_id=mission_id,
+                        workspace_id=ws_id,
+                        approved=approved,
+                        decided_by=user_id,
+                        decided_reason=reason or ("approved" if approved else "USER_REJECTED"),
+                    )
+                except PermissionError as exc:
+                    msg = str(exc)
+                    if "Integrity violation" in msg:
+                        raise CoreException(msg, code="CONFIRMATION_INTEGRITY_ERROR") from exc
+                    raise WorkspaceAccessDeniedException(msg) from exc
+                except ValueError as exc:
+                    raise CoreException(str(exc), code="MISSION_ALREADY_TERMINATED") from exc
+
+            snap = None
+            if self._snapshot_engine is not None and hasattr(self._snapshot_engine, "get_latest_snapshot_by_runtime"):
+                snap = self._snapshot_engine.get_latest_snapshot_by_runtime(mission_id)
+
+            checkpoint_payload: Dict[str, Any] = {}
+            if frozen_plan is not None:
+                checkpoint_payload = {
+                    "mission_id": frozen_plan.mission_id,
+                    "workspace_id": frozen_plan.workspace_id,
+                    "user_id": frozen_plan.user_id,
+                    "channel_id": frozen_plan.channel_id,
+                    "message": frozen_plan.message,
+                    "target_capability": frozen_plan.target_capability,
+                    "intent_type": frozen_plan.intent_type,
+                    "metadata": frozen_plan.metadata_dict(),
+                    "parameters": frozen_plan.parameters_dict(),
+                    "reason": frozen_plan.reason,
+                }
+            elif snap is not None and snap.state_name == "AWAITING_CONFIRMATION":
+                checkpoint_payload = dict(snap.payload or {})
+                snap_ws = checkpoint_payload.get("workspace_id")
+                if snap_ws and snap_ws != ws_id:
+                    raise WorkspaceAccessDeniedException(
+                        f"Access denied to mission '{mission_id}' from workspace '{ws_id}'."
+                    )
+
+            store = self._event_bus.get_store() if self._event_bus else None
+            events: List[SystemEvent] = store.get_events_by_correlation(mission_id, ws_id) if store else []
+            event_types = [e.event_type for e in events]
+
+            if not checkpoint_payload and not events:
+                if store and store.check_correlation_exists(mission_id):
+                    raise WorkspaceAccessDeniedException(f"Access denied to mission '{mission_id}'.")
+                raise CoreException(f"Misión '{mission_id}' no encontrada.", code="MISSION_NOT_FOUND")
+
+            if any(t in ("MissionCompleted", "MissionFailed", "MissionRejected") for t in event_types):
+                raise CoreException(f"La misión '{mission_id}' ya finalizó.", code="MISSION_ALREADY_TERMINATED")
+
+            if "ConfirmationRequested" not in event_types and not checkpoint_payload:
+                raise CoreException(f"La misión '{mission_id}' no espera confirmación.", code="NO_PENDING_CONFIRMATION")
+
+            if not checkpoint_payload:
+                for e in events:
+                    if e.event_type in ("MissionReceived", "MissionAccepted"):
+                        p = dict(e.payload or {})
+                        if p.get("intent"):
+                            checkpoint_payload["message"] = p.get("intent")
+                        if isinstance(p.get("metadata"), dict):
+                            checkpoint_payload["metadata"] = strip_untrusted_confirmation_keys(p["metadata"])
+                checkpoint_payload.setdefault("workspace_id", ws_id)
+                checkpoint_payload.setdefault("user_id", user_id)
+                checkpoint_payload.setdefault("channel_id", "api")
+
+            last_causation = events[-1].event_id if events else mission_id
+            frozen_target_hint = str(checkpoint_payload.get("target_capability") or "").strip()
+
+            if not approved:
+                if self._snapshot_engine is not None:
+                    try:
+                        self._snapshot_engine.create_snapshot(
+                            runtime_id=mission_id,
+                            state_name="CONFIRMATION_REJECTED",
+                            payload={**checkpoint_payload, "rejected_by": user_id, "reason": reason or "USER_REJECTED"},
+                        )
+                    except Exception as snap_exc:  # noqa: BLE001
+                        _core_logger.warning("No se pudo guardar snapshot CONFIRMATION_REJECTED: %s", snap_exc)
+                try:
+                    self._publish_event(
+                        "MissionRejected",
+                        correlation_id=mission_id,
+                        causation_id=last_causation,
+                        payload={"mission_id": mission_id, "reason": reason or "USER_REJECTED", "rejected_by": user_id},
+                        workspace_id=ws_id,
+                    )
+                except (
+                    EventStorageException,
+                    InvalidEventPayloadException,
+                    WorkspaceAccessDeniedException,
+                    SecurityPolicyException,
+                ) as pub_exc:
+                    _core_logger.warning("No se pudo publicar MissionRejected para '%s': %s", mission_id, pub_exc)
+                self._emit_mission_trace(
                     mission_id=mission_id,
                     workspace_id=ws_id,
-                    approved=approved,
-                    decided_by=user_id,
-                    decided_reason=reason or ("approved" if approved else "USER_REJECTED"),
-                )
-            except PermissionError as exc:
-                msg = str(exc)
-                if "Integrity violation" in msg:
-                    raise CoreException(msg, code="CONFIRMATION_INTEGRITY_ERROR") from exc
-                raise WorkspaceAccessDeniedException(msg) from exc
-            except ValueError as exc:
-                raise CoreException(str(exc), code="MISSION_ALREADY_TERMINATED") from exc
-
-        snap = None
-        if self._snapshot_engine is not None and hasattr(self._snapshot_engine, "get_latest_snapshot_by_runtime"):
-            snap = self._snapshot_engine.get_latest_snapshot_by_runtime(mission_id)
-
-        checkpoint_payload: Dict[str, Any] = {}
-        if frozen_plan is not None:
-            checkpoint_payload = {
-                "mission_id": frozen_plan.mission_id,
-                "workspace_id": frozen_plan.workspace_id,
-                "user_id": frozen_plan.user_id,
-                "channel_id": frozen_plan.channel_id,
-                "message": frozen_plan.message,
-                "target_capability": frozen_plan.target_capability,
-                "intent_type": frozen_plan.intent_type,
-                "metadata": frozen_plan.metadata_dict(),
-                "parameters": frozen_plan.parameters_dict(),
-                "reason": frozen_plan.reason,
-            }
-        elif snap is not None and snap.state_name == "AWAITING_CONFIRMATION":
-            checkpoint_payload = dict(snap.payload or {})
-            snap_ws = checkpoint_payload.get("workspace_id")
-            if snap_ws and snap_ws != ws_id:
-                raise WorkspaceAccessDeniedException(f"Access denied to mission '{mission_id}' from workspace '{ws_id}'.")
-
-        store = self._event_bus.get_store() if self._event_bus else None
-        events: List[SystemEvent] = store.get_events_by_correlation(mission_id, ws_id) if store else []
-        event_types = [e.event_type for e in events]
-
-        if not checkpoint_payload and not events:
-            if store and store.check_correlation_exists(mission_id):
-                raise WorkspaceAccessDeniedException(f"Access denied to mission '{mission_id}'.")
-            raise CoreException(f"Misión '{mission_id}' no encontrada.", code="MISSION_NOT_FOUND")
-
-        if any(t in ("MissionCompleted", "MissionFailed", "MissionRejected") for t in event_types):
-            raise CoreException(f"La misión '{mission_id}' ya finalizó.", code="MISSION_ALREADY_TERMINATED")
-
-        if "ConfirmationRequested" not in event_types and not checkpoint_payload:
-            raise CoreException(f"La misión '{mission_id}' no espera confirmación.", code="NO_PENDING_CONFIRMATION")
-
-        if not checkpoint_payload:
-            for e in events:
-                if e.event_type in ("MissionReceived", "MissionAccepted"):
-                    p = dict(e.payload or {})
-                    if p.get("intent"):
-                        checkpoint_payload["message"] = p.get("intent")
-                    if isinstance(p.get("metadata"), dict):
-                        checkpoint_payload["metadata"] = strip_untrusted_confirmation_keys(p["metadata"])
-            checkpoint_payload.setdefault("workspace_id", ws_id)
-            checkpoint_payload.setdefault("user_id", user_id)
-            checkpoint_payload.setdefault("channel_id", "api")
-
-        last_causation = events[-1].event_id if events else mission_id
-        if not approved:
-            if self._snapshot_engine is not None:
-                self._snapshot_engine.create_snapshot(
-                    runtime_id=mission_id,
-                    state_name="CONFIRMATION_REJECTED",
-                    payload={**checkpoint_payload, "rejected_by": user_id, "reason": reason or "USER_REJECTED"},
-                )
-            self._publish_event(
-                "MissionRejected",
-                correlation_id=mission_id,
-                causation_id=last_causation,
-                payload={"mission_id": mission_id, "reason": reason or "USER_REJECTED", "rejected_by": user_id},
-                workspace_id=ws_id,
-            )
-            return CoreResponse(
-                request_id=mission_id,
-                status=CoreStatus.ERROR,
-                execution_id=f"rej_{uuid.uuid4().hex}",
-                text_output=reason or "Misión rechazada por el operador.",
-                error=CoreErrorDetails(code="MISSION_REJECTED", message=reason or "Rejected by user"),
-                timestamp=time.time(),
-            )
-
-        if self._snapshot_engine is not None:
-            self._snapshot_engine.create_snapshot(
-                runtime_id=mission_id,
-                state_name="CONFIRMATION_APPROVED",
-                payload={**checkpoint_payload, "approved_by": user_id, "reason": reason or "approved"},
-            )
-        app_evt = self._publish_event(
-            "ConfirmationApproved",
-            correlation_id=mission_id,
-            causation_id=last_causation,
-            payload={"mission_id": mission_id, "approved_by": user_id, "reason": reason or "approved"},
-            workspace_id=ws_id,
-        )
-        current_causation = app_evt.event_id if app_evt else last_causation
-
-        orig_metadata = strip_untrusted_confirmation_keys(checkpoint_payload.get("metadata") or {})
-        orig_params = strip_untrusted_confirmation_keys(checkpoint_payload.get("parameters") or {})
-        merged_resume_meta = {**orig_metadata, **orig_params}
-        resume_msg = str(checkpoint_payload.get("message") or "Ejecutar acción confirmada")
-        resume_req = CoreRequest(
-            request_id=mission_id,
-            channel_id=str(checkpoint_payload.get("channel_id") or "api"),
-            user_id=user_id,
-            workspace_id=ws_id,
-            message=resume_msg,
-            metadata=merged_resume_meta,
-            timestamp=time.time(),
-        )
-
-        token = f"{mission_id}_confirm_{uuid.uuid4().hex[:6]}"
-        if not self._lifecycle.begin_mission(token):
-            raise CoreException("Core no se encuentra READY para reanudar misión.", code="CORE_NOT_READY")
-        try:
-            # Reanudar exactamente el plan congelado y firmado (sin re-enrutar a LLM_CAPABILITY)
-            frozen_target = str(checkpoint_payload.get("target_capability") or "").strip()
-            frozen_intent_name = str(checkpoint_payload.get("intent_type") or "ACTION_EXECUTION").strip()
-            if frozen_target:
-                try:
-                    resolved_intent_enum = IntentType[frozen_intent_name]
-                except KeyError:
-                    resolved_intent_enum = IntentType.ACTION_EXECUTION
-                intent_obj = ParsedIntent(
-                    intent_type=resolved_intent_enum,
-                    confidence=1.0,
-                    target_capability=frozen_target,
-                    requires_confirmation=False,
-                    entities={"raw_message": resume_msg},
-                )
-            else:
-                intent_obj = self._intent_analyzer.analyze(resume_req)
-                frozen_target = intent_obj.target_capability
-
-            proof_sig = sign_server_confirmation_proof(
-                mission_id=mission_id,
-                workspace_id=ws_id,
-                target_capability=frozen_target,
-                approved_by=user_id,
-            )
-            context = self._context_manager.resolve_context(resume_req, intent_obj).with_metadata(
-                correlation_id=mission_id,
-                causation_id=current_causation,
-                target=frozen_target,
-                confirmed_by=user_id,
-                confirmed_target=frozen_target,
-                confirmation_proof=proof_sig,
-            )
-            plan = self._task_router.resolve_route(intent_obj, context)
-            result = self._orchestrator.execute_plan(plan, context)
-
-            if not result.success:
-                error_msg = (
-                    (result.data.get("error") if isinstance(result.data, dict) else None)
-                    or result.output_text
-                    or "Fallo durante la reanudación confirmada."
-                )
-                self._publish_event(
-                    "MissionFailed",
-                    correlation_id=mission_id,
-                    causation_id=current_causation,
-                    payload={"execution_id": result.execution_id, "code": "CAPABILITY_EXECUTION_FAILED", "message": error_msg},
-                    workspace_id=ws_id,
+                    user_id=user_id,
+                    target=frozen_target_hint or "core_mission",
+                    verdict="REJECTED_ADR002",
+                    exit_status=1,
+                    duration_ms=(time.time() - t_start) * 1000.0,
+                    is_mutating=True,
+                    approval_request_id=mission_id,
                 )
                 return CoreResponse(
                     request_id=mission_id,
                     status=CoreStatus.ERROR,
-                    execution_id=result.execution_id,
-                    text_output=result.output_text,
-                    data=result.data,
-                    error=CoreErrorDetails(code="CAPABILITY_EXECUTION_FAILED", message=error_msg),
+                    execution_id=f"rej_{uuid.uuid4().hex}",
+                    text_output=reason or "Misión rechazada por el operador.",
+                    error=CoreErrorDetails(code="MISSION_REJECTED", message=reason or "Rejected by user"),
                     timestamp=time.time(),
                 )
 
-            self._publish_event(
-                "MissionCompleted",
-                correlation_id=mission_id,
-                causation_id=current_causation,
-                payload={"execution_id": result.execution_id, "confirmed": True, "text_output": result.output_text},
-                workspace_id=ws_id,
-            )
-            return CoreResponse(
-                request_id=mission_id,
-                status=CoreStatus.SUCCESS,
-                execution_id=result.execution_id,
-                text_output=result.output_text,
-                data=result.data,
-                timestamp=time.time(),
-            )
+            current_causation = last_causation
+            frozen_target = frozen_target_hint
+            try:
+                if self._snapshot_engine is not None:
+                    try:
+                        self._snapshot_engine.create_snapshot(
+                            runtime_id=mission_id,
+                            state_name="CONFIRMATION_APPROVED",
+                            payload={**checkpoint_payload, "approved_by": user_id, "reason": reason or "approved"},
+                        )
+                    except Exception as snap_exc:  # noqa: BLE001
+                        _core_logger.warning("No se pudo guardar snapshot CONFIRMATION_APPROVED: %s", snap_exc)
+                app_evt = self._publish_event(
+                    "ConfirmationApproved",
+                    correlation_id=mission_id,
+                    causation_id=last_causation,
+                    payload={"mission_id": mission_id, "approved_by": user_id, "reason": reason or "approved"},
+                    workspace_id=ws_id,
+                )
+                current_causation = app_evt.event_id if app_evt else last_causation
+
+                orig_metadata = strip_untrusted_confirmation_keys(checkpoint_payload.get("metadata") or {})
+                orig_params = strip_untrusted_confirmation_keys(checkpoint_payload.get("parameters") or {})
+                merged_resume_meta = {**orig_metadata, **orig_params}
+                resume_msg = str(checkpoint_payload.get("message") or "Ejecutar acción confirmada")
+                resume_req = CoreRequest(
+                    request_id=mission_id,
+                    channel_id=str(checkpoint_payload.get("channel_id") or "api"),
+                    user_id=user_id,
+                    workspace_id=ws_id,
+                    message=resume_msg,
+                    metadata=merged_resume_meta,
+                    timestamp=time.time(),
+                )
+
+                # Reanudar exactamente el plan congelado y firmado (sin re-enrutar a LLM_CAPABILITY)
+                frozen_intent_name = str(checkpoint_payload.get("intent_type") or "ACTION_EXECUTION").strip()
+                if frozen_target:
+                    try:
+                        resolved_intent_enum = IntentType[frozen_intent_name]
+                    except KeyError:
+                        resolved_intent_enum = IntentType.ACTION_EXECUTION
+                    intent_obj = ParsedIntent(
+                        intent_type=resolved_intent_enum,
+                        confidence=1.0,
+                        target_capability=frozen_target,
+                        requires_confirmation=False,
+                        entities={"raw_message": resume_msg},
+                    )
+                else:
+                    intent_obj = self._intent_analyzer.analyze(resume_req)
+                    frozen_target = intent_obj.target_capability
+
+                proof_sig = sign_server_confirmation_proof(
+                    mission_id=mission_id,
+                    workspace_id=ws_id,
+                    target_capability=frozen_target,
+                    approved_by=user_id,
+                )
+                context = self._context_manager.resolve_context(resume_req, intent_obj).with_metadata(
+                    correlation_id=mission_id,
+                    causation_id=current_causation,
+                    trace_context=trace_ctx,
+                    target=frozen_target,
+                    confirmed_by=user_id,
+                    confirmed_target=frozen_target,
+                    confirmation_proof=proof_sig,
+                )
+                plan = self._task_router.resolve_route(intent_obj, context)
+                result = self._orchestrator.execute_plan(plan, context)
+
+                if not result.success:
+                    error_msg = (
+                        (result.data.get("error") if isinstance(result.data, dict) else None)
+                        or result.output_text
+                        or "Fallo durante la reanudación confirmada."
+                    )
+                    try:
+                        self._publish_event(
+                            "MissionFailed",
+                            correlation_id=mission_id,
+                            causation_id=current_causation,
+                            payload={
+                                "execution_id": result.execution_id,
+                                "code": "CAPABILITY_EXECUTION_FAILED",
+                                "message": error_msg,
+                                "trace_id": trace_ctx.trace_id,
+                            },
+                            workspace_id=ws_id,
+                        )
+                    except (
+                        EventStorageException,
+                        InvalidEventPayloadException,
+                        WorkspaceAccessDeniedException,
+                        SecurityPolicyException,
+                    ) as pub_exc:
+                        _core_logger.warning("No se pudo publicar MissionFailed para '%s': %s", mission_id, pub_exc)
+                    self._emit_mission_trace(
+                        mission_id=mission_id,
+                        workspace_id=ws_id,
+                        user_id=user_id,
+                        target=frozen_target or "core_mission",
+                        verdict="EXECUTION_ERROR",
+                        exit_status=1,
+                        duration_ms=(time.time() - t_start) * 1000.0,
+                        is_mutating=True,
+                        approval_request_id=mission_id,
+                    )
+                    return CoreResponse(
+                        request_id=mission_id,
+                        status=CoreStatus.ERROR,
+                        execution_id=result.execution_id,
+                        text_output=result.output_text,
+                        data=result.data,
+                        error=CoreErrorDetails(code="CAPABILITY_EXECUTION_FAILED", message=error_msg),
+                        timestamp=time.time(),
+                    )
+
+                self._publish_event(
+                    "MissionCompleted",
+                    correlation_id=mission_id,
+                    causation_id=current_causation,
+                    payload={
+                        "execution_id": result.execution_id,
+                        "confirmed": True,
+                        "text_output": result.output_text,
+                        "trace_id": trace_ctx.trace_id,
+                    },
+                    workspace_id=ws_id,
+                )
+                self._emit_mission_trace(
+                    mission_id=mission_id,
+                    workspace_id=ws_id,
+                    user_id=user_id,
+                    target=frozen_target or "core_mission",
+                    verdict="ALLOWED_OK",
+                    exit_status=0,
+                    duration_ms=(time.time() - t_start) * 1000.0,
+                    is_mutating=True,
+                    approval_request_id=mission_id,
+                )
+                return CoreResponse(
+                    request_id=mission_id,
+                    status=CoreStatus.SUCCESS,
+                    execution_id=result.execution_id,
+                    text_output=result.output_text,
+                    data=result.data,
+                    timestamp=time.time(),
+                )
+            except (CoreException, EventStorageException, Exception) as exc:  # noqa: BLE001
+                if isinstance(exc, CoreException):
+                    err_code = str(exc.code or "CORE_CONFIRM_ERROR")
+                    err_msg = exc.message
+                elif isinstance(exc, EventStorageException):
+                    err_code = "EVENT_STORAGE_ERROR"
+                    err_msg = str(exc)
+                else:
+                    err_code = "CONFIRMATION_EXECUTION_ERROR"
+                    err_msg = str(exc)
+                _core_logger.error(
+                    "Fallo controlado al reanudar misión confirmada '%s' (%s): %s",
+                    mission_id,
+                    err_code,
+                    err_msg,
+                )
+                exec_err_id = f"err_{uuid.uuid4().hex}"
+                try:
+                    self._publish_event(
+                        "MissionFailed",
+                        correlation_id=mission_id,
+                        causation_id=current_causation,
+                        payload={
+                            "execution_id": exec_err_id,
+                            "code": err_code,
+                            "message": err_msg,
+                            "trace_id": trace_ctx.trace_id,
+                        },
+                        workspace_id=ws_id,
+                    )
+                except (
+                    EventStorageException,
+                    InvalidEventPayloadException,
+                    WorkspaceAccessDeniedException,
+                    SecurityPolicyException,
+                    Exception,
+                ) as pub_exc:  # noqa: BLE001
+                    _core_logger.warning("No se pudo publicar MissionFailed tras error en confirm_mission '%s': %s", mission_id, pub_exc)
+                self._emit_mission_trace(
+                    mission_id=mission_id,
+                    workspace_id=ws_id,
+                    user_id=user_id,
+                    target=frozen_target or "core_mission",
+                    verdict=err_code,
+                    exit_status=1,
+                    duration_ms=(time.time() - t_start) * 1000.0,
+                    is_mutating=True,
+                    approval_request_id=mission_id,
+                )
+                return CoreResponse(
+                    request_id=mission_id,
+                    status=CoreStatus.ERROR,
+                    execution_id=exec_err_id,
+                    text_output=f"Error durante la reanudación confirmada: {err_msg}",
+                    error=CoreErrorDetails(code=err_code, message=err_msg),
+                    timestamp=time.time(),
+                )
         finally:
-            self._lifecycle.end_mission(token)
-            if self._lifecycle.state != CoreState.FAILED:
-                self._lifecycle.set_idle()
+            if mission_acquired:
+                self._lifecycle.end_mission(token)
+                if self._lifecycle.state != CoreState.FAILED:
+                    self._lifecycle.set_idle()
 
     def recover_state(self, workspace_id: str) -> Dict[str, Any]:
         """
