@@ -5,7 +5,7 @@ param(
     [switch]$DryRun,
     [int]$ApiPort = 8000,
     [int]$UiPort = 3000,
-    [int]$BridgePort = 8090
+    [int]$BridgePort = 8095
 )
 
 Set-StrictMode -Version Latest
