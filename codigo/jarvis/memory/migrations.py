@@ -16,6 +16,8 @@ import time
 from typing import Callable, List, Optional, Tuple
 import uuid
 
+from .sqlite_utils import open_sqlite
+
 
 class MigrationError(RuntimeError):
     """Error lanzado cuando una migración de esquema falla y dispara rollback."""
@@ -283,20 +285,22 @@ class MemorySchemaMigrator:
         """Ejecuta PRAGMA integrity_check sobre una base SQLite."""
         if not db_path or not os.path.exists(db_path):
             return False
-        conn = sqlite3.connect(db_path, timeout=5.0)
+        conn: Optional[sqlite3.Connection] = None
         try:
+            conn = open_sqlite(db_path, timeout=15.0)
             row = conn.execute("PRAGMA integrity_check").fetchone()
             return bool(row and str(row[0]).lower() == "ok")
         except sqlite3.Error:
             return False
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
 
     def get_current_version(self) -> int:
         """Retorna la versión actual de esquema (1 para bases v1 existentes, 2 para Fase 12)."""
         if not os.path.exists(self.db_path):
             raise FileNotFoundError(f"SQLite database not found: {self.db_path}")
-        conn = sqlite3.connect(self.db_path, timeout=5.0)
+        conn = open_sqlite(self.db_path, timeout=15.0)
         try:
             user_ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
             tables = {
@@ -322,7 +326,7 @@ class MemorySchemaMigrator:
         return {str(row[1]).lower() for row in rows}
 
     def _has_all_v3_columns(self) -> bool:
-        conn = sqlite3.connect(self.db_path, timeout=5.0)
+        conn = open_sqlite(self.db_path, timeout=15.0)
         try:
             existing_tables = {
                 row[0]
@@ -371,9 +375,7 @@ class MemorySchemaMigrator:
         backup_path = self.create_backup()
         conn: Optional[sqlite3.Connection] = None
         try:
-            conn = sqlite3.connect(self.db_path, timeout=10.0)
-            conn.execute("PRAGMA foreign_keys = ON")
-            conn.execute("PRAGMA secure_delete = ON")
+            conn = open_sqlite(self.db_path, timeout=15.0, foreign_keys=True, secure_delete=True)
 
             with conn:
                 for tbl in self.HLC_TARGET_TABLES:
@@ -518,7 +520,7 @@ class MemorySchemaMigrator:
         conn.execute("ALTER TABLE rag_chunks_v4_migrated RENAME TO rag_chunks")
 
     def _has_all_v4_tables(self) -> bool:
-        conn = sqlite3.connect(self.db_path, timeout=5.0)
+        conn = open_sqlite(self.db_path, timeout=15.0)
         try:
             existing_tables = {
                 row[0]
@@ -564,9 +566,7 @@ class MemorySchemaMigrator:
         backup_path = self.create_backup()
         conn: Optional[sqlite3.Connection] = None
         try:
-            conn = sqlite3.connect(self.db_path, timeout=10.0)
-            conn.execute("PRAGMA foreign_keys = ON")
-            conn.execute("PRAGMA secure_delete = ON")
+            conn = open_sqlite(self.db_path, timeout=15.0, foreign_keys=True, secure_delete=True)
 
             with conn:
                 for _, ddl in _V4_DDL_STATEMENTS:
@@ -622,7 +622,7 @@ class MemorySchemaMigrator:
             ) from exc
 
     def _existing_tables(self) -> Tuple[str, ...]:
-        conn = sqlite3.connect(self.db_path, timeout=5.0)
+        conn = open_sqlite(self.db_path, timeout=15.0)
         try:
             rows = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
             return tuple(sorted(str(row[0]) for row in rows))
@@ -640,10 +640,10 @@ class MemorySchemaMigrator:
             self.backup_dir, f"{base_name}_premigration_v2_{stamp}_{uuid.uuid4().hex[:6]}.db"
         )
 
-        src_conn = sqlite3.connect(self.db_path, timeout=10.0)
+        src_conn = open_sqlite(self.db_path, timeout=15.0)
         try:
             src_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            dst_conn = sqlite3.connect(backup_path, timeout=10.0)
+            dst_conn = open_sqlite(backup_path, timeout=15.0)
             try:
                 src_conn.backup(dst_conn)
             finally:
@@ -663,9 +663,9 @@ class MemorySchemaMigrator:
             raise ValueError(f"Backup file failed PRAGMA integrity_check: {backup_path}")
 
         tmp_target = f"{self.db_path}.rollback_{uuid.uuid4().hex}"
-        src_conn = sqlite3.connect(backup_path, timeout=10.0)
+        src_conn = open_sqlite(backup_path, timeout=15.0)
         try:
-            dst_conn = sqlite3.connect(tmp_target, timeout=10.0)
+            dst_conn = open_sqlite(tmp_target, timeout=15.0)
             try:
                 src_conn.backup(dst_conn)
             finally:
@@ -722,9 +722,7 @@ class MemorySchemaMigrator:
         backup_path = self.create_backup()
         conn: Optional[sqlite3.Connection] = None
         try:
-            conn = sqlite3.connect(self.db_path, timeout=10.0)
-            conn.execute("PRAGMA foreign_keys = ON")
-            conn.execute("PRAGMA secure_delete = ON")
+            conn = open_sqlite(self.db_path, timeout=15.0, foreign_keys=True, secure_delete=True)
 
             with conn:
                 for _table_name, ddl in _V2_DDL_STATEMENTS:

@@ -196,7 +196,9 @@ class CognitiveMemoryEngine:
             return count
 
         if hasattr(event_store, "db_path"):
-            conn = sqlite3.connect(event_store.db_path)
+            from .sqlite_utils import open_sqlite
+
+            conn = open_sqlite(event_store.db_path, timeout=15.0)
             try:
                 query = (
                     "SELECT rowid, event_id, workspace_id, causation_id, correlation_id, "

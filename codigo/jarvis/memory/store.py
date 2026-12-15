@@ -1,9 +1,11 @@
 import os
 import sqlite3
+import threading
 from abc import ABC, abstractmethod
 from typing import Optional
 from contextlib import contextmanager
 
+from .sqlite_utils import open_sqlite
 from .models import CognitiveMemory, Lifecycle
 
 class IMemoryStore(ABC):
@@ -19,54 +21,53 @@ class IMemoryStore(ABC):
 class CognitiveMemoryStore(IMemoryStore):
     def __init__(self, db_path: str = "cognitive_memory.db"):
         self.db_path = db_path
+        self._lock = threading.RLock()
         self._simulate_checkpoint_failure_for_test = False
         self._init_db()
 
-    def _get_connection(self):
-        if self.db_path and self.db_path != ":memory:" and not str(self.db_path).startswith("file:"):
-            parent = os.path.dirname(os.path.abspath(self.db_path))
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-        # We enforce WAL mode immediately
-        conn = sqlite3.connect(self.db_path, timeout=10.0)
-        conn.execute("PRAGMA journal_mode=WAL;")
-        return conn
+    def _get_connection(self, *, enable_wal: bool = False):
+        return open_sqlite(
+            self.db_path,
+            timeout=15.0,
+            enable_wal=enable_wal,
+        )
 
     def _init_db(self):
         import contextlib
-        with contextlib.closing(self._get_connection()) as conn:
-            # Table for memories
-            conn.execute("""
-            CREATE TABLE IF NOT EXISTS memories (
-                memory_id TEXT PRIMARY KEY,
-                proposal_event_id TEXT UNIQUE NOT NULL,
-                workspace_id TEXT NOT NULL,
-                correlation_id TEXT NOT NULL,
-                causation_id TEXT NOT NULL,
-                type TEXT NOT NULL,
-                lifecycle TEXT NOT NULL,
-                content TEXT NOT NULL,
-                timestamp REAL NOT NULL
-            )
-            """)
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_workspace ON memories(workspace_id)")
+        with self._lock:
+            with contextlib.closing(self._get_connection(enable_wal=True)) as conn:
+                # Table for memories
+                conn.execute("""
+                CREATE TABLE IF NOT EXISTS memories (
+                    memory_id TEXT PRIMARY KEY,
+                    proposal_event_id TEXT UNIQUE NOT NULL,
+                    workspace_id TEXT NOT NULL,
+                    correlation_id TEXT NOT NULL,
+                    causation_id TEXT NOT NULL,
+                    type TEXT NOT NULL,
+                    lifecycle TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    timestamp REAL NOT NULL
+                )
+                """)
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_workspace ON memories(workspace_id)")
 
-            # FTS5 virtual table
-            conn.execute("""
-            CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-                content,
-                memory_id UNINDEXED
-            )
-            """)
+                # FTS5 virtual table
+                conn.execute("""
+                CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+                    content,
+                    memory_id UNINDEXED
+                )
+                """)
 
-            # Projection checkpoint table
-            conn.execute("""
-            CREATE TABLE IF NOT EXISTS projection_checkpoint (
-                projection_name TEXT PRIMARY KEY,
-                projection_version INTEGER NOT NULL,
-                last_sequence_number INTEGER NOT NULL
-            )
-            """)
+                # Projection checkpoint table
+                conn.execute("""
+                CREATE TABLE IF NOT EXISTS projection_checkpoint (
+                    projection_name TEXT PRIMARY KEY,
+                    projection_version INTEGER NOT NULL,
+                    last_sequence_number INTEGER NOT NULL
+                )
+                """)
 
     @contextmanager
     def _transaction(self, conn):

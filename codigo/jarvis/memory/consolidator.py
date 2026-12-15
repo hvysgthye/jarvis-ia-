@@ -97,7 +97,9 @@ class MemoryConsolidator:
     def _persist_governance_meta(self, meta: MemoryGovernanceMeta) -> None:
         if not self.db_path or not os.path.exists(self.db_path):
             return
-        conn = sqlite3.connect(self.db_path, timeout=10.0)
+        from .sqlite_utils import open_sqlite
+
+        conn = open_sqlite(self.db_path, timeout=15.0)
         try:
             if not self._table_exists(conn, "memory_record_keys"):
                 return
@@ -165,7 +167,9 @@ class MemoryConsolidator:
     ) -> None:
         if not self.db_path or not os.path.exists(self.db_path):
             return
-        conn = sqlite3.connect(self.db_path, timeout=10.0)
+        from .sqlite_utils import open_sqlite
+
+        conn = open_sqlite(self.db_path, timeout=15.0)
         try:
             if not self._table_exists(conn, "memory_relations"):
                 return

@@ -245,7 +245,7 @@ class LocalVoicePipeline:
         self._lock = threading.RLock()
         self._state = VoicePipelineState.IDLE
         self._active_turn_id: Optional[str] = None
-        self._active_cancels: Dict[str, Tuple[threading.Event, List[Any]]] = {}
+        self._active_cancels: Dict[str, Tuple[str, str, threading.Event, List[Any]]] = {}
 
     @property
     def state(self) -> VoicePipelineState:
@@ -261,7 +261,12 @@ class LocalVoicePipeline:
         with self._lock:
             self._state = new_state
 
-    def status(self) -> VoiceStatusSnapshot:
+    def status(
+        self,
+        *,
+        workspace_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> VoiceStatusSnapshot:
         """Retorna instantánea inmutable de disponibilidad real (PASS/BLOCKED) y estado del pipeline."""
         stt_rep = self.stt_provider.check_availability()
         tts_rep = self.tts_provider.check_availability()
@@ -273,16 +278,38 @@ class LocalVoicePipeline:
             overall = VoiceAvailabilityStatus.BLOCKED
 
         with self._lock:
-            cur_state = self._state if overall == VoiceAvailabilityStatus.PASS else VoicePipelineState.BLOCKED
+            scoped = workspace_id is not None or user_id is not None
+            if scoped:
+                matching_ids = [
+                    tid
+                    for tid, (ws, uid, _evt, _iters) in self._active_cancels.items()
+                    if (workspace_id is None or ws == workspace_id)
+                    and (user_id is None or uid == user_id)
+                ]
+                active_turn_id = matching_ids[-1] if matching_ids else None
+                active_count = len(matching_ids)
+                if overall != VoiceAvailabilityStatus.PASS:
+                    cur_state = VoicePipelineState.BLOCKED
+                elif active_count == 0 and self._state not in (VoicePipelineState.IDLE, VoicePipelineState.BLOCKED):
+                    cur_state = VoicePipelineState.IDLE
+                else:
+                    cur_state = self._state
+                ram_bytes = self._ring_buffer.total_bytes if active_count > 0 else 0
+            else:
+                active_turn_id = self._active_turn_id
+                active_count = len(self._active_cancels)
+                cur_state = self._state if overall == VoiceAvailabilityStatus.PASS else VoicePipelineState.BLOCKED
+                ram_bytes = self._ring_buffer.total_bytes
+
             return VoiceStatusSnapshot(
                 state=cur_state,
                 availability=overall,
                 stt_report=stt_rep,
                 tts_report=tts_rep,
-                active_turn_id=self._active_turn_id,
-                active_turns_count=len(self._active_cancels),
+                active_turn_id=active_turn_id,
+                active_turns_count=active_count,
                 local_only_guard_active=True,
-                volatile_ram_buffer_bytes=self._ring_buffer.total_bytes,
+                volatile_ram_buffer_bytes=ram_bytes,
                 captured_at=time.time(),
             )
 
@@ -315,18 +342,31 @@ class LocalVoicePipeline:
                     )
         return scope
 
-    def trigger_barge_in(self, turn_id: Optional[str] = None) -> Tuple[int, float]:
+    def trigger_barge_in(
+        self,
+        turn_id: Optional[str] = None,
+        *,
+        workspace_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> Tuple[int, float]:
         """
         Dispara cancelación determinista por *barge-in*: detiene TTS en curso y aborta
         el stream SSE del IntelligenceGateway sin dejar hilos ni sockets huérfanos.
+        Acotado a `(workspace_id, user_id)` cuando se suministran.
         """
         t0 = time.perf_counter()
         with self._lock:
+            targets: List[Tuple[threading.Event, List[Any]]] = []
             if turn_id is not None:
                 entry = self._active_cancels.get(turn_id)
-                targets = [entry] if entry is not None else []
+                if entry is not None:
+                    ws, uid, cancel_evt, iter_holder = entry
+                    if (workspace_id is None or ws == workspace_id) and (user_id is None or uid == user_id):
+                        targets.append((cancel_evt, iter_holder))
             else:
-                targets = list(self._active_cancels.values())
+                for ws, uid, cancel_evt, iter_holder in self._active_cancels.values():
+                    if (workspace_id is None or ws == workspace_id) and (user_id is None or uid == user_id):
+                        targets.append((cancel_evt, iter_holder))
 
         cancelled = 0
         for cancel_evt, iter_holder in targets:
@@ -385,7 +425,7 @@ class LocalVoicePipeline:
         iter_holder: List[Any] = []
         with self._lock:
             self._active_turn_id = turn_id
-            self._active_cancels[turn_id] = (cancel_evt, iter_holder)
+            self._active_cancels[turn_id] = (workspace_id, user_id, cancel_evt, iter_holder)
 
         wake_detected = False
         wake_to_listen_ms = 0.0

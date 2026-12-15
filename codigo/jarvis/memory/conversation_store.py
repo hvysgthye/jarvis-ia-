@@ -25,15 +25,10 @@ class ConversationStore:
             self._init_db()
 
     def _init_db(self) -> None:
-        if self.db_path and self.db_path != ":memory:" and not str(self.db_path).startswith("file:"):
-            parent = os.path.dirname(os.path.abspath(self.db_path))
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-        conn = sqlite3.connect(self.db_path, timeout=5.0)
+        from .sqlite_utils import open_sqlite
+
+        conn = open_sqlite(self.db_path, timeout=15.0, enable_wal=True)
         try:
-            conn.execute("PRAGMA journal_mode = WAL")
-            conn.execute("PRAGMA busy_timeout = 5000")
-            conn.execute("PRAGMA synchronous = NORMAL")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS conversation_turns (
@@ -60,10 +55,15 @@ class ConversationStore:
                 raise RuntimeError("ConversationStore is closed.")
             conn = getattr(self._local, "conn", None)
             if conn is None:
-                conn = sqlite3.connect(self.db_path, isolation_level=None, timeout=5.0, check_same_thread=False)
-                conn.execute("PRAGMA journal_mode = WAL")
-                conn.execute("PRAGMA busy_timeout = 5000")
-                conn.execute("PRAGMA synchronous = NORMAL")
+                from .sqlite_utils import open_sqlite
+
+                conn = open_sqlite(
+                    self.db_path,
+                    timeout=15.0,
+                    isolation_level=None,
+                    check_same_thread=False,
+                    enable_wal=False,
+                )
                 self._local.conn = conn
                 self._connections.append(conn)
             return conn

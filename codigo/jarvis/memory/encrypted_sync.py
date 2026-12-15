@@ -102,20 +102,19 @@ class EncryptedSyncTransport:
             self._init_cursor_store()
             self._load_cursors()
 
-    def _connect_cursor_db(self) -> sqlite3.Connection:
+    def _connect_cursor_db(self, *, enable_wal: bool = False) -> sqlite3.Connection:
         assert self._cursor_db_path is not None
-        conn = sqlite3.connect(self._cursor_db_path, timeout=5.0)
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("PRAGMA busy_timeout = 5000")
-        conn.execute("PRAGMA synchronous = NORMAL")
-        return conn
+        from .sqlite_utils import open_sqlite
+
+        return open_sqlite(
+            self._cursor_db_path,
+            timeout=15.0,
+            enable_wal=enable_wal,
+        )
 
     def _init_cursor_store(self) -> None:
         assert self._cursor_db_path is not None
-        parent = os.path.dirname(self._cursor_db_path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        conn = self._connect_cursor_db()
+        conn = self._connect_cursor_db(enable_wal=True)
         try:
             with conn:
                 conn.execute(

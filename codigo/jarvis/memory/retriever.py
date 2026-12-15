@@ -53,7 +53,9 @@ class ContextRetriever:
                         (workspace_id, *memory_ids),
                     ).fetchall()
             else:
-                conn = sqlite3.connect(db_path, timeout=5.0)
+                from .sqlite_utils import open_sqlite
+
+                conn = open_sqlite(db_path, timeout=15.0)
                 try:
                     has_table = conn.execute(
                         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_record_keys'"

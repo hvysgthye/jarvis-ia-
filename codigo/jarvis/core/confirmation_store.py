@@ -14,6 +14,7 @@ import threading
 import time
 from typing import Any, Dict, Mapping, Optional, Tuple
 
+from jarvis.memory.sqlite_utils import open_sqlite
 from jarvis.security.signature import EventSigner
 
 
@@ -159,12 +160,41 @@ class PendingConfirmationStore:
         if self._db_path:
             self._ensure_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(
+        self,
+        *,
+        enable_wal: bool = False,
+        isolation_level: Optional[str] = "",
+    ) -> sqlite3.Connection:
         if not self._db_path:
             raise RuntimeError("PendingConfirmationStore configured without db_path")
-        conn = sqlite3.connect(self._db_path, timeout=10.0)
-        conn.execute("PRAGMA busy_timeout = 5000")
-        return conn
+        return open_sqlite(
+            self._db_path,
+            timeout=15.0,
+            isolation_level=isolation_level,
+            enable_wal=enable_wal,
+        )
+
+    @staticmethod
+    def _row_to_plan(row: Tuple[Any, ...]) -> PendingConfirmationPlan:
+        return PendingConfirmationPlan(
+            mission_id=str(row[0]),
+            workspace_id=str(row[1]),
+            user_id=str(row[2]),
+            channel_id=str(row[3]),
+            message=str(row[4]),
+            target_capability=str(row[5]),
+            intent_type=str(row[6]),
+            parameters_json=str(row[7]),
+            metadata_json=str(row[8]),
+            reason=str(row[9]),
+            plan_signature=str(row[10]),
+            status=str(row[11]),
+            decided_by=str(row[12]) if row[12] is not None else None,
+            decided_reason=str(row[13]) if row[13] is not None else None,
+            created_at=float(row[14]),
+            updated_at=float(row[15]),
+        )
 
     @staticmethod
     def _has_legacy_single_pk(conn: sqlite3.Connection) -> bool:
@@ -180,12 +210,8 @@ class PendingConfirmationStore:
     def _ensure_schema(self) -> None:
         if not self._db_path:
             return
-        parent = os.path.dirname(os.path.abspath(self._db_path))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        conn = self._connect()
+        conn = self._connect(enable_wal=True)
         try:
-            conn.execute("PRAGMA journal_mode = WAL")
             with conn:
                 conn.execute(
                     """
@@ -465,24 +491,7 @@ class PendingConfirmationStore:
                 conn.close()
         if row is None:
             return None
-        return PendingConfirmationPlan(
-            mission_id=str(row[0]),
-            workspace_id=str(row[1]),
-            user_id=str(row[2]),
-            channel_id=str(row[3]),
-            message=str(row[4]),
-            target_capability=str(row[5]),
-            intent_type=str(row[6]),
-            parameters_json=str(row[7]),
-            metadata_json=str(row[8]),
-            reason=str(row[9]),
-            plan_signature=str(row[10]),
-            status=str(row[11]),
-            decided_by=str(row[12]) if row[12] is not None else None,
-            decided_reason=str(row[13]) if row[13] is not None else None,
-            created_at=float(row[14]),
-            updated_at=float(row[15]),
-        )
+        return self._row_to_plan(row)
 
     def consume_and_verify(
         self,
@@ -493,38 +502,126 @@ class PendingConfirmationStore:
         decided_by: str,
         decided_reason: str,
     ) -> Optional[PendingConfirmationPlan]:
-        """Verifica aislamiento, integridad HMAC-SHA256 y transiciona atómicamente PENDING -> APPROVED/REJECTED."""
+        """Verifica aislamiento, integridad HMAC-SHA256 y transiciona atómicamente PENDING -> APPROVED/REJECTED en una sola transacción BEGIN IMMEDIATE."""
         new_status = "APPROVED" if approved else "REJECTED"
         now = time.time()
 
         with self._lock:
-            record = self.get_plan(mission_id, workspace_id=workspace_id)
-            if record is None:
-                if self.has_plan_in_other_workspace(mission_id, workspace_id):
+            if not self._db_path:
+                record = self._memory.get((workspace_id, mission_id))
+                if record is None:
+                    if self.has_plan_in_other_workspace(mission_id, workspace_id):
+                        raise PermissionError(
+                            f"Access denied to confirmation plan '{mission_id}' from workspace '{workspace_id}'."
+                        )
+                    return None
+                if record.workspace_id != workspace_id:
                     raise PermissionError(
                         f"Access denied to confirmation plan '{mission_id}' from workspace '{workspace_id}'."
                     )
-                return None
-
-            if record.workspace_id != workspace_id:
-                raise PermissionError(
-                    f"Access denied to confirmation plan '{mission_id}' from workspace '{workspace_id}'."
+                if record.status != "PENDING":
+                    raise ValueError(f"Confirmation plan '{mission_id}' already terminated ({record.status}).")
+                if not EventSigner.verify_confirmation_plan(
+                    record.mission_id,
+                    record.workspace_id,
+                    record.canonical_signed_body(),
+                    record.plan_signature,
+                ):
+                    raise PermissionError(
+                        f"Integrity violation: ADR-002 frozen plan signature invalid for mission '{mission_id}'."
+                    )
+                updated = PendingConfirmationPlan(
+                    mission_id=record.mission_id,
+                    workspace_id=record.workspace_id,
+                    user_id=record.user_id,
+                    channel_id=record.channel_id,
+                    message=record.message,
+                    target_capability=record.target_capability,
+                    intent_type=record.intent_type,
+                    parameters_json=record.parameters_json,
+                    metadata_json=record.metadata_json,
+                    reason=record.reason,
+                    plan_signature=record.plan_signature,
+                    status=new_status,
+                    decided_by=decided_by,
+                    decided_reason=decided_reason,
+                    created_at=record.created_at,
+                    updated_at=now,
                 )
+                self._memory[(workspace_id, mission_id)] = updated
+                return updated
 
-            if record.status != "PENDING":
-                raise ValueError(f"Confirmation plan '{mission_id}' already terminated ({record.status}).")
+            conn = self._connect(isolation_level=None)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    row = conn.execute(
+                        """
+                        SELECT mission_id, workspace_id, user_id, channel_id, message,
+                               target_capability, intent_type, parameters_json, metadata_json,
+                               reason, plan_signature, status, decided_by, decided_reason,
+                               created_at, updated_at
+                        FROM pending_confirmations
+                        WHERE workspace_id = ? AND mission_id = ?
+                        """,
+                        (workspace_id, mission_id),
+                    ).fetchone()
+                    if row is None:
+                        other = conn.execute(
+                            """
+                            SELECT 1 FROM pending_confirmations
+                            WHERE mission_id = ? AND workspace_id != ?
+                            LIMIT 1
+                            """,
+                            (mission_id, workspace_id),
+                        ).fetchone()
+                        conn.execute("ROLLBACK")
+                        if other is not None:
+                            raise PermissionError(
+                                f"Access denied to confirmation plan '{mission_id}' from workspace '{workspace_id}'."
+                            )
+                        return None
 
-            if not EventSigner.verify_confirmation_plan(
-                record.mission_id,
-                record.workspace_id,
-                record.canonical_signed_body(),
-                record.plan_signature,
-            ):
-                raise PermissionError(
-                    f"Integrity violation: ADR-002 frozen plan signature invalid for mission '{mission_id}'."
-                )
+                    record = self._row_to_plan(row)
+                    if record.workspace_id != workspace_id:
+                        conn.execute("ROLLBACK")
+                        raise PermissionError(
+                            f"Access denied to confirmation plan '{mission_id}' from workspace '{workspace_id}'."
+                        )
+                    if record.status != "PENDING":
+                        conn.execute("ROLLBACK")
+                        raise ValueError(f"Confirmation plan '{mission_id}' already terminated ({record.status}).")
+                    if not EventSigner.verify_confirmation_plan(
+                        record.mission_id,
+                        record.workspace_id,
+                        record.canonical_signed_body(),
+                        record.plan_signature,
+                    ):
+                        conn.execute("ROLLBACK")
+                        raise PermissionError(
+                            f"Integrity violation: ADR-002 frozen plan signature invalid for mission '{mission_id}'."
+                        )
 
-            updated = PendingConfirmationPlan(
+                    cur = conn.execute(
+                        """
+                        UPDATE pending_confirmations
+                        SET status = ?, decided_by = ?, decided_reason = ?, updated_at = ?
+                        WHERE workspace_id = ? AND mission_id = ? AND status = 'PENDING'
+                        """,
+                        (new_status, decided_by, decided_reason, now, workspace_id, mission_id),
+                    )
+                    if cur.rowcount != 1:
+                        conn.execute("ROLLBACK")
+                        raise ValueError(f"Confirmation plan '{mission_id}' already consumed concurrently.")
+                    conn.execute("COMMIT")
+                except Exception:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
+            finally:
+                conn.close()
+
+            return PendingConfirmationPlan(
                 mission_id=record.mission_id,
                 workspace_id=record.workspace_id,
                 user_id=record.user_id,
@@ -542,24 +639,3 @@ class PendingConfirmationStore:
                 created_at=record.created_at,
                 updated_at=now,
             )
-
-            if not self._db_path:
-                self._memory[(workspace_id, mission_id)] = updated
-                return updated
-
-            conn = self._connect()
-            try:
-                with conn:
-                    cur = conn.execute(
-                        """
-                        UPDATE pending_confirmations
-                        SET status = ?, decided_by = ?, decided_reason = ?, updated_at = ?
-                        WHERE workspace_id = ? AND mission_id = ? AND status = 'PENDING'
-                        """,
-                        (new_status, decided_by, decided_reason, now, workspace_id, mission_id),
-                    )
-                    if cur.rowcount != 1:
-                        raise ValueError(f"Confirmation plan '{mission_id}' already consumed concurrently.")
-            finally:
-                conn.close()
-            return updated

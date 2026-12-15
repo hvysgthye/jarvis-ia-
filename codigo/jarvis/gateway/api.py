@@ -1170,7 +1170,7 @@ def prometheus_metrics(
     """Exporta métricas operacionales en formato Prometheus."""
     metrics_public = os.environ.get("JARVIS_METRICS_PUBLIC", "false").strip().lower() in ("1", "true", "yes")
     if not metrics_public:
-        _authenticate_read_token(authorization, container)
+        _authenticate_permission_token(authorization, "audit", container)
 
     sections = []
     try:
@@ -1856,9 +1856,18 @@ def get_whatsapp_status(
 ):
     """Retorna política activa, bandeja Copiloto pendiente del workspace y estado del puente Baileys."""
     ws_id = x_workspace_id.strip()
-    _authenticate_http_request(authorization, ws_id, "read", container)
+    identity = _authenticate_http_request(authorization, ws_id, "read", container)
     if not WorkspaceRegistry.is_authorized(ws_id):
         raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    is_admin = True
+    if identity is not None:
+        try:
+            rbac_mgr = container.resolve("RBACManager")
+            is_admin = bool(rbac_mgr.has_permission(identity, "admin"))
+        except Exception as _exc:  # noqa: BLE001
+            _logger.debug("Suppressed non-fatal exception: %s", _exc)
+            is_admin = False
 
     adapter = container.resolve("WhatsAppChannelAdapter")
     policy = adapter.get_policy_state(workspace_id=ws_id)
@@ -1887,8 +1896,8 @@ def get_whatsapp_status(
                         "status": raw_bridge.get("status", "ok"),
                         "bridge_status": raw_bridge.get("bridge_status") or raw_bridge.get("status") or "unknown",
                         "connected": bool(raw_bridge.get("connected", False)),
-                        "qr_data_url": raw_bridge.get("qr_data_url"),
-                        "user": raw_bridge.get("user"),
+                        "qr_data_url": raw_bridge.get("qr_data_url") if is_admin else None,
+                        "user": raw_bridge.get("user") if is_admin else None,
                         "lastError": raw_bridge.get("lastError"),
                     }
                 else:
@@ -2023,8 +2032,10 @@ def control_whatsapp_bridge(
 ):
     """Reenvía comandos de control (reconnect/logout) al puente privado WhatsApp con X-Jarvis-Bridge-Token."""
     ws_id = x_workspace_id.strip()
-    _authenticate_http_request(authorization, ws_id, "write", container)
-    if not WorkspaceRegistry.is_authorized(ws_id):
+    if not ws_id:
+        raise HTTPException(status_code=400, detail="X-Workspace-ID header is required")
+    _authenticate_permission_token(authorization, "admin", container)
+    if ws_id in _RESERVED_WORKSPACES or not WorkspaceRegistry.is_authorized(ws_id):
         raise HTTPException(status_code=403, detail="Workspace not authorized")
 
     clean_action = action.strip().lower()
@@ -2156,7 +2167,7 @@ async def create_workspace_memory(
 ):
     """Crea una nueva nota en la memoria cognitiva del workspace."""
     ws_id = x_workspace_id.strip()
-    _authenticate_http_request(authorization, ws_id, "write", container)
+    identity = _authenticate_http_request(authorization, ws_id, "write", container)
     if not WorkspaceRegistry.is_authorized(ws_id):
         raise HTTPException(status_code=403, detail="Workspace not authorized")
 
@@ -2182,6 +2193,19 @@ async def create_workspace_memory(
         if eval_res.verdict == EvaluationVerdict.DISCARD or eval_res.proposed_item is None:
             raise HTTPException(status_code=400, detail=eval_res.reason)
         if eval_res.requires_user_confirmation:
+            can_approve = True
+            if identity is not None:
+                try:
+                    rbac_mgr = container.resolve("RBACManager")
+                    can_approve = bool(rbac_mgr.has_permission(identity, "approve"))
+                except Exception as _exc:  # noqa: BLE001
+                    _logger.debug("Suppressed non-fatal exception: %s", _exc)
+                    can_approve = False
+            if not can_approve:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Permanent memory requires explicit approval ('approve' permission, ADR-002)",
+                )
             await anyio.to_thread.run_sync(mem_engine.save_confirmed_item, eval_res.proposed_item)
     except HTTPException:
         raise
@@ -2592,8 +2616,10 @@ def control_proactive_monitor(
 ):
     """Inicia o detiene de forma idempotente el monitor proactivo omnicanal en background."""
     ws_id = x_workspace_id.strip()
-    _authenticate_http_request(authorization, ws_id, "write", container)
-    if not WorkspaceRegistry.is_authorized(ws_id):
+    if not ws_id:
+        raise HTTPException(status_code=400, detail="X-Workspace-ID header is required")
+    _authenticate_permission_token(authorization, "admin", container)
+    if ws_id in _RESERVED_WORKSPACES or not WorkspaceRegistry.is_authorized(ws_id):
         raise HTTPException(status_code=403, detail="Workspace not authorized")
 
     clean_action = action.strip().lower()
@@ -2616,8 +2642,10 @@ async def list_system_backups(
 ):
     """Lista respaldos SQLite disponibles y el estado del programador periódico."""
     ws_id = x_workspace_id.strip()
-    _authenticate_http_request(authorization, ws_id, "read", container)
-    if not WorkspaceRegistry.is_authorized(ws_id):
+    if not ws_id:
+        raise HTTPException(status_code=400, detail="X-Workspace-ID header is required")
+    _authenticate_permission_token(authorization, "admin", container)
+    if ws_id in _RESERVED_WORKSPACES or not WorkspaceRegistry.is_authorized(ws_id):
         raise HTTPException(status_code=403, detail="Workspace not authorized")
 
     bm = container.resolve("BackupManager")
@@ -2638,8 +2666,10 @@ async def create_system_backup(
 ):
     """Ejecuta bajo demanda un respaldo online SQLite con verificación PRAGMA integrity_check."""
     ws_id = x_workspace_id.strip()
-    _authenticate_http_request(authorization, ws_id, "write", container)
-    if not WorkspaceRegistry.is_authorized(ws_id):
+    if not ws_id:
+        raise HTTPException(status_code=400, detail="X-Workspace-ID header is required")
+    _authenticate_permission_token(authorization, "admin", container)
+    if ws_id in _RESERVED_WORKSPACES or not WorkspaceRegistry.is_authorized(ws_id):
         raise HTTPException(status_code=403, detail="Workspace not authorized")
 
     bm = container.resolve("BackupManager")
@@ -2672,8 +2702,10 @@ async def create_system_backup_bundle(
 ):
     """Crea un bundle atómico verificado (SHA-256 + integrity_check) de todas las bases SQLite activas."""
     ws_id = x_workspace_id.strip()
-    _authenticate_http_request(authorization, ws_id, "write", container)
-    if not WorkspaceRegistry.is_authorized(ws_id):
+    if not ws_id:
+        raise HTTPException(status_code=400, detail="X-Workspace-ID header is required")
+    _authenticate_permission_token(authorization, "admin", container)
+    if ws_id in _RESERVED_WORKSPACES or not WorkspaceRegistry.is_authorized(ws_id):
         raise HTTPException(status_code=403, detail="Workspace not authorized")
 
     bm = container.resolve("BackupManager")
@@ -2725,7 +2757,7 @@ async def restore_system_backup_bundle(
         report = await anyio.to_thread.run_sync(bm.restore_bundle, bundle_path)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except (sqlite3.Error, OSError) as exc:
+    except (sqlite3.Error, OSError, RuntimeError) as exc:
         _logger.error("Backup bundle restore failed for '%s': %s", bundle_id, exc)
         raise HTTPException(status_code=503, detail="Backup restore failed due to storage error") from exc
 
@@ -3394,7 +3426,7 @@ def sync_pull(
     container: Any = Depends(get_container),
 ):
     """Entrega sobres E2EE paginados por cursor `(peer_device_id, after_seq)` junto con `SignedCRL`."""
-    _ws_id, _uid, endpoint = _authorize_sync_scope(
+    _ws_id, uid, endpoint = _authorize_sync_scope(
         x_workspace_id=x_workspace_id,
         x_user_id=x_user_id,
         authorization=authorization,
@@ -3406,6 +3438,7 @@ def sync_pull(
             peer_device_id=peer_device_id,
             after_seq=after_seq,
             limit=limit,
+            requester_user_id=uid,
         )
     except (DeviceKeySecurityError, SyncSecurityError) as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -4044,7 +4077,7 @@ def intelligence_voice_status(
         container=container,
         rate_bucket="voice_status",
     )
-    snap = voice_pipeline.status()
+    snap = voice_pipeline.status(workspace_id=ws_id, user_id=uid)
     return {
         "workspace_id": ws_id,
         "user_id": uid,
@@ -4205,7 +4238,11 @@ def intelligence_voice_barge_in(
         rate_bucket="voice_barge_in",
         body_user_id=payload.user_id,
     )
-    cancelled, stop_ms = voice_pipeline.trigger_barge_in(turn_id=payload.turn_id)
+    cancelled, stop_ms = voice_pipeline.trigger_barge_in(
+        turn_id=payload.turn_id,
+        workspace_id=ws_id,
+        user_id=uid,
+    )
     return {
         "workspace_id": ws_id,
         "user_id": uid,

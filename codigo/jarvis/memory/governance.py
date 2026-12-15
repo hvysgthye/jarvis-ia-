@@ -23,6 +23,7 @@ import uuid
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from .sqlite_utils import open_sqlite, try_vacuum_and_checkpoint
 from .contracts import (
     DeletionVerificationReport,
     MemoryProvenance,
@@ -125,9 +126,8 @@ class MemoryGovernanceController:
         now = time.time()
 
         with self._lock:
-            conn = sqlite3.connect(self.db_path, timeout=10.0)
+            conn = open_sqlite(self.db_path, timeout=15.0, secure_delete=True)
             try:
-                conn.execute("PRAGMA secure_delete = ON")
                 self._ensure_wrapped_dek_column(conn)
                 with conn:
                     conn.execute(
@@ -158,7 +158,7 @@ class MemoryGovernanceController:
     def get_record_dek(self, workspace_id: str, memory_id: str) -> Optional[bytes]:
         """Recupera y desenvuelve la Record DEK de `memory_record_keys`, o None si no existe."""
         with self._lock:
-            conn = sqlite3.connect(self.db_path, timeout=10.0)
+            conn = open_sqlite(self.db_path, timeout=15.0)
             try:
                 if not self._table_exists(conn, "memory_record_keys"):
                     return None
@@ -273,9 +273,8 @@ class MemoryGovernanceController:
         tombstone_id = f"tomb_{uuid.uuid4().hex[:12]}"
 
         with self._lock:
-            conn = sqlite3.connect(self.db_path, timeout=10.0)
+            conn = open_sqlite(self.db_path, timeout=15.0, secure_delete=True)
             try:
-                conn.execute("PRAGMA secure_delete = ON")
                 effective_epoch = int(epoch) if epoch is not None else 1
 
                 if self._table_exists(conn, "memory_record_keys"):
@@ -328,9 +327,8 @@ class MemoryGovernanceController:
                             (tombstone_id, memory_id, workspace_id, deleted_at, effective_epoch),
                         )
 
-                # Compactación física para eliminar slack space residual y truncado de WAL
-                conn.execute("VACUUM")
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                # Compactación física segura (evita SQLITE_BUSY con lectores activos) + checkpoint WAL
+                try_vacuum_and_checkpoint(conn, allow_vacuum=True)
             finally:
                 conn.close()
 
@@ -358,9 +356,8 @@ class MemoryGovernanceController:
     ) -> DeletionVerificationReport:
         """Verifica 0 filas, 0 hits FTS5, WAL truncado, tombstone presente y 0 ocurrencias binarias."""
         with self._lock:
-            conn = sqlite3.connect(self.db_path, timeout=10.0)
+            conn = open_sqlite(self.db_path, timeout=15.0, secure_delete=True)
             try:
-                conn.execute("PRAGMA secure_delete = ON")
                 secure_delete_on = int(conn.execute("PRAGMA secure_delete").fetchone()[0]) == 1
 
                 vmem_count = 0
@@ -475,7 +472,7 @@ class MemoryGovernanceController:
                 if prev is None or (rec.epoch, rec.deleted_at) > (prev.epoch, prev.deleted_at):
                     merged[key] = rec
 
-            conn = sqlite3.connect(self.db_path, timeout=10.0)
+            conn = open_sqlite(self.db_path, timeout=15.0, secure_delete=True)
             try:
                 if self._table_exists(conn, "memory_tombstones"):
                     rows = conn.execute(
@@ -600,8 +597,7 @@ class MemoryGovernanceController:
                             "INSERT INTO rag_chunks_fts(rag_chunks_fts) VALUES('rebuild')"
                         )
 
-                conn.execute("VACUUM")
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                try_vacuum_and_checkpoint(conn, allow_vacuum=bool(purged_ids))
                 integrity_row = conn.execute("PRAGMA integrity_check").fetchone()
                 integrity_ok = bool(integrity_row and str(integrity_row[0]).lower() == "ok")
             finally:

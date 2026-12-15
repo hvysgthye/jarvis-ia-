@@ -38,6 +38,7 @@ from jarvis.memory.embedding import (
 )
 from jarvis.memory.governance import MemoryGovernanceController, TombstoneRecord
 from jarvis.memory.migrations import MemorySchemaMigrator
+from jarvis.memory.sqlite_utils import open_sqlite, try_vacuum_and_checkpoint
 from jarvis.rag.chunker import (
     CHUNKER_VERSION,
     assess_prompt_injection,
@@ -113,14 +114,16 @@ class LocalRAGStore:
         )
 
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
-        if not os.path.exists(self.db_path):
-            init_conn = sqlite3.connect(self.db_path, timeout=10.0)
-            try:
-                init_conn.execute("PRAGMA journal_mode = WAL")
-                init_conn.execute("PRAGMA secure_delete = ON")
-                init_conn.commit()
-            finally:
-                init_conn.close()
+        init_conn = open_sqlite(
+            self.db_path,
+            timeout=15.0,
+            enable_wal=True,
+            secure_delete=True,
+        )
+        try:
+            init_conn.commit()
+        finally:
+            init_conn.close()
 
         MemorySchemaMigrator(self.db_path).migrate_v3_to_v4()
         self._ensure_blob_vector_schema()
@@ -156,12 +159,13 @@ class LocalRAGStore:
             conn.close()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=10.0)
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("PRAGMA busy_timeout = 5000")
-        conn.execute("PRAGMA synchronous = NORMAL")
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA secure_delete = ON")
+        conn = open_sqlite(
+            self.db_path,
+            timeout=15.0,
+            enable_wal=False,
+            foreign_keys=True,
+            secure_delete=True,
+        )
         try_load_sqlite_vec(conn)
         return conn
 
@@ -859,8 +863,7 @@ class LocalRAGStore:
                         (tombstone_id, document_id, ws, deleted_at, effective_epoch),
                     )
 
-                conn.execute("VACUUM")
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                try_vacuum_and_checkpoint(conn, allow_vacuum=True)
                 secure_delete_enabled = bool(conn.execute("PRAGMA secure_delete").fetchone()[0])
 
                 # Verificación post-purga en SQLite

@@ -6,17 +6,22 @@ e integrity_ok cacheado en manifest.json).
 
 import hashlib
 import json
+import logging
 import os
 import shutil
 import sqlite3
+import tempfile
 import threading
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from jarvis.memory.governance import MemoryGovernanceController
 from .contracts import BackupMetadata
 from .snapshot import SnapshotEngine
+from .sqlite_utils import open_sqlite
+
+_logger = logging.getLogger(__name__)
 
 
 def _sha256_file(path: str) -> str:
@@ -93,15 +98,16 @@ class BackupManager:
         """Verifica integridad física/lógica del archivo SQLite mediante PRAGMA integrity_check."""
         if not db_path or not os.path.exists(db_path):
             return False
-        conn = sqlite3.connect(db_path, timeout=5.0)
+        conn: Optional[sqlite3.Connection] = None
         try:
-            conn.execute("PRAGMA busy_timeout = 5000")
+            conn = open_sqlite(db_path, timeout=15.0)
             row = conn.execute("PRAGMA integrity_check").fetchone()
             return bool(row and str(row[0]).lower() == "ok")
         except sqlite3.Error:
             return False
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
 
     def _cached_integrity(self, full_path: str, st: os.stat_result) -> bool:
         key = (full_path, int(st.st_mtime_ns), int(st.st_size))
@@ -132,16 +138,14 @@ class BackupManager:
         parent = os.path.dirname(os.path.abspath(dest_path))
         if parent:
             os.makedirs(parent, exist_ok=True)
-        src_conn = sqlite3.connect(src_path, timeout=10.0)
+        src_conn = open_sqlite(src_path, timeout=15.0)
         try:
-            src_conn.execute("PRAGMA busy_timeout = 5000")
             try:
                 src_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             except sqlite3.Error:
                 pass
-            dst_conn = sqlite3.connect(dest_path, timeout=10.0)
+            dst_conn = open_sqlite(dest_path, timeout=15.0)
             try:
-                dst_conn.execute("PRAGMA busy_timeout = 5000")
                 src_conn.backup(dst_conn)
             finally:
                 dst_conn.close()
@@ -158,13 +162,11 @@ class BackupManager:
         parent = os.path.dirname(os.path.abspath(target_db_path))
         if parent:
             os.makedirs(parent, exist_ok=True)
-        src_conn = sqlite3.connect(backup_file_path, timeout=10.0)
+        src_conn = open_sqlite(backup_file_path, timeout=15.0)
         try:
-            src_conn.execute("PRAGMA busy_timeout = 5000")
             try:
-                dst_conn = sqlite3.connect(target_db_path, timeout=15.0)
+                dst_conn = open_sqlite(target_db_path, timeout=15.0)
                 try:
-                    dst_conn.execute("PRAGMA busy_timeout = 5000")
                     src_conn.backup(dst_conn)
                     try:
                         dst_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -392,6 +394,26 @@ class BackupManager:
             self._last_error = None
         return {**manifest, "path": final_dir}
 
+    def _registered_restore_targets(self) -> Set[str]:
+        """Conjunto canónico (realpath + normcase) de todas las rutas registradas en este BackupManager."""
+        allowed: Set[str] = set()
+        db_paths: List[str] = []
+        if self._db_path:
+            db_paths.append(self._db_path)
+        for p in self._extra_db_paths.values():
+            if p:
+                db_paths.append(p)
+        for dbp in db_paths:
+            real_db = os.path.realpath(os.path.abspath(dbp))
+            allowed.add(os.path.normcase(real_db))
+            allowed.add(os.path.normcase(os.path.realpath(os.path.abspath(f"{real_db}.tombstones.jsonl"))))
+        for tp in self._tombstone_paths:
+            if tp:
+                allowed.add(os.path.normcase(os.path.realpath(os.path.abspath(tp))))
+        if self._vault_path:
+            allowed.add(os.path.normcase(os.path.realpath(os.path.abspath(self._vault_path))))
+        return allowed
+
     def restore_bundle(
         self,
         bundle_path: str,
@@ -399,9 +421,9 @@ class BackupManager:
         target_overrides: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """
-        Verifica fail-closed todos los SHA-256 e integridad SQLite de un bundle multi-DB antes de restaurar,
-        y restaura en vivo mediante `sqlite3.Connection.backup()` + `wal_checkpoint(TRUNCATE)`
-        (0 errores `WinError 32` en Windows, 0 inodos huérfanos en Linux) re-aplicando tombstones.
+        Verifica fail-closed todos los SHA-256, rutas registradas e integridad SQLite de un bundle multi-DB
+        antes de restaurar; toma un respaldo temporal de rollback antes de Fase 2 para revertir
+        automáticamente ante fallo parcial, y restaura en vivo mediante `sqlite3.Connection.backup()`.
         """
         if not bundle_path or not os.path.isdir(bundle_path):
             raise FileNotFoundError(f"Backup bundle directory not found: {bundle_path}")
@@ -416,9 +438,10 @@ class BackupManager:
             raise ValueError("Invalid or empty backup bundle manifest.")
 
         overrides = dict(target_overrides or {})
+        registered_targets = self._registered_restore_targets()
         verified_entries: List[Tuple[Dict[str, Any], str, str]] = []
 
-        # Fase 1: Verificación fail-closed completa ANTES de modificar cualquier destino vivo
+        # Fase 1: Verificación fail-closed completa (SHA-256, integridad y allowlist de destinos)
         for entry in files:
             fname = str(entry.get("name") or "")
             if not fname or "/" in fname or "\\" in fname or ".." in fname:
@@ -437,46 +460,96 @@ class BackupManager:
                 raise ValueError(f"SQLite integrity check failed for bundle file '{fname}'")
 
             label = str(entry.get("label") or "")
-            target_path = overrides.get(label) or overrides.get(fname) or str(entry.get("original_path") or "")
-            if not target_path or _is_forbidden_secret_key_path(target_path):
-                raise ValueError(f"Invalid restore target for '{fname}': {target_path!r}")
-            verified_entries.append((entry, src_file, target_path))
+            used_override = (label in overrides) or (fname in overrides)
+            raw_target = overrides.get(label) or overrides.get(fname) or str(entry.get("original_path") or "")
+            if not raw_target or _is_forbidden_secret_key_path(raw_target):
+                raise ValueError(f"Invalid restore target for '{fname}': {raw_target!r}")
+            real_target = os.path.realpath(os.path.abspath(raw_target))
+            if _is_forbidden_secret_key_path(real_target):
+                raise ValueError(f"Forbidden restore target for '{fname}': {real_target!r}")
+            if not used_override:
+                if not registered_targets or os.path.normcase(real_target) not in registered_targets:
+                    raise ValueError(
+                        f"Unregistered restore target rejected for '{fname}': {raw_target!r}"
+                    )
+            verified_entries.append((entry, src_file, real_target))
 
-        # Fase 2: Restaurar tombstones y oauth_vault primero, luego SQLite en vivo + replay tombstones
-        restored_tombstones: Dict[str, str] = {}
-        restored_files: List[Dict[str, Any]] = []
+        # Pre-Fase 2: Crear respaldo temporal de rollback de todos los destinos vivos
+        rollback_dir = tempfile.mkdtemp(prefix="jarvis_restore_rollback_")
+        rollback_items: List[Tuple[str, str, Optional[str]]] = []
+        try:
+            for idx, (entry, _src_file, target_path) in enumerate(verified_entries):
+                kind = str(entry.get("kind") or "")
+                if os.path.isfile(target_path):
+                    snap_path = os.path.join(rollback_dir, f"rollback_{idx}_{os.path.basename(target_path)}")
+                    if kind == "sqlite_db":
+                        try:
+                            self._online_copy_sqlite(target_path, snap_path)
+                        except sqlite3.Error:
+                            shutil.copy2(target_path, snap_path)
+                    else:
+                        shutil.copy2(target_path, snap_path)
+                    rollback_items.append((kind, target_path, snap_path))
+                else:
+                    rollback_items.append((kind, target_path, None))
 
-        for entry, src_file, target_path in verified_entries:
-            kind = str(entry.get("kind") or "")
-            if kind in ("tombstones", "oauth_vault"):
-                parent = os.path.dirname(os.path.abspath(target_path))
-                if parent:
-                    os.makedirs(parent, exist_ok=True)
-                tmp_copy = f"{target_path}.tmp_{uuid.uuid4().hex}"
-                shutil.copy2(src_file, tmp_copy)
-                os.replace(tmp_copy, target_path)
-                if kind == "tombstones":
-                    restored_tombstones[os.path.basename(target_path)] = target_path
-                restored_files.append({"label": entry.get("label"), "kind": kind, "target": target_path})
+            # Fase 2: Restaurar tombstones y oauth_vault primero, luego SQLite en vivo + replay tombstones
+            restored_tombstones: Dict[str, str] = {}
+            restored_files: List[Dict[str, Any]] = []
 
-        for entry, src_file, target_path in verified_entries:
-            if str(entry.get("kind") or "") != "sqlite_db":
-                continue
-            self._live_restore_sqlite(src_file, target_path)
-            tomb_path = restored_tombstones.get(f"{os.path.basename(target_path)}.tombstones.jsonl")
-            if tomb_path is None and os.path.isfile(f"{target_path}.tombstones.jsonl"):
-                tomb_path = f"{target_path}.tombstones.jsonl"
-            if tomb_path:
-                gov = MemoryGovernanceController(db_path=target_path, tombstone_journal_path=tomb_path)
-                gov.replay_tombstones_post_restore()
-            restored_files.append({"label": entry.get("label"), "kind": "sqlite_db", "target": target_path})
+            try:
+                for entry, src_file, target_path in verified_entries:
+                    kind = str(entry.get("kind") or "")
+                    if kind in ("tombstones", "oauth_vault"):
+                        parent = os.path.dirname(os.path.abspath(target_path))
+                        if parent:
+                            os.makedirs(parent, exist_ok=True)
+                        tmp_copy = f"{target_path}.tmp_{uuid.uuid4().hex}"
+                        shutil.copy2(src_file, tmp_copy)
+                        os.replace(tmp_copy, target_path)
+                        if kind == "tombstones":
+                            restored_tombstones[os.path.normcase(target_path)] = target_path
+                        restored_files.append({"label": entry.get("label"), "kind": kind, "target": target_path})
 
-        return {
-            "bundle_id": manifest.get("bundle_id"),
-            "restored_count": len(restored_files),
-            "restored_files": restored_files,
-            "integrity_ok": True,
-        }
+                for entry, src_file, target_path in verified_entries:
+                    if str(entry.get("kind") or "") != "sqlite_db":
+                        continue
+                    self._live_restore_sqlite(src_file, target_path)
+                    expected_tomb_key = os.path.normcase(
+                        os.path.realpath(os.path.abspath(f"{target_path}.tombstones.jsonl"))
+                    )
+                    tomb_path = restored_tombstones.get(expected_tomb_key)
+                    if tomb_path is None and os.path.isfile(f"{target_path}.tombstones.jsonl"):
+                        tomb_path = f"{target_path}.tombstones.jsonl"
+                    if tomb_path:
+                        gov = MemoryGovernanceController(db_path=target_path, tombstone_journal_path=tomb_path)
+                        gov.replay_tombstones_post_restore()
+                    restored_files.append({"label": entry.get("label"), "kind": "sqlite_db", "target": target_path})
+            except Exception as restore_exc:
+                _logger.error("Partial restore failure in bundle '%s'; rolling back: %s", bundle_path, restore_exc)
+                for rb_kind, rb_target, rb_snap in reversed(rollback_items):
+                    try:
+                        if rb_snap is not None and os.path.isfile(rb_snap):
+                            if rb_kind == "sqlite_db":
+                                self._live_restore_sqlite(rb_snap, rb_target)
+                            else:
+                                tmp_rb = f"{rb_target}.rb_{uuid.uuid4().hex}"
+                                shutil.copy2(rb_snap, tmp_rb)
+                                os.replace(tmp_rb, rb_target)
+                        elif rb_snap is None and os.path.isfile(rb_target):
+                            os.remove(rb_target)
+                    except Exception as rb_exc:  # noqa: BLE001
+                        _logger.error("Rollback step failed for '%s': %s", rb_target, rb_exc)
+                raise
+
+            return {
+                "bundle_id": manifest.get("bundle_id"),
+                "restored_count": len(restored_files),
+                "restored_files": restored_files,
+                "integrity_ok": True,
+            }
+        finally:
+            shutil.rmtree(rollback_dir, ignore_errors=True)
 
     @staticmethod
     def _prune_old_backups(backup_dir: str, base_name: str, max_backups: int) -> None:

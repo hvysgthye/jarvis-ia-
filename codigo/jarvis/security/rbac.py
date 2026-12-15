@@ -61,4 +61,8 @@ class RBACManager:
         if not allowed:
             return False
 
-        return ws in allowed
+        if isinstance(allowed, str):
+            return ws == allowed.strip()
+        if isinstance(allowed, (list, tuple, set, frozenset)):
+            return ws in allowed
+        return False

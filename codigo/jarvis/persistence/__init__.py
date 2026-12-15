@@ -9,6 +9,7 @@ from .sqlite_snapshot_engine import SQLiteSnapshotEngine
 from .mission_persistence import MissionPersistenceManager
 from .recovery import RecoveryEngine
 from .backup import BackupManager
+from .sqlite_utils import open_sqlite, try_vacuum_and_checkpoint
 
 __all__ = [
     "SchemaVersion",
@@ -18,5 +19,7 @@ __all__ = [
     "SQLiteSnapshotEngine",
     "MissionPersistenceManager",
     "RecoveryEngine",
-    "BackupManager"
+    "BackupManager",
+    "open_sqlite",
+    "try_vacuum_and_checkpoint",
 ]

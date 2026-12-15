@@ -279,10 +279,10 @@ class SQLiteSyncOutbox:
             migrator = MemorySchemaMigrator(self.db_path)
             if migrator.get_current_version() < MemorySchemaMigrator.V3_VERSION:
                 migrator.migrate_v2_to_v3()
-        conn = sqlite3.connect(self.db_path, timeout=10.0)
+        from .sqlite_utils import open_sqlite
+
+        conn = open_sqlite(self.db_path, timeout=15.0, enable_wal=True, secure_delete=True)
         try:
-            conn.execute("PRAGMA journal_mode = WAL")
-            conn.execute("PRAGMA secure_delete = ON")
             with conn:
                 conn.execute(
                     """
@@ -328,7 +328,9 @@ class SQLiteSyncOutbox:
         hlc_dev = hlc.device_id if hlc is not None else envelope.sender_device_id
 
         with self._lock:
-            conn = sqlite3.connect(self.db_path, timeout=10.0)
+            from .sqlite_utils import open_sqlite
+
+            conn = open_sqlite(self.db_path, timeout=15.0)
             try:
                 with conn:
                     conn.execute(
@@ -364,7 +366,9 @@ class SQLiteSyncOutbox:
         limit: int = 100,
     ) -> Tuple[Tuple[str, SyncEnvelopeBatch], ...]:
         with self._lock:
-            conn = sqlite3.connect(self.db_path, timeout=10.0)
+            from .sqlite_utils import open_sqlite
+
+            conn = open_sqlite(self.db_path, timeout=15.0)
             try:
                 if target_peer_id is not None:
                     rows = conn.execute(
@@ -399,7 +403,9 @@ class SQLiteSyncOutbox:
 
     def mark_delivered(self, outbox_id: str) -> None:
         with self._lock:
-            conn = sqlite3.connect(self.db_path, timeout=10.0)
+            from .sqlite_utils import open_sqlite
+
+            conn = open_sqlite(self.db_path, timeout=15.0)
             try:
                 with conn:
                     conn.execute(
@@ -411,7 +417,9 @@ class SQLiteSyncOutbox:
 
     def mark_attempt_failed(self, outbox_id: str) -> None:
         with self._lock:
-            conn = sqlite3.connect(self.db_path, timeout=10.0)
+            from .sqlite_utils import open_sqlite
+
+            conn = open_sqlite(self.db_path, timeout=15.0)
             try:
                 with conn:
                     conn.execute(
@@ -423,7 +431,9 @@ class SQLiteSyncOutbox:
 
     def pending_count(self, workspace_id: str) -> int:
         with self._lock:
-            conn = sqlite3.connect(self.db_path, timeout=10.0)
+            from .sqlite_utils import open_sqlite
+
+            conn = open_sqlite(self.db_path, timeout=15.0)
             try:
                 row = conn.execute(
                     "SELECT COUNT(*) FROM sync_outbox_queue WHERE workspace_id = ? AND status = 'PENDING'",
@@ -615,11 +625,16 @@ class SyncNodeEndpoint:
         peer_device_id: str,
         after_seq: int = 0,
         limit: int = 50,
+        requester_user_id: Optional[str] = None,
     ) -> SyncPullPage:
         peer = self.key_manager.get_device(peer_device_id)
         if peer is None or not peer.sas_verified or peer.revoked:
             raise SyncSecurityError(
                 f"Pull denegado: dispositivo '{peer_device_id}' no inscrito, sin SAS o revocado."
+            )
+        if requester_user_id is not None and peer.user_id != requester_user_id.strip():
+            raise SyncSecurityError(
+                f"Pull denegado: el dispositivo '{peer_device_id}' no pertenece al usuario autenticado."
             )
         if (
             self.key_manager.latest_crl is not None
