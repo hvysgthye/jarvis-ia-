@@ -146,3 +146,6 @@ data/
 data/oauth_vault.json
 scripts/whatsapp_bridge/node_modules/
 scripts/whatsapp_bridge/auth_info_baileys/
+
+backups/
+.env.bak_*
