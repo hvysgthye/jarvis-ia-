@@ -1,620 +1,490 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ChatThreadView } from "@/components/ChatThreadView";
 import { CockpitWorkspaceView } from "@/components/cockpit/CockpitWorkspaceView";
+import { ConnectionsHubView } from "@/components/hub/ConnectionsHubView";
+import { MemoryFilesView } from "@/components/hub/MemoryFilesView";
+import { StartHubView } from "@/components/hub/StartHubView";
 import { KnowledgeSreExplorer } from "@/components/KnowledgeSreExplorer";
-import { OmnichannelCenter } from "@/components/OmnichannelCenter";
 import { ReactorState, StarkArcReactor } from "@/components/StarkArcReactor";
-import { VoiceActivityState, VoiceClapController } from "@/components/VoiceClapController";
 import {
+  ackHubNotification,
   AuthSessionResponse,
-  confirmMission,
-  deleteSession,
   fetchAuthSession,
-  fetchMissions,
+  fetchHubApprovals,
+  fetchHubConnections,
+  fetchHubNotifications,
   fetchReadiness,
-  fetchSessionHistory,
-  fetchSessions,
   fetchSystemStatus,
   fetchWorkspaces,
+  HubApprovalItem,
+  HubConnectionsSnapshot,
+  HubNotificationItem,
+  HubUserPreferences,
+  isAuthHttpError,
   JarvisConnectionConfig,
+  loadActiveWorkspace,
+  loadHubPreferences,
   loginWithCredentials,
   logoutSession,
-  MissionEventFrame,
-  MissionSummary,
-  openMissionWebSocket,
-  ReadinessResponse,
   registerWorkspace,
-  requestWsTicket,
-  SessionSummary,
-  SessionTurn,
-  submitMission,
+  resolveDefaultApiUrl,
+  resolveHubApproval,
+  saveActiveWorkspace,
+  saveHubPreferences,
+  subscribeAuthError,
   SystemStatusResponse,
 } from "@/lib/jarvisApi";
 
-const DEFAULT_API_URL = process.env.NEXT_PUBLIC_JARVIS_API_URL || "http://127.0.0.1:8000";
-const WS_BACKOFF_MS = [1000, 2000, 5000, 15000];
+type HubTab = "inicio" | "conexiones" | "memoria" | "diagnostico";
+type TechSubTab = "cockpit" | "sre";
+type AuthStatus = "checking" | "authenticated" | "unauthenticated";
 
-type ConsoleTab = "cockpit" | "chat" | "hud" | "omnichannel" | "explorer" | "auth";
-type ThemeMode = "mission" | "hud";
+export default function JarvisStartHubPage() {
+  const [prefs, setPrefs] = useState<HubUserPreferences>(() => loadHubPreferences());
+  const [activeTab, setActiveTab] = useState<HubTab>("inicio");
+  const [techSubTab, setTechSubTab] = useState<TechSubTab>("cockpit");
 
-function badgeClass(status: string): string {
-  const s = status.toUpperCase();
-  if (s === "COMPLETED" || s === "READY" || s === "OK") return "pill ok";
-  if (s === "AWAITING_CONFIRMATION" || s === "IN_PROGRESS" || s === "PENDING" || s === "ACCEPTED") {
-    return "pill warn";
-  }
-  return "pill err";
-}
-
-export default function JarvisConsolePage() {
-  const [themeMode, setThemeMode] = useState<ThemeMode>("mission");
-  const [activeTab, setActiveTab] = useState<ConsoleTab>("chat");
-  const [configOpen, setConfigOpen] = useState<boolean>(false);
-
-  const initialConfig: JarvisConnectionConfig = {
-    apiUrl: DEFAULT_API_URL,
-    workspaceId: "default_workspace",
+  const [config, setConfig] = useState<JarvisConnectionConfig>(() => ({
+    apiUrl: resolveDefaultApiUrl(),
+    workspaceId: "",
     bearerToken: "",
-    userId: "hector",
-  };
-  const [draftConfig, setDraftConfig] = useState<JarvisConnectionConfig>(initialConfig);
-  const [appliedConfig, setAppliedConfig] = useState<JarvisConnectionConfig>(initialConfig);
+    userId: "",
+  }));
 
-  const [sessionId, setSessionId] = useState<string>("web_session_1");
-  const [intent, setIntent] = useState<string>("");
-  const [targetCapability, setTargetCapability] = useState<string>("");
+  const [apiReachable, setApiReachable] = useState<boolean>(false);
+  const [networkError, setNetworkError] = useState<string | null>(null);
+  const [hubSyncError, setHubSyncError] = useState<string | null>(null);
+  const [authStatus, setAuthStatus] = useState<AuthStatus>("checking");
+  const [sessionInfo, setSessionInfo] = useState<AuthSessionResponse | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [loginModalOpen, setLoginModalOpen] = useState<boolean>(false);
+  const [loginUsername, setLoginUsername] = useState<string>("");
+  const [loginPassword, setLoginPassword] = useState<string>("");
+  const [loginBusy, setLoginBusy] = useState<boolean>(false);
+  const [logoutBusy, setLogoutBusy] = useState<boolean>(false);
 
-  const [readiness, setReadiness] = useState<ReadinessResponse | null>(null);
-  const [authSession, setAuthSession] = useState<AuthSessionResponse | null>(null);
-  const [authenticated, setAuthenticated] = useState<boolean>(false);
-  const [pageHidden, setPageHidden] = useState<boolean>(() =>
-    typeof document !== "undefined" ? document.hidden : false
-  );
-
-  const [systemStatus, setSystemStatus] = useState<SystemStatusResponse | null>(null);
-  const [missions, setMissions] = useState<MissionSummary[]>([]);
-  const [selectedMissionId, setSelectedMissionId] = useState<string | null>(null);
-  const [events, setEvents] = useState<MissionEventFrame[]>([]);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [busy, setBusy] = useState<boolean>(false);
-  const [confirmReason, setConfirmReason] = useState<string>("");
-
-  // Multi-turn SQLite sessions
-  const [sessions, setSessions] = useState<SessionSummary[]>([]);
-  const [sessionHistory, setSessionHistory] = useState<SessionTurn[]>([]);
-  const [sessionsBusy, setSessionsBusy] = useState<boolean>(false);
-
-  // Voice & HUD reactive telemetry + explicit global microphone visibility
-  const [voiceState, setVoiceState] = useState<VoiceActivityState>("IDLE");
-  const [audioLevel, setAudioLevel] = useState<number>(0);
-  const [micActive, setMicActive] = useState<boolean>(false);
-  const [voiceMountKey, setVoiceMountKey] = useState<number>(0);
-
-  // Auth & Workspaces
-  const [authUsername, setAuthUsername] = useState<string>("");
-  const [authPassword, setAuthPassword] = useState<string>("");
-  const [authBusy, setAuthBusy] = useState<boolean>(false);
   const [workspaces, setWorkspaces] = useState<string[]>([]);
+  const [canManageWorkspaces, setCanManageWorkspaces] = useState<boolean>(false);
+  const [workspacePopoverOpen, setWorkspacePopoverOpen] = useState<boolean>(false);
   const [newWorkspaceId, setNewWorkspaceId] = useState<string>("");
-  const [adminNotice, setAdminNotice] = useState<string | null>(null);
+  const [workspaceBusy, setWorkspaceBusy] = useState<boolean>(false);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
 
-  const wsRef = useRef<WebSocket | null>(null);
-  const pollAbortRef = useRef<AbortController | null>(null);
+  const [connSnapshot, setConnSnapshot] = useState<HubConnectionsSnapshot | null>(null);
+  const [approvals, setApprovals] = useState<HubApprovalItem[]>([]);
+  const [notifications, setNotifications] = useState<HubNotificationItem[]>([]);
+  const [alertsOpen, setAlertsOpen] = useState<boolean>(false);
+  const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [voiceBarOpen, setVoiceBarOpen] = useState<boolean>(false);
+  const [alertBusyId, setAlertBusyId] = useState<string | null>(null);
+
+  const [reactorState, setReactorState] = useState<ReactorState>("IDLE");
+  const [audioLevel, setAudioLevel] = useState<number>(0);
+  const [systemStatus, setSystemStatus] = useState<SystemStatusResponse | null>(null);
+
+  const configRef = useRef<JarvisConnectionConfig>(config);
+  useEffect(() => {
+    configRef.current = config;
+  }, [config]);
+
+  useEffect(() => {
+    const resolvedUrl = resolveDefaultApiUrl();
+    const savedWorkspace = loadActiveWorkspace();
+    const t = window.setTimeout(() => {
+      setConfig((prev) => ({
+        ...prev,
+        apiUrl: resolvedUrl,
+        workspaceId: prev.workspaceId || savedWorkspace,
+      }));
+    }, 0);
+    return () => window.clearTimeout(t);
+  }, []);
 
   useEffect(() => {
     if (typeof document !== "undefined") {
-      document.documentElement.setAttribute("data-theme", themeMode);
+      document.documentElement.setAttribute("data-theme", prefs.theme);
     }
-  }, [themeMode]);
+    saveHubPreferences(prefs);
+  }, [prefs]);
 
-  // Track tab visibility so background polling pauses when document.hidden === true
   useEffect(() => {
-    if (typeof document === "undefined") return;
-    const onVisibilityChange = () => {
-      setPageHidden(document.hidden);
-    };
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+    return subscribeAuthError(({ status, detail }) => {
+      setAuthStatus("unauthenticated");
+      setSessionInfo(null);
+      setConnSnapshot(null);
+      setApprovals([]);
+      setNotifications([]);
+      setSystemStatus(null);
+      setHubSyncError(null);
+      setConfig((prev) => (prev.bearerToken ? { ...prev, bearerToken: "" } : prev));
+      setAuthError(
+        status === 401
+          ? `Sesión requerida o expirada (${detail}). Inicia sesión para continuar.`
+          : `Acceso denegado (${detail}, HTTP 403). Inicia sesión con una cuenta autorizada.`
+      );
+      setLoginModalOpen(true);
+    });
   }, []);
 
-  // Debounce draftConfig -> appliedConfig (600ms) to avoid request storms on every keystroke
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      setAppliedConfig((prev) => {
-        if (
-          prev.apiUrl === draftConfig.apiUrl &&
-          prev.workspaceId === draftConfig.workspaceId &&
-          prev.bearerToken === draftConfig.bearerToken &&
-          prev.userId === draftConfig.userId
-        ) {
+  const updatePrefs = useCallback((patch: Partial<HubUserPreferences>) => {
+    setPrefs((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const refreshHubState = useCallback(
+    async (signal?: AbortSignal, overrideConfig?: JarvisConnectionConfig) => {
+      const currentCfg = overrideConfig ?? configRef.current;
+
+      // 1. Verificar conectividad real del Gateway (/readyz)
+      try {
+        const ready = await fetchReadiness(currentCfg.apiUrl, signal);
+        if (signal?.aborted) return;
+        const ok = ready.status === "ready" || ready.status === "ok";
+        setApiReachable(ok);
+        setNetworkError(ok ? null : `Gateway no disponible (${ready.status || "degraded"})`);
+        if (!ok) {
+          setConnSnapshot(null);
+          return;
+        }
+      } catch (err) {
+        if (signal?.aborted || (err as Error).name === "AbortError") return;
+        setApiReachable(false);
+        setConnSnapshot(null);
+        setNetworkError(err instanceof Error ? err.message : "No se pudo conectar con la API");
+        return;
+      }
+
+      // 2. Verificar sesión autenticada (/api/v1/auth/session)
+      let session: AuthSessionResponse;
+      try {
+        session = await fetchAuthSession(currentCfg.apiUrl, currentCfg.bearerToken, signal);
+        if (signal?.aborted) return;
+      } catch (err) {
+        if (signal?.aborted || (err as Error).name === "AbortError") return;
+        setAuthStatus("unauthenticated");
+        setSessionInfo(null);
+        setConnSnapshot(null);
+        setApprovals([]);
+        setNotifications([]);
+        setSystemStatus(null);
+        setAuthError(err instanceof Error ? err.message : "No se pudo validar la sesión");
+        setLoginModalOpen(true);
+        return;
+      }
+
+      setSessionInfo(session);
+
+      if (!session.authenticated) {
+        setAuthStatus("unauthenticated");
+        setConnSnapshot(null);
+        setApprovals([]);
+        setNotifications([]);
+        setSystemStatus(null);
+        setHubSyncError(null);
+        setLoginModalOpen(true);
+        return;
+      }
+
+      setAuthStatus("authenticated");
+      setAuthError(null);
+      setLoginModalOpen(false);
+
+      const resolvedUserId =
+        session.user_id?.trim() || session.username?.trim() || currentCfg.userId?.trim() || "";
+
+      // 3. Cargar workspaces autorizados desde el backend
+      let resolvedWorkspace = currentCfg.workspaceId.trim() || loadActiveWorkspace();
+      let loadedWorkspaces: string[] = [];
+      const isAdminSession =
+        !session.auth_enabled ||
+        session.role === "ADMIN" ||
+        Boolean(session.permissions?.includes("admin") || session.permissions?.includes("*"));
+
+      try {
+        loadedWorkspaces = await fetchWorkspaces(
+          { ...currentCfg, workspaceId: resolvedWorkspace || "default_workspace", userId: resolvedUserId },
+          signal
+        );
+        if (signal?.aborted) return;
+        setCanManageWorkspaces(true);
+        if (loadedWorkspaces.length > 0) {
+          if (!resolvedWorkspace || !loadedWorkspaces.includes(resolvedWorkspace)) {
+            resolvedWorkspace = loadedWorkspaces.includes("default_workspace")
+              ? "default_workspace"
+              : loadedWorkspaces[0];
+          }
+          setWorkspaces(loadedWorkspaces);
+        } else {
+          if (!resolvedWorkspace) resolvedWorkspace = "default_workspace";
+          setWorkspaces([resolvedWorkspace]);
+        }
+      } catch (err) {
+        if (signal?.aborted || (err as Error).name === "AbortError") return;
+        if (isAuthHttpError(err) && err.status === 401) {
+          setAuthStatus("unauthenticated");
+          setConnSnapshot(null);
+          setApprovals([]);
+          setNotifications([]);
+          setAuthError(`Sesión expirada (${err.message}).`);
+          setLoginModalOpen(true);
+          return;
+        }
+        // Si es 403 en /api/v1/workspaces (usuario autenticado sin rol ADMIN), continuar con workspace activo
+        setCanManageWorkspaces(isAdminSession);
+        if (!resolvedWorkspace) resolvedWorkspace = "default_workspace";
+        setWorkspaces((prev) => (prev.includes(resolvedWorkspace) ? prev : [resolvedWorkspace, ...prev]));
+      }
+
+      saveActiveWorkspace(resolvedWorkspace);
+
+      const activeCfg: JarvisConnectionConfig = {
+        ...currentCfg,
+        workspaceId: resolvedWorkspace,
+        userId: resolvedUserId,
+      };
+      configRef.current = activeCfg;
+
+      setConfig((prev) => {
+        if (prev.workspaceId === activeCfg.workspaceId && prev.userId === activeCfg.userId) {
           return prev;
         }
-        return draftConfig;
+        return {
+          ...prev,
+          workspaceId: activeCfg.workspaceId,
+          userId: activeCfg.userId,
+        };
       });
-    }, 600);
-    return () => window.clearTimeout(timer);
-  }, [draftConfig]);
 
-  const applyDraftNow = useCallback(() => {
-    setAppliedConfig(draftConfig);
-  }, [draftConfig]);
-
-  const syncAuthenticatedUserId = useCallback((serverUserId?: string) => {
-    const cleanUid = (serverUserId || "").trim();
-    if (!cleanUid) return;
-    setDraftConfig((prev) => (prev.userId === cleanUid ? prev : { ...prev, userId: cleanUid }));
-    setAppliedConfig((prev) => (prev.userId === cleanUid ? prev : { ...prev, userId: cleanUid }));
-  }, []);
-
-  // Restore web session on F5 / initial mount via HttpOnly cookie (GET /api/v1/auth/session)
-  const checkAuthSession = useCallback(
-    async (signal?: AbortSignal): Promise<boolean> => {
+      // 4. Cargar estado autenticado del Hub sin silenciar errores HTTP/Auth
       try {
-        const sess = await fetchAuthSession(appliedConfig.apiUrl, appliedConfig.bearerToken, signal);
-        setAuthSession(sess);
-        const isAuthed = Boolean(sess.authenticated || !sess.auth_enabled);
-        setAuthenticated(isAuthed);
-        if (sess.authenticated && sess.auth_enabled !== false && sess.user_id?.trim()) {
-          syncAuthenticatedUserId(sess.user_id);
-        }
-        return isAuthed;
-      } catch (err) {
-        if ((err as Error).name === "AbortError") {
-          return authenticated;
-        }
-        setAuthenticated(false);
-        return false;
-      }
-    },
-    [appliedConfig.apiUrl, appliedConfig.bearerToken, authenticated, syncAuthenticatedUserId]
-  );
-
-  const refreshSessions = useCallback(
-    async (signal?: AbortSignal) => {
-      setSessionsBusy(true);
-      try {
-        const [list, history] = await Promise.all([
-          fetchSessions(appliedConfig, signal).catch(() => [] as SessionSummary[]),
-          sessionId.trim()
-            ? fetchSessionHistory(appliedConfig, sessionId.trim(), signal).catch(() => [] as SessionTurn[])
-            : Promise.resolve([] as SessionTurn[]),
+        const [snap, pendingAprs, notifs] = await Promise.all([
+          fetchHubConnections(activeCfg, signal),
+          fetchHubApprovals(activeCfg, "PENDING", signal),
+          fetchHubNotifications(activeCfg, false, signal),
         ]);
-        if (!signal?.aborted) {
-          setSessions(list);
-          setSessionHistory(history);
+        if (signal?.aborted) return;
+        setConnSnapshot(snap);
+        setApprovals(pendingAprs);
+        setNotifications(notifs);
+        setHubSyncError(null);
+      } catch (err) {
+        if (signal?.aborted || (err as Error).name === "AbortError") return;
+        if (isAuthHttpError(err)) {
+          setAuthStatus("unauthenticated");
+          setConnSnapshot(null);
+          setApprovals([]);
+          setNotifications([]);
+          setSystemStatus(null);
+          setAuthError(`Autenticación requerida (${err.message}, HTTP ${err.status}).`);
+          setLoginModalOpen(true);
+          return;
         }
-      } finally {
-        if (!signal?.aborted) {
-          setSessionsBusy(false);
+        setConnSnapshot(null);
+        setHubSyncError(err instanceof Error ? err.message : "Error cargando datos del Hub");
+      }
+
+      if (prefs.modoTecnico) {
+        try {
+          const st = await fetchSystemStatus(activeCfg, signal);
+          if (!signal?.aborted) setSystemStatus(st);
+        } catch (err) {
+          if (signal?.aborted || (err as Error).name === "AbortError") return;
+          if (!isAuthHttpError(err)) {
+            setSystemStatus(null);
+          }
         }
       }
     },
-    [appliedConfig, sessionId]
+    [prefs.modoTecnico]
   );
 
-  const refreshAll = useCallback(async () => {
-    if (pollAbortRef.current) {
-      pollAbortRef.current.abort();
-    }
+  useEffect(() => {
     const ctrl = new AbortController();
-    pollAbortRef.current = ctrl;
-
-    try {
-      const ready = await fetchReadiness(appliedConfig.apiUrl, ctrl.signal);
-      if (ctrl.signal.aborted) return;
-      setReadiness(ready);
-      setErrorMsg(null);
-    } catch (err) {
-      if ((err as Error).name === "AbortError") return;
-      setReadiness({ status: "unavailable" });
-      setErrorMsg(err instanceof Error ? err.message : "Error de conexión");
-      return;
-    }
-
-    const isAuthed = await checkAuthSession(ctrl.signal);
-    if (ctrl.signal.aborted) return;
-    if (!isAuthed) {
-      setSystemStatus(null);
-      setMissions([]);
-      return;
-    }
-
-    try {
-      const [statusData, missionList] = await Promise.all([
-        fetchSystemStatus(appliedConfig, ctrl.signal),
-        fetchMissions(appliedConfig, ctrl.signal),
-      ]);
-      if (ctrl.signal.aborted) return;
-      setSystemStatus(statusData);
-      setMissions(missionList);
-    } catch (err) {
-      if ((err as Error).name === "AbortError") return;
-      setErrorMsg(err instanceof Error ? err.message : "No autenticado o workspace inválido");
-    }
-
-    await refreshSessions(ctrl.signal);
-  }, [appliedConfig, checkAuthSession, refreshSessions]);
-
-  // Initial sync on appliedConfig change
-  useEffect(() => {
     const t = window.setTimeout(() => {
-      void refreshAll();
+      void refreshHubState(ctrl.signal);
     }, 0);
-    return () => {
-      window.clearTimeout(t);
-      pollAbortRef.current?.abort();
-    };
-  }, [refreshAll]);
-
-  // Periodic polling paused automatically when !authenticated or document.hidden === true
-  useEffect(() => {
-    if (!authenticated || pageHidden) return;
     const timer = window.setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
-      void refreshAll();
-    }, 10000);
-    return () => window.clearInterval(timer);
-  }, [authenticated, pageHidden, refreshAll]);
-
-  // Mission WebSocket using single-use ephemeral ticket (/api/v1/auth/ws-ticket) + exponential backoff
-  useEffect(() => {
-    if (!selectedMissionId || !authenticated) return;
-
-    let cancelled = false;
-    let attempt = 0;
-    let reconnectTimer: number | null = null;
-    let activeSocket: WebSocket | null = null;
-    const ticketAbort = new AbortController();
-
-    const connectWithTicket = async (resetEvents: boolean) => {
-      if (cancelled) return;
-      if (resetEvents) {
-        await Promise.resolve();
-        if (cancelled) return;
-        setEvents([]);
-      }
-      try {
-        const ticketResp = await requestWsTicket(appliedConfig, selectedMissionId, ticketAbort.signal);
-        if (cancelled) return;
-
-        const socket = openMissionWebSocket(
-          appliedConfig,
-          selectedMissionId,
-          ticketResp.ticket,
-          (frame) => {
-            attempt = 0;
-            setEvents((prev) => {
-              if (prev.some((e) => e.event_id === frame.event_id)) return prev;
-              return [...prev, frame];
-            });
-            if (
-              frame.event_type === "ConfirmationRequested" ||
-              frame.event_type === "MissionCompleted" ||
-              frame.event_type === "MissionFailed" ||
-              frame.event_type === "MissionRejected"
-            ) {
-              void refreshAll();
-            }
-          },
-          (wsErr) => {
-            if (!cancelled) setErrorMsg(wsErr);
-          },
-          (closeEvt) => {
-            if (cancelled) return;
-            // Do not reconnect on explicit policy/auth rejection (1008) or clean close (1000)
-            if (closeEvt.code === 1000 || closeEvt.code === 1008) return;
-            const delay = WS_BACKOFF_MS[Math.min(attempt, WS_BACKOFF_MS.length - 1)];
-            attempt += 1;
-            reconnectTimer = window.setTimeout(() => {
-              void connectWithTicket(false);
-            }, delay);
-          }
-        );
-        activeSocket = socket;
-        wsRef.current = socket;
-      } catch (err) {
-        if (cancelled || (err as Error).name === "AbortError") return;
-        const delay = WS_BACKOFF_MS[Math.min(attempt, WS_BACKOFF_MS.length - 1)];
-        attempt += 1;
-        setErrorMsg(err instanceof Error ? err.message : "Error solicitando ticket WebSocket");
-        reconnectTimer = window.setTimeout(() => {
-          void connectWithTicket(false);
-        }, delay);
-      }
-    };
-
-    void connectWithTicket(true);
-
+      void refreshHubState();
+    }, 15000);
     return () => {
-      cancelled = true;
-      ticketAbort.abort();
-      if (reconnectTimer !== null) {
-        window.clearTimeout(reconnectTimer);
-      }
-      if (activeSocket) {
-        activeSocket.close(1000, "component_cleanup");
-      }
-      if (wsRef.current === activeSocket) {
-        wsRef.current = null;
-      }
+      window.clearTimeout(t);
+      window.clearInterval(timer);
+      ctrl.abort();
     };
-  }, [selectedMissionId, appliedConfig, authenticated, refreshAll]);
+  }, [config.apiUrl, config.workspaceId, config.bearerToken, refreshHubState]);
 
-  const dispatchMissionText = useCallback(
-    async (missionText: string, capabilityOverride?: string) => {
-      const clean = missionText.trim();
-      if (!clean) return;
-      setBusy(true);
-      setErrorMsg(null);
-      try {
-        const cap = capabilityOverride !== undefined ? capabilityOverride : targetCapability;
-        const res = await submitMission(appliedConfig, clean, sessionId, cap || undefined);
-        setIntent("");
-        setSelectedMissionId(res.correlation_id);
-        await refreshAll();
-      } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : "Fallo al enviar misión");
-      } finally {
-        setBusy(false);
-      }
-    },
-    [appliedConfig, sessionId, targetCapability, refreshAll]
-  );
-
-  async function handleSubmit(e: React.FormEvent) {
+  const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    await dispatchMissionText(intent);
-  }
-
-  async function handleConfirm(missionId: string, approved: boolean) {
-    setBusy(true);
-    setErrorMsg(null);
+    const user = loginUsername.trim();
+    if (!user || !loginPassword) {
+      setAuthError("Ingresa usuario y contraseña.");
+      return;
+    }
+    setLoginBusy(true);
+    setAuthError(null);
     try {
-      await confirmMission(
-        appliedConfig,
-        missionId,
-        approved,
-        confirmReason || (approved ? "Aprobado por operador" : "Rechazado por operador")
-      );
-      setConfirmReason("");
-      await refreshAll();
+      const res = await loginWithCredentials(configRef.current.apiUrl, user, loginPassword);
+      const nextCfg: JarvisConnectionConfig = {
+        ...configRef.current,
+        bearerToken: res.access_token || "",
+        userId: res.user_id?.trim() || res.username?.trim() || user,
+      };
+      configRef.current = nextCfg;
+      setConfig(nextCfg);
+      setLoginPassword("");
+      setLoginModalOpen(false);
+      setAuthStatus("checking");
+      await refreshHubState(undefined, nextCfg);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Error enviando confirmación ADR-002");
+      setAuthError(err instanceof Error ? err.message : "Credenciales inválidas");
     } finally {
-      setBusy(false);
+      setLoginBusy(false);
     }
-  }
+  };
 
-  function handleSelectSession(nextId: string) {
-    setSessionId(nextId);
-    setSelectedMissionId(null);
-    setEvents([]);
-  }
-
-  function handleNewSession() {
-    const nextId = `web_session_${Date.now().toString(36)}`;
-    setSessionId(nextId);
-    setSessionHistory([]);
-    setSelectedMissionId(null);
-    setEvents([]);
-  }
-
-  async function handleDeleteSession(targetId: string) {
+  const handleLogout = async () => {
+    setLogoutBusy(true);
+    setAlertsOpen(false);
+    setSettingsOpen(false);
+    setWorkspacePopoverOpen(false);
     try {
-      await deleteSession(appliedConfig, targetId);
-      setSessions((prev) => prev.filter((s) => s.session_id !== targetId));
-      if (targetId === sessionId) {
-        setSessionHistory([]);
-      }
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Error eliminando sesión");
+      await logoutSession(configRef.current);
+    } catch {
+      // Limpiar siempre estado local aunque la sesión ya haya expirado en servidor
+    } finally {
+      const clearedCfg: JarvisConnectionConfig = {
+        ...configRef.current,
+        bearerToken: "",
+        userId: "",
+      };
+      configRef.current = clearedCfg;
+      setConfig(clearedCfg);
+      setSessionInfo(null);
+      setConnSnapshot(null);
+      setApprovals([]);
+      setNotifications([]);
+      setSystemStatus(null);
+      setHubSyncError(null);
+      setAuthStatus("unauthenticated");
+      setAuthError("Sesión cerrada. Inicia sesión para continuar.");
+      setLoginModalOpen(true);
+      setLogoutBusy(false);
     }
-  }
+  };
 
-  function switchWorkspace(nextWorkspaceId: string) {
-    const target = nextWorkspaceId.trim();
-    if (!target) return;
-    setDraftConfig((c) => ({ ...c, workspaceId: target }));
-    setAppliedConfig((c) => ({ ...c, workspaceId: target }));
-    setSelectedMissionId(null);
-    setEvents([]);
-    setAdminNotice(`Workspace activo: ${target}`);
-  }
+  const handleWorkspaceChange = (nextWorkspaceId: string) => {
+    const clean = nextWorkspaceId.trim();
+    if (!clean || clean === configRef.current.workspaceId) return;
+    saveActiveWorkspace(clean);
+    setConnSnapshot(null);
+    setApprovals([]);
+    setNotifications([]);
+    setSystemStatus(null);
+    setHubSyncError(null);
+    const nextCfg: JarvisConnectionConfig = {
+      ...configRef.current,
+      workspaceId: clean,
+    };
+    configRef.current = nextCfg;
+    setConfig(nextCfg);
+  };
 
-  async function handleLogin(e: React.FormEvent) {
+  const handleRegisterWorkspace = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!authUsername.trim() || !authPassword) return;
-    setAuthBusy(true);
-    setErrorMsg(null);
-    setAdminNotice(null);
-    try {
-      const res = await loginWithCredentials(appliedConfig.apiUrl, authUsername, authPassword);
-      setAuthPassword("");
-      setAuthenticated(true);
-      if (res.user_id?.trim()) {
-        syncAuthenticatedUserId(res.user_id);
-      }
-      await checkAuthSession();
-      setAdminNotice(`Sesión web HttpOnly iniciada (${res.token_type}).`);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Error de autenticación");
-    } finally {
-      setAuthBusy(false);
+    const clean = newWorkspaceId.trim();
+    if (!clean) {
+      setWorkspaceError("Indica un identificador de workspace.");
+      return;
     }
-  }
-
-  async function handleLogout() {
-    setAuthBusy(true);
-    setErrorMsg(null);
-    setAdminNotice(null);
+    setWorkspaceBusy(true);
+    setWorkspaceError(null);
     try {
-      const res = await logoutSession(appliedConfig);
-      setAdminNotice(`Sesión cerrada (${res.status}).`);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Error al cerrar sesión");
-    } finally {
-      setDraftConfig((c) => ({ ...c, bearerToken: "" }));
-      setAppliedConfig((c) => ({ ...c, bearerToken: "" }));
-      setAuthenticated(false);
-      setAuthSession(null);
-      setWorkspaces([]);
-      setAuthBusy(false);
-    }
-  }
-
-  async function handleFetchWorkspaces() {
-    if (!authenticated) return;
-    setAuthBusy(true);
-    setErrorMsg(null);
-    setAdminNotice(null);
-    try {
-      const list = await fetchWorkspaces(appliedConfig);
-      setWorkspaces(list);
-      setAdminNotice(`Workspaces autorizados: ${list.length}`);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "No autorizado para listar workspaces");
-    } finally {
-      setAuthBusy(false);
-    }
-  }
-
-  async function handleRegisterWorkspace(e: React.FormEvent) {
-    e.preventDefault();
-    const wsId = newWorkspaceId.trim();
-    if (!wsId || !authenticated) return;
-    setAuthBusy(true);
-    setErrorMsg(null);
-    setAdminNotice(null);
-    try {
-      const res = await registerWorkspace(appliedConfig, wsId);
-      setWorkspaces((prev) => (prev.includes(res.workspace_id) ? prev : [...prev, res.workspace_id]));
-      switchWorkspace(res.workspace_id);
+      const res = await registerWorkspace(configRef.current, clean);
+      const createdId = res.workspace_id || clean;
+      setWorkspaces((prev) => (prev.includes(createdId) ? prev : [...prev, createdId]));
       setNewWorkspaceId("");
-      setAdminNotice(`Workspace "${res.workspace_id}" (${res.status}).`);
+      setWorkspacePopoverOpen(false);
+      handleWorkspaceChange(createdId);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "No se pudo registrar el workspace");
+      setWorkspaceError(err instanceof Error ? err.message : "No se pudo registrar el workspace");
     } finally {
-      setAuthBusy(false);
+      setWorkspaceBusy(false);
     }
-  }
+  };
 
-  const isSessionActive = authenticated || appliedConfig.bearerToken.trim().length > 0;
-  const activeMission = missions.find((m) => m.mission_id === selectedMissionId) || null;
-  const awaitingConfirmation =
-    activeMission?.status === "AWAITING_CONFIRMATION" ||
-    (events.some((e) => e.event_type === "ConfirmationRequested") &&
-      !events.some((e) =>
-        ["ConfirmationApproved", "MissionCompleted", "MissionFailed", "MissionRejected"].includes(e.event_type)
-      ));
-
-  const latestCompletedEvent = [...events]
-    .reverse()
-    .find(
-      (e) =>
-        e.event_type === "MissionCompleted" &&
-        typeof e.payload?.text_output === "string" &&
-        e.payload.text_output.trim().length > 0
-    );
-  const latestFailedEvent = [...events]
-    .reverse()
-    .find(
-      (e) =>
-        e.event_type === "MissionFailed" &&
-        typeof e.payload?.message === "string" &&
-        e.payload.message.trim().length > 0
-    );
-
-  const latestAssistantOutput =
-    (typeof latestCompletedEvent?.payload?.text_output === "string"
-      ? latestCompletedEvent.payload.text_output.trim()
-      : "") ||
-    (activeMission?.last_output?.trim() || "") ||
-    (typeof latestFailedEvent?.payload?.message === "string"
-      ? latestFailedEvent.payload.message.trim()
-      : "");
-
-  const latestResponseKey = `${selectedMissionId || "none"}:${latestAssistantOutput.slice(0, 48)}:${latestAssistantOutput.length}`;
-
-  const reactorState: ReactorState = useMemo(() => {
-    if (voiceState === "SPEAKING") return "SPEAKING";
-    if (voiceState === "LISTENING") return "LISTENING";
-    if (awaitingConfirmation) return "AWAITING_CONFIRMATION";
-    if (busy || activeMission?.status === "IN_PROGRESS" || activeMission?.status === "PENDING") {
-      return "RUNNING";
-    }
-    return "IDLE";
-  }, [voiceState, awaitingConfirmation, busy, activeMission?.status]);
-
-  const skillOptions = Array.from(
-    new Set([
-      ...(systemStatus?.skills ?? []).map((s) => `skill:${s}`),
-      ...(systemStatus?.capabilities ?? []).filter((c) => c.startsWith("skill:")),
-    ])
-  ).sort();
-  const mcpOptions = Array.from(
-    new Set([
-      ...(systemStatus?.mcp_tools ?? []).map((t) => `mcp:${t}`),
-      ...(systemStatus?.capabilities ?? []).filter((c) => c.startsWith("mcp:")),
-    ])
-  ).sort();
-  const omnichannelOptions = (systemStatus?.capabilities ?? [])
-    .filter((c) => c.includes("GMAIL") || c.includes("GDRIVE") || c.includes("WHATSAPP"))
-    .sort();
-  const coreOptions = (systemStatus?.capabilities ?? [])
-    .filter(
-      (c) =>
-        !c.startsWith("skill:") &&
-        !c.startsWith("mcp:") &&
-        !c.includes("GMAIL") &&
-        !c.includes("GDRIVE") &&
-        !c.includes("WHATSAPP")
-    )
-    .sort();
-
-  const handleVoiceTranscript = useCallback(
-    (text: string, autoSubmit: boolean) => {
-      if (autoSubmit) {
-        void dispatchMissionText(text);
-      } else {
-        setIntent((prev) => (prev ? `${prev} ${text}` : text));
+  const handleResolveAlertApproval = async (approvalId: string, decision: "approve" | "reject") => {
+    setAlertBusyId(approvalId);
+    try {
+      await resolveHubApproval(config, approvalId, decision);
+      setApprovals((prev) => prev.filter((a) => a.id !== approvalId));
+    } catch (err) {
+      if (!isAuthHttpError(err)) {
+        setHubSyncError(err instanceof Error ? err.message : "Error resolviendo aprobación");
       }
-    },
-    [dispatchMissionText]
-  );
-
-  const handleDoubleClap = useCallback(() => {
-    setThemeMode("hud");
-    setActiveTab("hud");
-  }, []);
-
-  const handleUrlModeDetected = useCallback((mode: "hud" | "mission") => {
-    setThemeMode(mode);
-    if (mode === "hud") {
-      setActiveTab("hud");
+    } finally {
+      setAlertBusyId(null);
     }
-  }, []);
+  };
 
-  function activateThemeMode(mode: ThemeMode) {
-    setThemeMode(mode);
-    if (mode === "hud" && activeTab === "chat") {
-      setActiveTab("hud");
-    } else if (mode === "mission" && activeTab === "hud") {
-      setActiveTab("chat");
+  const handleAckNotification = async (notificationId: string) => {
+    setAlertBusyId(notificationId);
+    try {
+      await ackHubNotification(config, notificationId);
+      setNotifications((prev) => prev.filter((n) => n.id !== notificationId));
+    } catch (err) {
+      if (!isAuthHttpError(err)) {
+        setHubSyncError(err instanceof Error ? err.message : "Error marcando notificación");
+      }
+    } finally {
+      setAlertBusyId(null);
     }
-  }
+  };
 
-  // Mount VoiceClapController only on Chat/HUD OR while microphone listening is explicitly active
-  const shouldMountVoice = activeTab === "chat" || activeTab === "hud" || micActive;
-  const draftDirty =
-    draftConfig.apiUrl !== appliedConfig.apiUrl ||
-    draftConfig.workspaceId !== appliedConfig.workspaceId ||
-    draftConfig.userId !== appliedConfig.userId ||
-    draftConfig.bearerToken !== appliedConfig.bearerToken;
+  const statusIndicator = useMemo<{ dotClass: "ok" | "warn" | "err"; label: string }>(() => {
+    if (!apiReachable) {
+      return {
+        dotClass: "err",
+        label: networkError ? `Sin conexión — ${networkError}` : "Sin conexión con Gateway",
+      };
+    }
+    if (authStatus === "checking") {
+      return { dotClass: "warn", label: "Verificando sesión..." };
+    }
+    if (authStatus === "unauthenticated") {
+      return { dotClass: "warn", label: "Sesión requerida" };
+    }
+    if (hubSyncError) {
+      return { dotClass: "warn", label: `Error de API — ${hubSyncError}` };
+    }
+    if (!connSnapshot) {
+      return { dotClass: "warn", label: "Sincronizando estado..." };
+    }
+    if (connSnapshot.brain.mode === "ollama") {
+      return { dotClass: "ok", label: `En línea — Ollama (${connSnapshot.brain.ollama_model})` };
+    }
+    return {
+      dotClass: "ok",
+      label: connSnapshot.brain.gemini_configured
+        ? "En línea — Gemini / Ollama"
+        : "En línea — Ollama Local",
+    };
+  }, [apiReachable, networkError, authStatus, hubSyncError, connSnapshot]);
+
+  const workspaceOptions = useMemo(() => {
+    const list = [...workspaces];
+    if (config.workspaceId && !list.includes(config.workspaceId)) {
+      list.unshift(config.workspaceId);
+    }
+    return list;
+  }, [workspaces, config.workspaceId]);
+
+  const alertCount = approvals.length + notifications.length;
+  const activeUserLabel = sessionInfo?.username || config.userId || "usuario";
+  const isAuthenticated = authStatus === "authenticated" && Boolean(config.workspaceId);
 
   return (
-    <main className="shell" data-theme={themeMode}>
+    <main className="shell" data-theme={prefs.theme}>
       <div className="shell-inner">
         <header className="topbar">
           <div className="brand">
@@ -622,490 +492,477 @@ export default function JarvisConsolePage() {
               state={reactorState}
               size="compact"
               audioLevel={audioLevel}
-              onClick={() => setActiveTab("hud")}
+              onClick={() => updatePrefs({ theme: prefs.theme === "hud" ? "mission" : "hud" })}
             />
             <div className="brand-titles">
-              <h1>{themeMode === "hud" ? "JARVIS IA // STARK HUD" : "JARVIS IA // Mission Control"}</h1>
-              <span>Consola PWA Unificada · Cookies HttpOnly · Voz &amp; Omnicanal</span>
+              <h1>JARVIS</h1>
+              <span className="row" style={{ gap: "0.45rem" }}>
+                <span className={`hub-dot ${statusIndicator.dotClass}`} />
+                {statusIndicator.label}
+              </span>
             </div>
           </div>
 
-          <div className="row">
-            {micActive && (
+          <nav className="nav-tabs" role="tablist" aria-label="Vistas de JARVIS">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "inicio"}
+              className={`nav-tab ${activeTab === "inicio" ? "active" : ""}`}
+              onClick={() => setActiveTab("inicio")}
+              disabled={!isAuthenticated}
+            >
+              Inicio
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "conexiones"}
+              className={`nav-tab ${activeTab === "conexiones" ? "active" : ""}`}
+              onClick={() => setActiveTab("conexiones")}
+              disabled={!isAuthenticated}
+            >
+              Conexiones
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "memoria"}
+              className={`nav-tab ${activeTab === "memoria" ? "active" : ""}`}
+              onClick={() => setActiveTab("memoria")}
+              disabled={!isAuthenticated}
+            >
+              Memoria &amp; Archivos
+            </button>
+            {prefs.modoTecnico && (
               <button
                 type="button"
-                className="pill err"
-                aria-label="Micrófono activo; pulsar para desactivar escucha"
+                role="tab"
+                aria-selected={activeTab === "diagnostico"}
+                className={`nav-tab ${activeTab === "diagnostico" ? "active" : ""}`}
+                onClick={() => setActiveTab("diagnostico")}
+                disabled={!isAuthenticated}
+              >
+                Diagnóstico
+              </button>
+            )}
+          </nav>
+
+          <div className="row hub-topbar-actions">
+            {isAuthenticated && (
+              <div className="hub-popover-anchor hub-workspace-control">
+                <select
+                  id="hub-workspace-select"
+                  className="hub-workspace-select"
+                  aria-label="Workspace activo"
+                  value={config.workspaceId}
+                  onChange={(e) => handleWorkspaceChange(e.target.value)}
+                >
+                  {workspaceOptions.map((ws) => (
+                    <option key={ws} value={ws}>
+                      WS: {ws}
+                    </option>
+                  ))}
+                </select>
+                {canManageWorkspaces && (
+                  <button
+                    type="button"
+                    className="btn-secondary btn-sm"
+                    aria-label="Registrar nuevo workspace"
+                    aria-expanded={workspacePopoverOpen}
+                    title="Registrar nuevo workspace"
+                    onClick={() => {
+                      setWorkspacePopoverOpen((v) => !v);
+                      setAlertsOpen(false);
+                      setSettingsOpen(false);
+                      setWorkspaceError(null);
+                    }}
+                  >
+                    + WS
+                  </button>
+                )}
+
+                {workspacePopoverOpen && canManageWorkspaces && (
+                  <div className="card hub-popover" role="dialog" aria-label="Registrar workspace">
+                    <div className="mission-meta">
+                      <strong>Registrar Workspace</strong>
+                      <button
+                        type="button"
+                        className="btn-ghost-sm"
+                        onClick={() => setWorkspacePopoverOpen(false)}
+                      >
+                        Cerrar
+                      </button>
+                    </div>
+                    <form className="hub-auth-form" onSubmit={(e) => void handleRegisterWorkspace(e)}>
+                      <div className="field">
+                        <label htmlFor="hub-new-workspace-input">ID del nuevo workspace</label>
+                        <input
+                          id="hub-new-workspace-input"
+                          type="text"
+                          placeholder="ej. equipo_ops"
+                          value={newWorkspaceId}
+                          onChange={(e) => setNewWorkspaceId(e.target.value)}
+                          disabled={workspaceBusy}
+                        />
+                      </div>
+                      {workspaceError && <div className="hub-auth-error">{workspaceError}</div>}
+                      <button type="submit" className="btn-primary btn-sm" disabled={workspaceBusy}>
+                        {workspaceBusy ? "Registrando..." : "Crear y seleccionar"}
+                      </button>
+                    </form>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {isAuthenticated && (
+              <div className="hub-popover-anchor">
+                <button
+                  type="button"
+                  className={alertCount > 0 ? "btn-primary btn-sm" : "btn-secondary btn-sm"}
+                  aria-expanded={alertsOpen}
+                  onClick={() => {
+                    setAlertsOpen((v) => !v);
+                    setSettingsOpen(false);
+                    setWorkspacePopoverOpen(false);
+                  }}
+                >
+                  🔔 Alertas{alertCount > 0 ? ` (${alertCount})` : ""}
+                </button>
+
+                {alertsOpen && (
+                  <div className="card hub-popover" role="dialog" aria-label="Alertas y Aprobaciones">
+                    <div className="mission-meta">
+                      <strong>Alertas y Aprobaciones</strong>
+                      <button type="button" className="btn-ghost-sm" onClick={() => setAlertsOpen(false)}>
+                        Cerrar
+                      </button>
+                    </div>
+                    {alertCount === 0 ? (
+                      <p className="hub-muted-note">No tienes aprobaciones ni alertas pendientes.</p>
+                    ) : (
+                      <div className="hub-alerts-list">
+                        {approvals.map((apr) => (
+                          <div key={apr.id} className="adr002-banner">
+                            <strong>Confirmación pendiente</strong>
+                            <span>{apr.summary_es}</span>
+                            <div className="row">
+                              <button
+                                type="button"
+                                className="btn-approve btn-sm"
+                                disabled={alertBusyId === apr.id}
+                                onClick={() => void handleResolveAlertApproval(apr.id, "approve")}
+                              >
+                                Aprobar
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-reject btn-sm"
+                                disabled={alertBusyId === apr.id}
+                                onClick={() => void handleResolveAlertApproval(apr.id, "reject")}
+                              >
+                                Rechazar
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                        {notifications.map((ntf) => (
+                          <div key={ntf.id} className="event-card">
+                            <div className="mission-meta">
+                              <strong>{ntf.title}</strong>
+                              <button
+                                type="button"
+                                className="btn-ghost-sm"
+                                disabled={alertBusyId === ntf.id}
+                                onClick={() => void handleAckNotification(ntf.id)}
+                              >
+                                Marcar leída
+                              </button>
+                            </div>
+                            <p className="hub-muted-note" style={{ marginTop: "4px" }}>
+                              {ntf.message}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {isAuthenticated && (
+              <button
+                type="button"
+                className={voiceBarOpen ? "btn-primary btn-sm" : "btn-secondary btn-sm"}
                 onClick={() => {
-                  setMicActive(false);
-                  setVoiceState("IDLE");
-                  setVoiceMountKey((k) => k + 1);
+                  setActiveTab("inicio");
+                  setVoiceBarOpen((v) => !v);
                 }}
               >
-                🎙️ MIC ACTIVO (Apagar)
+                🎙️ Voz
               </button>
             )}
 
-            <div className="mode-switch" role="group" aria-label="Modo de Consola">
+            <div className="hub-popover-anchor">
               <button
                 type="button"
-                aria-pressed={themeMode === "mission"}
-                className={themeMode === "mission" ? "active" : ""}
-                onClick={() => activateThemeMode("mission")}
+                className="btn-secondary btn-sm"
+                aria-expanded={settingsOpen}
+                onClick={() => {
+                  setSettingsOpen((v) => !v);
+                  setAlertsOpen(false);
+                  setWorkspacePopoverOpen(false);
+                }}
               >
-                Mission Control
+                ⚙️ Ajustes
               </button>
-              <button
-                type="button"
-                aria-pressed={themeMode === "hud"}
-                className={themeMode === "hud" ? "active" : ""}
-                onClick={() => activateThemeMode("hud")}
-              >
-                Stark HUD
-              </button>
+
+              {settingsOpen && (
+                <div className="card hub-popover" role="dialog" aria-label="Ajustes de interfaz">
+                  <div className="mission-meta">
+                    <strong>Ajustes rápidos</strong>
+                    <button type="button" className="btn-ghost-sm" onClick={() => setSettingsOpen(false)}>
+                      Cerrar
+                    </button>
+                  </div>
+
+                  <div className="field">
+                    <label htmlFor="hub-theme-select">Estilo visual</label>
+                    <select
+                      id="hub-theme-select"
+                      value={prefs.theme}
+                      onChange={(e) =>
+                        updatePrefs({ theme: e.target.value === "hud" ? "hud" : "mission" })
+                      }
+                    >
+                      <option value="mission">Limpio (Estándar)</option>
+                      <option value="hud">Stark HUD</option>
+                    </select>
+                  </div>
+
+                  <div className="field">
+                    <label htmlFor="hub-voice-mode-select">Modo de voz por defecto</label>
+                    <select
+                      id="hub-voice-mode-select"
+                      value={prefs.voiceMode}
+                      onChange={(e) =>
+                        updatePrefs({
+                          voiceMode: e.target.value === "offline_pc" ? "offline_pc" : "browser",
+                        })
+                      }
+                    >
+                      <option value="browser">Voz Rápida (Navegador)</option>
+                      <option value="offline_pc">Voz Offline PC (Privada)</option>
+                    </select>
+                  </div>
+
+                  <label className="row" style={{ gap: "0.5rem" }}>
+                    <input
+                      type="checkbox"
+                      checked={prefs.modoTecnico}
+                      onChange={(e) => {
+                        const enabled = e.target.checked;
+                        updatePrefs({ modoTecnico: enabled });
+                        if (!enabled && activeTab === "diagnostico") {
+                          setActiveTab("inicio");
+                        }
+                      }}
+                    />
+                    <span>Modo Técnico / Diagnóstico</span>
+                  </label>
+                </div>
+              )}
             </div>
 
-            <span className={badgeClass(readiness?.status ?? "error")}>
-              Gateway: {readiness?.status?.toUpperCase() ?? "OFFLINE"}
-            </span>
-            <span className={isSessionActive ? "pill ok" : "pill warn"}>
-              {authSession?.username ? `Sesión: ${authSession.username}` : isSessionActive ? "Sesión Activa" : "Sin Sesión"}
-            </span>
-            {systemStatus?.llm?.providers?.map((p) => (
-              <span key={`${p.role}-${p.name}`} className="pill ok">
-                {p.role}: {p.name} ({p.model || "default"})
-              </span>
-            ))}
-            <button
-              type="button"
-              className="btn-secondary btn-sm"
-              aria-expanded={configOpen}
-              onClick={() => setConfigOpen((v) => !v)}
-            >
-              {configOpen ? "Ocultar Conexión" : "Conexión"}
-            </button>
-            <button type="button" className="btn-secondary btn-sm" onClick={() => void refreshAll()}>
-              Sincronizar
-            </button>
+            {isAuthenticated ? (
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                disabled={logoutBusy}
+                title={`Cerrar sesión de ${activeUserLabel}`}
+                onClick={() => void handleLogout()}
+              >
+                {logoutBusy ? "Saliendo..." : `Salir (${activeUserLabel})`}
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn-primary btn-sm"
+                onClick={() => setLoginModalOpen(true)}
+              >
+                Iniciar sesión
+              </button>
+            )}
           </div>
         </header>
 
-        {configOpen && (
-          <section className="config-bar" aria-label="Configuración de conexión">
-            <div className="field">
-              <label htmlFor="api-url">API Gateway URL</label>
-              <input
-                id="api-url"
-                value={draftConfig.apiUrl}
-                onChange={(e) => setDraftConfig((c) => ({ ...c, apiUrl: e.target.value }))}
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="workspace-id">X-Workspace-ID</label>
-              <input
-                id="workspace-id"
-                value={draftConfig.workspaceId}
-                onChange={(e) => setDraftConfig((c) => ({ ...c, workspaceId: e.target.value }))}
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="user-id">X-User-ID</label>
-              <input
-                id="user-id"
-                value={draftConfig.userId ?? ""}
-                onChange={(e) => setDraftConfig((c) => ({ ...c, userId: e.target.value }))}
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="session-id">Session ID (Multi-Turno)</label>
-              <input
-                id="session-id"
-                value={sessionId}
-                onChange={(e) => setSessionId(e.target.value)}
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="bearer-token">Bearer Token (Opcional si usas Cookie HttpOnly)</label>
-              <input
-                id="bearer-token"
-                type="password"
-                placeholder="Solo override manual"
-                value={draftConfig.bearerToken}
-                onChange={(e) => setDraftConfig((c) => ({ ...c, bearerToken: e.target.value }))}
-              />
-            </div>
-            <div className="field" style={{ justifyContent: "flex-end" }}>
+        {isAuthenticated && hubSyncError && (
+          <div className="hub-status-banner" role="alert">
+            <span>Error sincronizando con el Gateway: {hubSyncError}</span>
+            <button type="button" className="btn-secondary btn-sm" onClick={() => void refreshHubState()}>
+              Reintentar
+            </button>
+          </div>
+        )}
+
+        {!apiReachable && networkError && (
+          <section className="card hub-gate-card" role="alert">
+            <h2>No se puede conectar con JARVIS Gateway</h2>
+            <p className="hub-muted-note">
+              Endpoint: <code>{config.apiUrl}</code> — {networkError}
+            </p>
+            <button type="button" className="btn-primary btn-sm" onClick={() => void refreshHubState()}>
+              Reintentar conexión
+            </button>
+          </section>
+        )}
+
+        {apiReachable && authStatus === "checking" && (
+          <section className="card hub-gate-card">
+            <h2>Verificando sesión...</h2>
+            <p className="hub-muted-note">Consultando estado de autenticación en el Gateway.</p>
+          </section>
+        )}
+
+        {apiReachable && authStatus === "unauthenticated" && !loginModalOpen && (
+          <section className="card hub-gate-card">
+            <h2>Sesión requerida</h2>
+            <p className="hub-muted-note">
+              {authError || "Inicia sesión para acceder a conversaciones, conexiones y memoria de JARVIS."}
+            </p>
+            <button type="button" className="btn-primary btn-sm" onClick={() => setLoginModalOpen(true)}>
+              Abrir inicio de sesión
+            </button>
+          </section>
+        )}
+
+        {isAuthenticated && activeTab === "inicio" && (
+          <StartHubView
+            key={`inicio-${config.workspaceId}`}
+            config={config}
+            voiceMode={prefs.voiceMode}
+            voiceBarOpen={voiceBarOpen}
+            onVoiceModeChange={(voiceMode) => updatePrefs({ voiceMode })}
+            onReactorStateChange={setReactorState}
+            onAudioLevelChange={setAudioLevel}
+            onDoubleClap={() => {
+              updatePrefs({ theme: "hud" });
+              setVoiceBarOpen(true);
+            }}
+            onApprovalsChanged={() => void refreshHubState()}
+          />
+        )}
+
+        {isAuthenticated && activeTab === "conexiones" && (
+          <ConnectionsHubView
+            key={`conexiones-${config.workspaceId}`}
+            config={config}
+            onRefreshGlobalStatus={() => void refreshHubState()}
+          />
+        )}
+
+        {isAuthenticated && activeTab === "memoria" && (
+          <MemoryFilesView key={`memoria-${config.workspaceId}`} config={config} />
+        )}
+
+        {isAuthenticated && activeTab === "diagnostico" && prefs.modoTecnico && (
+          <div className="explorer-stack" key={`diagnostico-${config.workspaceId}`}>
+            <div className="subtab-strip">
               <button
                 type="button"
-                className={draftDirty ? "btn-primary btn-sm" : "btn-secondary btn-sm"}
-                onClick={applyDraftNow}
+                className={`subtab-btn ${techSubTab === "cockpit" ? "active" : ""}`}
+                onClick={() => setTechSubTab("cockpit")}
               >
-                {draftDirty ? "Aplicar Conexión" : "Conectado"}
+                Cockpit Cognitivo
+              </button>
+              <button
+                type="button"
+                className={`subtab-btn ${techSubTab === "sre" ? "active" : ""}`}
+                onClick={() => setTechSubTab("sre")}
+              >
+                Conocimiento &amp; SRE
               </button>
             </div>
-          </section>
-        )}
-
-        <nav className="nav-tabs" role="tablist" aria-label="Navegación principal">
-          <button
-            type="button"
-            role="tab"
-            id="tab-cockpit"
-            aria-selected={activeTab === "cockpit"}
-            className={`nav-tab ${activeTab === "cockpit" ? "active" : ""}`}
-            onClick={() => setActiveTab("cockpit")}
-          >
-            Cockpit Cognitivo
-          </button>
-          <button
-            type="button"
-            role="tab"
-            id="tab-chat"
-            aria-selected={activeTab === "chat"}
-            className={`nav-tab ${activeTab === "chat" ? "active" : ""}`}
-            onClick={() => setActiveTab("chat")}
-          >
-            Chat &amp; Misiones
-          </button>
-          <button
-            type="button"
-            role="tab"
-            id="tab-hud"
-            aria-selected={activeTab === "hud"}
-            className={`nav-tab ${activeTab === "hud" ? "active" : ""}`}
-            onClick={() => {
-              setThemeMode("hud");
-              setActiveTab("hud");
-            }}
-          >
-            Stark HUD
-          </button>
-          <button
-            type="button"
-            role="tab"
-            id="tab-omnichannel"
-            aria-selected={activeTab === "omnichannel"}
-            className={`nav-tab ${activeTab === "omnichannel" ? "active" : ""}`}
-            onClick={() => setActiveTab("omnichannel")}
-          >
-            Centro Omnicanal ({systemStatus?.omnichannel?.pending_count ?? 0})
-          </button>
-          <button
-            type="button"
-            role="tab"
-            id="tab-explorer"
-            aria-selected={activeTab === "explorer"}
-            className={`nav-tab ${activeTab === "explorer" ? "active" : ""}`}
-            onClick={() => setActiveTab("explorer")}
-          >
-            Memoria, Skills &amp; SRE
-          </button>
-          <button
-            type="button"
-            role="tab"
-            id="tab-auth"
-            aria-selected={activeTab === "auth"}
-            className={`nav-tab ${activeTab === "auth" ? "active" : ""}`}
-            onClick={() => setActiveTab("auth")}
-          >
-            Auth &amp; Workspaces
-          </button>
-        </nav>
-
-        {errorMsg && (
-          <div className="adr002-banner" role="alert">
-            <strong>Aviso operacional:</strong> {errorMsg}
-          </div>
-        )}
-
-        {shouldMountVoice && (
-          <div style={{ display: activeTab === "chat" || activeTab === "hud" ? "block" : "none" }}>
-            <VoiceClapController
-              key={voiceMountKey}
-              latestAssistantText={latestAssistantOutput}
-              latestResponseKey={latestResponseKey}
-              onTranscript={handleVoiceTranscript}
-              onDoubleClap={handleDoubleClap}
-              onUrlModeDetected={handleUrlModeDetected}
-              onVoiceStateChange={setVoiceState}
-              onAudioLevel={setAudioLevel}
-              onMicActiveChange={setMicActive}
-              compact={activeTab === "chat"}
-            />
-          </div>
-        )}
-
-        {activeTab === "cockpit" && <CockpitWorkspaceView config={appliedConfig} />}
-
-        {activeTab === "chat" && (
-          <ChatThreadView
-            workspaceId={appliedConfig.workspaceId}
-            sessionId={sessionId}
-            onSelectSession={handleSelectSession}
-            onNewSession={handleNewSession}
-            onDeleteSession={handleDeleteSession}
-            sessions={sessions}
-            sessionHistory={sessionHistory}
-            sessionsBusy={sessionsBusy}
-            missions={missions}
-            selectedMissionId={selectedMissionId}
-            onSelectMission={setSelectedMissionId}
-            activeMission={activeMission}
-            events={events}
-            awaitingConfirmation={awaitingConfirmation}
-            confirmReason={confirmReason}
-            onConfirmReasonChange={setConfirmReason}
-            onConfirmMission={handleConfirm}
-            latestAssistantOutput={latestAssistantOutput}
-            intent={intent}
-            onIntentChange={setIntent}
-            targetCapability={targetCapability}
-            onTargetCapabilityChange={setTargetCapability}
-            skillOptions={skillOptions}
-            mcpOptions={mcpOptions}
-            omnichannelOptions={omnichannelOptions}
-            coreOptions={coreOptions}
-            busy={busy}
-            onSubmitMission={handleSubmit}
-          />
-        )}
-
-        {activeTab === "hud" && (
-          <div className="hud-stage">
-            <section className="card hud-hero-card" aria-label="Stark HUD Arc Reactor">
-              <div className="mission-meta" style={{ width: "100%" }}>
-                <h2>Núcleo Holográfico // {appliedConfig.workspaceId}</h2>
-                <span className="pill ok">60 FPS TELEMETRY</span>
-              </div>
-
-              <StarkArcReactor state={reactorState} size="hero" audioLevel={audioLevel} />
-
-              <form onSubmit={(e) => void handleSubmit(e)} className="field" style={{ width: "100%" }}>
-                <label htmlFor="hud-command-input">Comando Directo al HUD</label>
-                <div className="row">
-                  <input
-                    id="hud-command-input"
-                    placeholder="Dicta o escribe una orden para JARVIS..."
-                    value={intent}
-                    onChange={(e) => setIntent(e.target.value)}
-                    style={{ flex: 1, minWidth: "220px" }}
-                  />
-                  <button type="submit" className="btn-primary" disabled={busy || !intent.trim()}>
-                    {busy ? "Procesando..." : "Despachar"}
-                  </button>
-                </div>
-              </form>
-
-              {selectedMissionId && awaitingConfirmation && (
-                <div className="adr002-banner" style={{ width: "100%", textAlign: "left" }}>
-                  <strong>ADR-002 // Confirmación Requerida</strong>
-                  <span>{activeMission?.pending_action?.reason || "Acción sensible pendiente."}</span>
-                  <div className="row">
-                    <button
-                      type="button"
-                      className="btn-approve"
-                      disabled={busy}
-                      onClick={() => void handleConfirm(selectedMissionId, true)}
-                    >
-                      Aprobar
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-reject"
-                      disabled={busy}
-                      onClick={() => void handleConfirm(selectedMissionId, false)}
-                    >
-                      Rechazar
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {latestAssistantOutput && (
-                <div
-                  className="event-card jarvis-response-card"
-                  role="region"
-                  aria-label="Respuesta de JARVIS"
-                  style={{ width: "100%", textAlign: "left" }}
-                >
-                  <div className="mission-meta">
-                    <strong>Respuesta de JARVIS</strong>
-                    {activeMission?.status && (
-                      <span className={badgeClass(activeMission.status)}>{activeMission.status}</span>
-                    )}
-                  </div>
-                  <div style={{ whiteSpace: "pre-wrap", lineHeight: 1.55, marginTop: "0.45rem" }}>
-                    {latestAssistantOutput}
-                  </div>
-                </div>
-              )}
-            </section>
-
-            <section className="card hud-telemetry-panel" aria-label="Telemetría HUD en Vivo">
-              <h2>Telemetría de Sistemas</h2>
-              <div className="telemetry-grid">
-                <div className="metric-box">
-                  <div className="label">Core Engine</div>
-                  <div className="value">{systemStatus?.core_state ?? "OFFLINE"}</div>
-                </div>
-                <div className="metric-box">
-                  <div className="label">Tokens Workspace</div>
-                  <div className="value">{systemStatus?.llm?.workspace_usage?.total_tokens ?? 0}</div>
-                </div>
-                <div className="metric-box">
-                  <div className="label">Skills Activas</div>
-                  <div className="value">{systemStatus?.skills?.length ?? 0}</div>
-                </div>
-                <div className="metric-box">
-                  <div className="label">Copiloto Pendientes</div>
-                  <div className="value">{systemStatus?.omnichannel?.pending_count ?? 0}</div>
-                </div>
-              </div>
-
-              <h2>Últimas Misiones</h2>
-              <div className="mission-list">
-                {missions.slice(0, 8).map((m) => (
-                  <button
-                    key={m.mission_id}
-                    type="button"
-                    className={`mission-item ${selectedMissionId === m.mission_id ? "active" : ""}`}
-                    onClick={() => setSelectedMissionId(m.mission_id)}
-                  >
-                    <div className="mission-meta">
-                      <span className="mono">{m.mission_id.slice(0, 16)}</span>
-                      <span className={badgeClass(m.status)}>{m.status}</span>
-                    </div>
-                    <div>{m.intent || "(sin intención)"}</div>
-                  </button>
-                ))}
-              </div>
-            </section>
-          </div>
-        )}
-
-        {activeTab === "omnichannel" && (
-          <OmnichannelCenter
-            config={appliedConfig}
-            onDispatchCapabilityMission={async (cap, promptText) => {
-              setTargetCapability(cap);
-              setActiveTab("chat");
-              await dispatchMissionText(promptText, cap);
-            }}
-            onRefreshSystemStatus={refreshAll}
-          />
-        )}
-
-        {activeTab === "explorer" && (
-          <KnowledgeSreExplorer
-            config={appliedConfig}
-            systemStatus={systemStatus}
-            onUseCapabilityInChat={(capVal, suggestedPrompt) => {
-              setTargetCapability(capVal);
-              if (suggestedPrompt) {
-                setIntent(suggestedPrompt);
-              }
-              setActiveTab("chat");
-            }}
-          />
-        )}
-
-        {activeTab === "auth" && (
-          <section className="card" aria-label="Administración de autenticación y workspaces">
-            <div className="mission-meta">
-              <h2>Operador Auth &amp; Workspaces</h2>
-              <div className="row">
-                <span className={isSessionActive ? "pill ok" : "pill warn"}>
-                  {isSessionActive
-                    ? `Sesión HttpOnly Activa (${authSession?.role || "OPERATOR"})`
-                    : "Sin Sesión Activa"}
-                </span>
-                {adminNotice && <span className="mono">{adminNotice}</span>}
-              </div>
-            </div>
-
-            <div className="config-bar">
-              <form onSubmit={(e) => void handleLogin(e)} className="field">
-                <label htmlFor="auth-username">Autenticación Operador (Cookie HttpOnly + CSRF)</label>
-                <div className="row">
-                  <input
-                    id="auth-username"
-                    placeholder="Usuario"
-                    value={authUsername}
-                    onChange={(e) => setAuthUsername(e.target.value)}
-                  />
-                  <input
-                    id="auth-password"
-                    type="password"
-                    placeholder="Contraseña"
-                    value={authPassword}
-                    onChange={(e) => setAuthPassword(e.target.value)}
-                  />
-                  <button
-                    type="submit"
-                    className="btn-primary"
-                    disabled={authBusy || !authUsername.trim() || !authPassword}
-                  >
-                    {authBusy ? "Procesando..." : "Iniciar sesión"}
-                  </button>
-                  {isSessionActive && (
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      disabled={authBusy}
-                      onClick={() => void handleLogout()}
-                    >
-                      Cerrar sesión
-                    </button>
-                  )}
-                </div>
-              </form>
-
-              <form onSubmit={(e) => void handleRegisterWorkspace(e)} className="field">
-                <label htmlFor="new-workspace-id">Administración Workspaces (Admin)</label>
-                <div className="row">
-                  <input
-                    id="new-workspace-id"
-                    placeholder="nuevo_workspace_id"
-                    value={newWorkspaceId}
-                    onChange={(e) => setNewWorkspaceId(e.target.value)}
-                  />
-                  <button
-                    type="submit"
-                    className="btn-primary"
-                    disabled={authBusy || !isSessionActive || !newWorkspaceId.trim()}
-                  >
-                    Registrar Workspace
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    disabled={authBusy || !isSessionActive}
-                    onClick={() => void handleFetchWorkspaces()}
-                  >
-                    Listar Workspaces
-                  </button>
-                </div>
-              </form>
-            </div>
-
-            {workspaces.length > 0 && (
-              <div className="row" aria-label="Workspaces autorizados">
-                <span className="mono">Workspaces:</span>
-                {workspaces.map((ws) => (
-                  <button
-                    key={ws}
-                    type="button"
-                    className={ws === appliedConfig.workspaceId ? "btn-primary" : "btn-secondary"}
-                    onClick={() => switchWorkspace(ws)}
-                  >
-                    {ws}
-                  </button>
-                ))}
-              </div>
+            {techSubTab === "cockpit" ? (
+              <CockpitWorkspaceView config={config} />
+            ) : (
+              <KnowledgeSreExplorer
+                config={config}
+                systemStatus={systemStatus}
+                onUseCapabilityInChat={() => setActiveTab("inicio")}
+              />
             )}
-          </section>
+          </div>
         )}
       </div>
+
+      {authStatus === "unauthenticated" && loginModalOpen && (
+        <div className="hub-auth-backdrop" role="dialog" aria-modal="true" aria-label="Iniciar sesión en JARVIS">
+          <div className="card hub-auth-modal">
+            <div className="hub-auth-header">
+              <StarkArcReactor state="IDLE" size="compact" audioLevel={0} />
+              <div>
+                <h2>Iniciar sesión en JARVIS</h2>
+                <p className="hub-muted-note">
+                  Gateway: <code>{config.apiUrl}</code>
+                </p>
+              </div>
+            </div>
+
+            {authError && (
+              <div className="hub-auth-error" role="alert">
+                {authError}
+              </div>
+            )}
+
+            <form className="hub-auth-form" onSubmit={(e) => void handleLoginSubmit(e)}>
+              <div className="field">
+                <label htmlFor="jarvis-login-username">Usuario</label>
+                <input
+                  id="jarvis-login-username"
+                  type="text"
+                  autoComplete="username"
+                  required
+                  value={loginUsername}
+                  onChange={(e) => setLoginUsername(e.target.value)}
+                  disabled={loginBusy}
+                  placeholder="admin"
+                />
+              </div>
+
+              <div className="field">
+                <label htmlFor="jarvis-login-password">Contraseña</label>
+                <input
+                  id="jarvis-login-password"
+                  type="password"
+                  autoComplete="current-password"
+                  required
+                  value={loginPassword}
+                  onChange={(e) => setLoginPassword(e.target.value)}
+                  disabled={loginBusy}
+                  placeholder="••••••••••••"
+                />
+              </div>
+
+              <div className="row" style={{ justifyContent: "space-between", gap: "8px" }}>
+                <button
+                  type="button"
+                  className="btn-ghost-sm"
+                  onClick={() => void refreshHubState()}
+                  disabled={loginBusy}
+                >
+                  Reintentar sesión
+                </button>
+                <button type="submit" className="btn-primary" disabled={loginBusy}>
+                  {loginBusy ? "Autenticando..." : "Iniciar sesión"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </main>
   );
 }

@@ -188,11 +188,14 @@ export interface LoginResponse {
   token_type: string;
   csrf_token?: string;
   user_id?: string;
+  username?: string;
+  personal_local_mode?: boolean;
 }
 
 export interface AuthSessionResponse {
   authenticated: boolean;
   auth_enabled: boolean;
+  personal_local_mode?: boolean;
   user_id?: string;
   username?: string;
   role?: string;
@@ -366,11 +369,63 @@ export function getUrlOriginSafe(raw: string | null | undefined): string | null 
   }
 }
 
-async function readJsonOrThrow<T>(resp: Response): Promise<T> {
+export class JarvisApiError extends Error {
+  readonly status: number;
+  readonly url: string;
+
+  constructor(message: string, status: number, url = "") {
+    super(message);
+    this.name = "JarvisApiError";
+    this.status = status;
+    this.url = url;
+  }
+}
+
+export function isAuthHttpError(err: unknown): err is JarvisApiError {
+  return err instanceof JarvisApiError && (err.status === 401 || err.status === 403);
+}
+
+export interface AuthErrorEvent {
+  status: number;
+  detail: string;
+  url: string;
+}
+
+type AuthErrorListener = (event: AuthErrorEvent) => void;
+const _authErrorListeners = new Set<AuthErrorListener>();
+
+export function subscribeAuthError(listener: AuthErrorListener): () => void {
+  _authErrorListeners.add(listener);
+  return () => {
+    _authErrorListeners.delete(listener);
+  };
+}
+
+function notifyAuthError(status: number, detail: string, url: string): void {
+  if (status === 401) {
+    setCsrfToken("");
+  }
+  for (const listener of _authErrorListeners) {
+    try {
+      listener({ status, detail, url });
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
+async function readJsonOrThrow<T>(
+  resp: Response,
+  options: { notifyAuth?: boolean } = {}
+): Promise<T> {
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     const detail = (data as { detail?: unknown; message?: unknown }).detail ?? (data as { message?: unknown }).message;
-    throw new Error(typeof detail === "string" ? detail : `HTTP ${resp.status}`);
+    const message = typeof detail === "string" && detail.trim() ? detail : `HTTP ${resp.status}`;
+    if (options.notifyAuth !== false && (resp.status === 401 || resp.status === 403)) {
+      notifyAuthError(resp.status, message, resp.url || "");
+    }
+    throw new JarvisApiError(message, resp.status, resp.url || "");
   }
   return data as T;
 }
@@ -455,11 +510,11 @@ export async function fetchAuthSession(
     credentials: "include",
     signal,
   });
-  if (resp.status === 401) {
+  if (resp.status === 401 || resp.status === 403) {
     setCsrfToken("");
     return { authenticated: false, auth_enabled: true };
   }
-  const body = await readJsonOrThrow<AuthSessionResponse>(resp);
+  const body = await readJsonOrThrow<AuthSessionResponse>(resp, { notifyAuth: false });
   if (body.csrf_token) {
     setCsrfToken(body.csrf_token);
   }
@@ -563,7 +618,7 @@ export async function loginWithCredentials(
     credentials: "include",
     body: JSON.stringify({ username: username.trim(), password }),
   });
-  const data = await readJsonOrThrow<LoginResponse>(resp);
+  const data = await readJsonOrThrow<LoginResponse>(resp, { notifyAuth: false });
   if (data.csrf_token) {
     setCsrfToken(data.csrf_token);
   }
@@ -576,14 +631,23 @@ export async function logoutSession(cfg: JarvisConnectionConfig): Promise<Logout
     { method: "POST" },
     cfg
   );
-  const res = await readJsonOrThrow<LogoutResponse>(resp);
+  const res = await readJsonOrThrow<LogoutResponse>(resp, { notifyAuth: false });
   setCsrfToken("");
   return res;
 }
 
-export async function fetchWorkspaces(cfg: JarvisConnectionConfig): Promise<string[]> {
-  const resp = await apiFetch(`${normalizeBaseUrl(cfg.apiUrl)}/api/v1/workspaces`, { cache: "no-store" }, cfg);
-  const body = await readJsonOrThrow<{ workspaces?: string[] }>(resp);
+export async function fetchWorkspaces(
+  cfg: JarvisConnectionConfig,
+  signal?: AbortSignal
+): Promise<string[]> {
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/workspaces`,
+    { cache: "no-store", signal },
+    cfg
+  );
+  const body = await readJsonOrThrow<{ workspaces?: string[] }>(resp, {
+    notifyAuth: resp.status === 401,
+  });
   return body.workspaces ?? [];
 }
 
@@ -1385,4 +1449,590 @@ export async function triggerVoiceBargeIn(
     cfg
   );
   return readJsonOrThrow<VoiceBargeInResponse>(resp);
+}
+
+/* ============================================================================
+ * Fase 5 — Start Hub Unificado (/api/v1/hub/*) y Preferencias Locales
+ * ============================================================================ */
+
+export function resolveDefaultApiUrl(): string {
+  const envUrl = (process.env.NEXT_PUBLIC_JARVIS_API_URL || "").trim();
+  if (typeof window !== "undefined" && window.location?.hostname) {
+    const host = window.location.hostname;
+    if (host === "localhost" || host === "127.0.0.1") {
+      return `http://${host}:8000`;
+    }
+    if (envUrl) return normalizeBaseUrl(envUrl);
+    return `http://${host}:8000`;
+  }
+  return normalizeBaseUrl(envUrl || "http://127.0.0.1:8000");
+}
+
+export interface HubUserPreferences {
+  theme: "mission" | "hud";
+  voiceMode: "browser" | "offline_pc";
+  autoSpeak: boolean;
+  modoTecnico: boolean;
+}
+
+const HUB_PREFS_STORAGE_KEY = "jarvis_start_hub_prefs_v1";
+const HUB_WORKSPACE_STORAGE_KEY = "jarvis_active_workspace_v1";
+
+export function loadActiveWorkspace(): string {
+  if (typeof window === "undefined" || !window.localStorage) {
+    return "";
+  }
+  try {
+    return (window.localStorage.getItem(HUB_WORKSPACE_STORAGE_KEY) || "").trim();
+  } catch {
+    return "";
+  }
+}
+
+export function saveActiveWorkspace(workspaceId: string): void {
+  if (typeof window === "undefined" || !window.localStorage) return;
+  try {
+    const clean = workspaceId.trim();
+    if (clean) {
+      window.localStorage.setItem(HUB_WORKSPACE_STORAGE_KEY, clean);
+    } else {
+      window.localStorage.removeItem(HUB_WORKSPACE_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function loadHubPreferences(): HubUserPreferences {
+  const fallback: HubUserPreferences = {
+    theme: "mission",
+    voiceMode: "browser",
+    autoSpeak: false,
+    modoTecnico: false,
+  };
+  if (typeof window === "undefined" || !window.localStorage) {
+    return fallback;
+  }
+  try {
+    const raw = window.localStorage.getItem(HUB_PREFS_STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<HubUserPreferences>;
+    return {
+      theme: parsed.theme === "hud" ? "hud" : "mission",
+      voiceMode: parsed.voiceMode === "offline_pc" ? "offline_pc" : "browser",
+      autoSpeak: Boolean(parsed.autoSpeak),
+      modoTecnico: Boolean(parsed.modoTecnico),
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export function saveHubPreferences(prefs: HubUserPreferences): void {
+  if (typeof window === "undefined" || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(HUB_PREFS_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // ignore quota/private-mode storage errors
+  }
+}
+
+export interface HubImageAttachment {
+  mime_type: string;
+  data_base64: string;
+}
+
+export interface HubStreamEvent {
+  event: "status" | "tool_start" | "tool_result" | "approval_required" | "token" | "done" | "error";
+  data: Record<string, unknown>;
+}
+
+export interface HubSessionItem {
+  session_id: string;
+  title: string;
+  turn_count: number;
+  updated_at: number;
+  preview: string;
+}
+
+export interface HubSessionDetailResponse {
+  workspace_id: string;
+  session_id: string;
+  title: string;
+  messages: Array<{ role: string; content: string; timestamp?: number }>;
+}
+
+export interface HubApprovalItem {
+  id: string;
+  workspace_id: string;
+  session_id: string;
+  source: string;
+  tool_name: string;
+  summary_es: string;
+  args_preview: string;
+  risk_level: string;
+  status: string;
+  created_at: number;
+  resolved_at?: number | null;
+  resolution_note?: string | null;
+  execution_output?: string | null;
+}
+
+export interface HubApprovalResolveResponse {
+  approval: HubApprovalItem;
+  executed: boolean;
+  execution_success?: boolean | null;
+  execution_output?: string | null;
+  error?: string | null;
+}
+
+export interface HubConnectionsSnapshot {
+  workspace_id: string;
+  brain: {
+    mode: "router" | "ollama" | string;
+    gemini_configured: boolean;
+    gemini_key_masked: string;
+    gemini_model: string;
+    ollama_model: string;
+    ollama_models_suggested: string[];
+  };
+  folders: {
+    allowed_folders: string[];
+  };
+  desktop: {
+    apps_ready: boolean;
+    chrome_ready: boolean;
+    chrome_cdp_url: string;
+    tools_count: number;
+  };
+  whatsapp: {
+    bridge_url: string;
+    connected: boolean;
+    bridge_status: string;
+    copilot_default: boolean;
+    pending_count: number;
+    owner_phone: string;
+  };
+  google: {
+    connected: boolean;
+    connected_email: string;
+    has_client_credentials: boolean;
+    redirect_uri: string;
+  };
+  obsidian: {
+    vault_path: string;
+    exists: boolean;
+  };
+  voice_proactivity: {
+    stt_provider: string;
+    stt_ready: boolean;
+    tts_provider: string;
+    tts_ready: boolean;
+    proactive_running: boolean;
+    proactive_enabled: boolean;
+  };
+}
+
+export interface HubConnectionsUpdateInput {
+  brain_mode?: "router" | "ollama";
+  gemini_api_key?: string;
+  ollama_model?: string;
+  allowed_folders?: string[];
+  obsidian_vault_path?: string;
+  proactive_enabled?: boolean;
+  whatsapp_copilot?: boolean;
+}
+
+export interface HubWhatsAppQrResponse {
+  workspace_id: string;
+  bridge_url: string;
+  status: string;
+  bridge_status: string;
+  connected: boolean;
+  qr_data_url?: string | null;
+  user?: { id?: string; name?: string } | null;
+  last_error?: string | null;
+}
+
+export interface HubUploadResponse {
+  kind: "image" | "document";
+  filename: string;
+  mime_type?: string;
+  image_base64?: string;
+  size_bytes?: number;
+  document_id?: string;
+  doc_format?: string;
+  chunk_count?: number;
+  summary?: string;
+}
+
+export interface HubVoiceTurnResponse {
+  session_id: string;
+  workspace_id: string;
+  transcript: string;
+  reply: string;
+  tool_events: Array<Record<string, unknown>>;
+  audio_wav_base64: string;
+  tts_engine: string;
+}
+
+export interface HubNotificationItem {
+  id: string;
+  workspace_id: string;
+  category: string;
+  title: string;
+  message: string;
+  source: string;
+  created_at: number;
+  acknowledged: boolean;
+  acked_at?: number | null;
+}
+
+export interface HubDocumentItem {
+  document_id: string;
+  filename: string;
+  doc_format: string;
+  chunk_count: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface HubMemoryItem {
+  id: string;
+  content: string;
+  tags: string[];
+  created_at: number;
+}
+
+export async function streamHubChat(
+  cfg: JarvisConnectionConfig,
+  payload: {
+    message: string;
+    session_id: string;
+    images?: HubImageAttachment[];
+    use_rag?: boolean;
+    max_steps?: number;
+  },
+  onEvent: (ev: HubStreamEvent) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/hub/chat/stream`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal,
+    },
+    cfg,
+    { Accept: "text/event-stream" }
+  );
+
+  if (!resp.ok) {
+    const errBody = await resp.json().catch(() => ({}));
+    const detail = (errBody as { detail?: unknown }).detail;
+    const message = typeof detail === "string" && detail.trim() ? detail : `HTTP ${resp.status}`;
+    if (resp.status === 401 || resp.status === 403) {
+      notifyAuthError(resp.status, message, resp.url || "");
+    }
+    throw new JarvisApiError(message, resp.status, resp.url || "");
+  }
+
+  const reader = resp.body?.getReader();
+  if (!reader) {
+    throw new Error("El navegador no expone streaming SSE.");
+  }
+
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split("\n\n");
+      buffer = blocks.pop() ?? "";
+      for (const block of blocks) {
+        const lines = block.split("\n");
+        let evName: HubStreamEvent["event"] = "token";
+        let dataRaw = "";
+        for (const line of lines) {
+          if (line.startsWith("event:")) {
+            const parsed = line.slice(6).trim();
+            if (
+              parsed === "status" ||
+              parsed === "tool_start" ||
+              parsed === "tool_result" ||
+              parsed === "approval_required" ||
+              parsed === "token" ||
+              parsed === "done" ||
+              parsed === "error"
+            ) {
+              evName = parsed;
+            }
+          } else if (line.startsWith("data:")) {
+            dataRaw += line.slice(5).trim();
+          }
+        }
+        if (dataRaw) {
+          try {
+            const parsedData = JSON.parse(dataRaw) as Record<string, unknown>;
+            onEvent({ event: evName, data: parsedData });
+          } catch {
+            onEvent({ event: "error", data: { error: "Evento SSE inválido recibido." } });
+          }
+        }
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export async function fetchHubSessions(
+  cfg: JarvisConnectionConfig,
+  signal?: AbortSignal
+): Promise<HubSessionItem[]> {
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/hub/sessions`,
+    { cache: "no-store", signal },
+    cfg
+  );
+  const body = await readJsonOrThrow<{ sessions?: HubSessionItem[] }>(resp);
+  return body.sessions ?? [];
+}
+
+export async function fetchHubSession(
+  cfg: JarvisConnectionConfig,
+  sessionId: string,
+  signal?: AbortSignal
+): Promise<HubSessionDetailResponse> {
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/hub/sessions/${encodeURIComponent(sessionId)}`,
+    { cache: "no-store", signal },
+    cfg
+  );
+  return readJsonOrThrow<HubSessionDetailResponse>(resp);
+}
+
+export async function deleteHubSession(
+  cfg: JarvisConnectionConfig,
+  sessionId: string
+): Promise<{ deleted: boolean }> {
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/hub/sessions/${encodeURIComponent(sessionId)}`,
+    { method: "DELETE" },
+    cfg
+  );
+  return readJsonOrThrow<{ deleted: boolean }>(resp);
+}
+
+export async function fetchHubApprovals(
+  cfg: JarvisConnectionConfig,
+  statusFilter = "PENDING",
+  signal?: AbortSignal
+): Promise<HubApprovalItem[]> {
+  const qs = statusFilter ? `?status=${encodeURIComponent(statusFilter)}` : "";
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/hub/approvals${qs}`,
+    { cache: "no-store", signal },
+    cfg
+  );
+  const body = await readJsonOrThrow<{ approvals?: HubApprovalItem[] }>(resp);
+  return body.approvals ?? [];
+}
+
+export async function resolveHubApproval(
+  cfg: JarvisConnectionConfig,
+  approvalId: string,
+  decision: "approve" | "reject",
+  note = ""
+): Promise<HubApprovalResolveResponse> {
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/hub/approvals/${encodeURIComponent(approvalId)}/resolve`,
+    { method: "POST", body: JSON.stringify({ decision, note }) },
+    cfg
+  );
+  return readJsonOrThrow<HubApprovalResolveResponse>(resp);
+}
+
+export async function fetchHubConnections(
+  cfg: JarvisConnectionConfig,
+  signal?: AbortSignal
+): Promise<HubConnectionsSnapshot> {
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/hub/connections`,
+    { cache: "no-store", signal },
+    cfg
+  );
+  return readJsonOrThrow<HubConnectionsSnapshot>(resp);
+}
+
+export async function updateHubConnections(
+  cfg: JarvisConnectionConfig,
+  payload: HubConnectionsUpdateInput
+): Promise<HubConnectionsSnapshot> {
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/hub/connections`,
+    { method: "POST", body: JSON.stringify(payload) },
+    cfg
+  );
+  return readJsonOrThrow<HubConnectionsSnapshot>(resp);
+}
+
+export async function fetchHubWhatsAppQr(cfg: JarvisConnectionConfig): Promise<HubWhatsAppQrResponse> {
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/hub/connections/whatsapp/qr`,
+    { cache: "no-store" },
+    cfg
+  );
+  return readJsonOrThrow<HubWhatsAppQrResponse>(resp);
+}
+
+export async function launchHubChrome(
+  cfg: JarvisConnectionConfig
+): Promise<{ ok: boolean; output: string; error?: string | null }> {
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/hub/connections/chrome/launch`,
+    { method: "POST", body: "{}" },
+    cfg
+  );
+  return readJsonOrThrow<{ ok: boolean; output: string; error?: string | null }>(resp);
+}
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+export async function uploadHubFile(cfg: JarvisConnectionConfig, file: File): Promise<HubUploadResponse> {
+  const buf = await file.arrayBuffer();
+  const base64 = arrayBufferToBase64(buf);
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/hub/upload`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        filename: file.name,
+        mime_type: file.type || "application/octet-stream",
+        content_base64: base64,
+      }),
+    },
+    cfg
+  );
+  return readJsonOrThrow<HubUploadResponse>(resp);
+}
+
+export async function submitHubVoiceTurn(
+  cfg: JarvisConnectionConfig,
+  payload: {
+    audio_base64?: string;
+    mime_type?: string;
+    sample_rate_hz?: number;
+    transcript_hint?: string;
+    session_id?: string;
+    language?: string;
+  }
+): Promise<HubVoiceTurnResponse> {
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/hub/voice/turn`,
+    { method: "POST", body: JSON.stringify(payload) },
+    cfg
+  );
+  return readJsonOrThrow<HubVoiceTurnResponse>(resp);
+}
+
+export async function fetchHubNotifications(
+  cfg: JarvisConnectionConfig,
+  includeAcked = false,
+  signal?: AbortSignal
+): Promise<HubNotificationItem[]> {
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/hub/notifications?include_acked=${includeAcked ? "true" : "false"}`,
+    { cache: "no-store", signal },
+    cfg
+  );
+  const body = await readJsonOrThrow<{ notifications?: HubNotificationItem[] }>(resp);
+  return body.notifications ?? [];
+}
+
+export async function ackHubNotification(
+  cfg: JarvisConnectionConfig,
+  notificationId: string
+): Promise<{ notification: HubNotificationItem }> {
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/hub/notifications/${encodeURIComponent(notificationId)}/ack`,
+    { method: "POST", body: "{}" },
+    cfg
+  );
+  return readJsonOrThrow<{ notification: HubNotificationItem }>(resp);
+}
+
+export async function fetchHubDocuments(
+  cfg: JarvisConnectionConfig,
+  signal?: AbortSignal
+): Promise<HubDocumentItem[]> {
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/hub/documents`,
+    { cache: "no-store", signal },
+    cfg
+  );
+  const body = await readJsonOrThrow<{ documents?: HubDocumentItem[] }>(resp);
+  return body.documents ?? [];
+}
+
+export async function deleteHubDocument(
+  cfg: JarvisConnectionConfig,
+  documentId: string
+): Promise<{ deleted: boolean }> {
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/hub/documents/${encodeURIComponent(documentId)}`,
+    { method: "DELETE" },
+    cfg
+  );
+  return readJsonOrThrow<{ deleted: boolean }>(resp);
+}
+
+export async function fetchHubMemories(
+  cfg: JarvisConnectionConfig,
+  query = "",
+  signal?: AbortSignal
+): Promise<HubMemoryItem[]> {
+  const qs = query.trim() ? `?q=${encodeURIComponent(query.trim())}` : "";
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/hub/memories${qs}`,
+    { cache: "no-store", signal },
+    cfg
+  );
+  const body = await readJsonOrThrow<{ memories?: HubMemoryItem[] }>(resp);
+  return body.memories ?? [];
+}
+
+export async function createHubMemory(
+  cfg: JarvisConnectionConfig,
+  content: string,
+  tags: string[] = []
+): Promise<{ memory: HubMemoryItem }> {
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/hub/memories`,
+    { method: "POST", body: JSON.stringify({ content, tags }) },
+    cfg
+  );
+  return readJsonOrThrow<{ memory: HubMemoryItem }>(resp);
+}
+
+export async function deleteHubMemory(
+  cfg: JarvisConnectionConfig,
+  memoryId: string
+): Promise<{ deleted: boolean }> {
+  const resp = await apiFetch(
+    `${normalizeBaseUrl(cfg.apiUrl)}/api/v1/hub/memories/${encodeURIComponent(memoryId)}`,
+    { method: "DELETE" },
+    cfg
+  );
+  return readJsonOrThrow<{ deleted: boolean }>(resp);
 }

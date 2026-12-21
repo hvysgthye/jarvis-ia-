@@ -65,7 +65,7 @@ npm run typecheck
 npm run build
 npm run start
 ```
-Abrir `http://127.0.0.1:3000` (instalable como PWA vía `manifest.webmanifest`) e iniciar sesión en la pestaña **Auth & Workspaces** (usa Cookie `HttpOnly` + `X-CSRF-Token`, persistente tras pulsar `F5`).
+Abrir `http://127.0.0.1:3000` (instalable como PWA vía `manifest.webmanifest`). Al cargar, la consola consulta `/api/v1/auth/session`: cuando la autenticación fail-closed está activa (`JARVIS_AUTH_ENABLED=true`) y no existe sesión válida, muestra el modal de inicio de sesión con usuario y contraseña (Cookie `HttpOnly` + `X-CSRF-Token`, persistente tras pulsar `F5`). Una vez autenticado, el selector de workspace activo (con opción para registrar nuevos workspaces) y el botón de cierre de sesión están disponibles en la barra superior del Cockpit.
 
 ### 4. Agente Nativo Windows 11 (`python -m jarvis_desktop` / `jarvis-desktop`)
 ```powershell

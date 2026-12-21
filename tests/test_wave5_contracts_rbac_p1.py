@@ -17,8 +17,6 @@ Pruebas de regresión — Oleada 5 (RBAC Global, Contratos Streaming/Router y An
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-import json
-import os
 from pathlib import Path
 import threading
 import time
@@ -42,7 +40,6 @@ from jarvis.agents.contracts import AgentTaskRequest, ExecutionContext, ToolResu
 from jarvis.agents.state import ExecutionState
 from jarvis.agents.governed_tools import (
     GovernedToolDescriptor,
-    GovernedToolRegistry,
     SwarmAgentRole,
     ToolCallProposal,
     ToolEffectClass,
@@ -73,7 +70,6 @@ from jarvis.memory.encrypted_sync import (
 )
 from jarvis.memory.sync_network import (
     SQLiteSyncOutbox,
-    SyncChannelKind,
     SyncNodeEndpoint,
 )
 from jarvis.rag import DocumentFormat, LocalRAGStore

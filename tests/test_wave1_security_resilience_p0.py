@@ -8,7 +8,6 @@ Suite de regresión Oleada 1 (Seguridad y Resiliencia Backend P0):
 """
 
 import base64
-import json
 import math
 from pathlib import Path
 import sqlite3
@@ -32,7 +31,7 @@ from jarvis.adapters.openai_compatible import (
 from jarvis.events.workspace_registry import WorkspaceRegistry
 from jarvis.gateway import api as gateway_api
 from jarvis.gateway.intelligence_gateway import IntelligenceStreamEvent
-from jarvis.memory.contracts import MemoryItem, MemoryType, PrivacyClassification
+from jarvis.memory.contracts import MemoryItem, MemoryType
 from jarvis.memory.embedding import (
     DeterministicEmbeddingProvider,
     EmbeddingProvider,

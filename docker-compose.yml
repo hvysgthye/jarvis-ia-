@@ -6,10 +6,12 @@ services:
     container_name: jarvis-api
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     env_file:
       - .env
     environment:
+      JARVIS_ENV: "production"
+      JARVIS_PERSONAL_LOCAL_MODE: "false"
       JARVIS_INFRA_MODE: real
       JARVIS_CORS_ORIGINS: http://localhost:3000,http://127.0.0.1:3000
       JARVIS_WATCHDOG_ENABLED: "true"
@@ -65,8 +67,6 @@ services:
     # P0 Seguridad: sin publicación de puerto 8090 al host; accesible únicamente en la red privada jarvis_internal
     expose:
       - "8090"
-    env_file:
-      - .env
     environment:
       NODE_ENV: production
       WA_BRIDGE_HOST: 0.0.0.0
@@ -74,6 +74,10 @@ services:
       WA_AUTH_DIR: /app/auth_info_baileys
       WA_MEDIA_STAGING_DIR: /app/media_staging
       JARVIS_WEBHOOK_URL: http://jarvis-api:8000/api/v1/channels/whatsapp/webhook
+      JARVIS_WA_BRIDGE_SECRET: ${JARVIS_WA_BRIDGE_SECRET:-}
+      JARVIS_API_TOKEN: ${JARVIS_API_TOKEN:-}
+      JARVIS_WA_WORKSPACE: ${JARVIS_WA_WORKSPACE:-default_workspace}
+      WA_LOG_LEVEL: ${WA_LOG_LEVEL:-warn}
     volumes:
       - whatsapp_auth:/app/auth_info_baileys
       - whatsapp_media_staging:/app/media_staging:ro
