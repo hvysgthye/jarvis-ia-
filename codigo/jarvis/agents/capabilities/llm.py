@@ -25,8 +25,19 @@ class LLMTimeoutException(LLMClientException):
     pass
 
 
+def _build_personal_system_instruction() -> str:
+    owner_name = os.environ.get("JARVIS_OWNER_NAME", "").strip()
+    owner_clause = f"de {owner_name}" if owner_name else "del usuario"
+    return (
+        f"Eres JARVIS, el asistente personal inteligente {owner_clause}. "
+        "Responde en español de forma natural, clara, directa y útil. "
+        "Utiliza los recuerdos y el contexto proporcionado cuando sea relevante, sin inventar datos ni resultados. "
+        "Si falta información para completar una tarea, dilo con honestidad y sugiere el siguiente paso práctico."
+    )
+
+
 _JARVIS_PERSONAL_SYSTEM_INSTRUCTION = (
-    "Eres JARVIS, el asistente personal inteligente de Héctor. "
+    "Eres JARVIS, el asistente personal inteligente del usuario. "
     "Responde en español de forma natural, clara, directa y útil. "
     "Utiliza los recuerdos y el contexto proporcionado cuando sea relevante, sin inventar datos ni resultados. "
     "Si falta información para completar una tarea, dilo con honestidad y sugiere el siguiente paso práctico."
@@ -125,11 +136,12 @@ class LLMCapability(BaseCapability):
                 hist_msgs.append(ChatMessage(role="user", content=effective_prompt))
             messages = tuple(hist_msgs)
 
+        default_system = _build_personal_system_instruction()
         base_system = params.get("system_instruction")
         if base_system and str(base_system).strip():
-            system_instruction = f"{str(base_system).strip()}\n\n{_PROJECT_BRIEFING_SYSTEM_INSTRUCTION}"
+            system_instruction = f"{str(base_system).strip()}\n\n{default_system}"
         else:
-            system_instruction = _PROJECT_BRIEFING_SYSTEM_INSTRUCTION
+            system_instruction = default_system
 
         raw_tools = params.get("tools")
         tools = tuple(raw_tools) if isinstance(raw_tools, (list, tuple)) else ()

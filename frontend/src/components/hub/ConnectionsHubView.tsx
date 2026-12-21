@@ -320,7 +320,7 @@ export function ConnectionsHubView({ config, onRefreshGlobalStatus }: Connection
             }}
           >
             <input
-              placeholder="C:\Users\hector\Proyectos"
+              placeholder="~/Proyectos"
               value={newFolderPath}
               onChange={(e) => setNewFolderPath(e.target.value)}
               style={{ flex: 1 }}
@@ -462,7 +462,7 @@ export function ConnectionsHubView({ config, onRefreshGlobalStatus }: Connection
           </p>
           <div className="row">
             <input
-              placeholder="C:\Users\hector\Documents\Obsidian"
+              placeholder="~/Documents/Obsidian"
               value={vaultPath}
               onChange={(e) => setVaultPath(e.target.value)}
               style={{ flex: 1 }}

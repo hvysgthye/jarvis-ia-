@@ -8,6 +8,7 @@ import hmac
 import html
 import json
 import logging
+import math
 import os
 import secrets
 import sqlite3
@@ -117,6 +118,101 @@ _ws_tickets: "OrderedDict[str, Tuple[str, str, Optional[str], float, UserIdentit
 _personal_local_sessions: dict[str, str] = {}
 _oauth_state_origins: "OrderedDict[str, str]" = OrderedDict()
 _LOOPBACK_CLIENT_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+_LOGIN_MAX_FAILED_ATTEMPTS = 5
+_LOGIN_WINDOW_SECONDS = 60.0
+
+
+def _get_default_user_id() -> str:
+    return os.environ.get("JARVIS_DEFAULT_USER", "").strip() or "default_user"
+
+
+class _LoginRateLimiter:
+    """Limitador thread-safe dedicado a intentos fallidos en POST /api/v1/auth/login (SEC-03)."""
+
+    def __init__(
+        self,
+        max_failed_attempts: int = _LOGIN_MAX_FAILED_ATTEMPTS,
+        window_seconds: float = _LOGIN_WINDOW_SECONDS,
+        max_keys: int = _MAX_SESSION_AUX_ENTRIES,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._max_failed_attempts = max(1, int(max_failed_attempts))
+        self._window_seconds = max(1.0, float(window_seconds))
+        self._max_keys = max(1, int(max_keys))
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._failures: "OrderedDict[Tuple[str, str], List[float]]" = OrderedDict()
+
+    @staticmethod
+    def _normalize_key(client_ip: str, username: str) -> Tuple[str, str]:
+        norm_ip = (client_ip or "unknown").strip().lower() or "unknown"
+        norm_user = (username or "").strip().lower()
+        return (norm_ip, norm_user)
+
+    def _prune_unlocked(self, key: Tuple[str, str], now: float) -> List[float]:
+        timestamps = self._failures.get(key)
+        if not timestamps:
+            return []
+        active = [ts for ts in timestamps if (now - ts) < self._window_seconds]
+        if active:
+            self._failures[key] = active
+        else:
+            self._failures.pop(key, None)
+        return active
+
+    def _evict_if_needed_unlocked(self, now: float) -> None:
+        if len(self._failures) < self._max_keys:
+            return
+        expired = [
+            k
+            for k, ts_list in self._failures.items()
+            if not any((now - ts) < self._window_seconds for ts in ts_list)
+        ]
+        for k in expired:
+            self._failures.pop(k, None)
+        while len(self._failures) >= self._max_keys:
+            self._failures.popitem(last=False)
+
+    def check_retry_after(self, client_ip: str, username: str) -> Optional[int]:
+        """Devuelve segundos restantes (>= 1) si la clave ya alcanzó el límite de fallos, o None."""
+        now = self._clock()
+        key = self._normalize_key(client_ip, username)
+        with self._lock:
+            active = self._prune_unlocked(key, now)
+            if len(active) < self._max_failed_attempts:
+                return None
+            self._failures.move_to_end(key)
+            oldest_relevant = active[-self._max_failed_attempts]
+            remaining = self._window_seconds - (now - oldest_relevant)
+            return max(1, int(math.ceil(remaining)))
+
+    def record_failure(self, client_ip: str, username: str) -> int:
+        """Registra un intento fallido de login y devuelve el total activo en la ventana."""
+        now = self._clock()
+        key = self._normalize_key(client_ip, username)
+        with self._lock:
+            active = self._prune_unlocked(key, now)
+            if not active:
+                self._evict_if_needed_unlocked(now)
+                self._failures[key] = [now]
+            else:
+                active.append(now)
+                self._failures.move_to_end(key)
+            return len(self._failures[key])
+
+    def record_success(self, client_ip: str, username: str) -> None:
+        """Limpia los intentos fallidos acumulados tras un login exitoso."""
+        key = self._normalize_key(client_ip, username)
+        with self._lock:
+            self._failures.pop(key, None)
+
+    def reset(self, client_ip: Optional[str] = None, username: Optional[str] = None) -> None:
+        """Limpia todo el estado del limitador o una clave específica (útil para tests y mantenimiento)."""
+        with self._lock:
+            if client_ip is None and username is None:
+                self._failures.clear()
+            else:
+                self._failures.pop(self._normalize_key(client_ip or "unknown", username or ""), None)
 
 
 def _resolve_initiating_origin(allowed_origins: List[str]) -> str:
@@ -643,7 +739,7 @@ def _resolve_personal_local_identity(request: Optional[Request], container: Any)
     if (request.headers.get("authorization") or "").strip():
         return None
 
-    owner = os.environ.get("JARVIS_ADMIN_USERNAME", "").strip() or "hector"
+    owner = os.environ.get("JARVIS_ADMIN_USERNAME", "").strip() or _get_default_user_id()
     default_ws = "default_workspace"
     try:
         cfg = container.resolve("SystemConfiguration")
@@ -916,6 +1012,24 @@ def get_rate_limiter() -> RateLimiter:
     if not hasattr(app.state, "rate_limiter"):
         app.state.rate_limiter = RateLimiter(max_calls_per_window=10, window_seconds=1.0)
     return app.state.rate_limiter
+
+
+def get_login_rate_limiter() -> _LoginRateLimiter:
+    if not hasattr(app.state, "login_rate_limiter"):
+        app.state.login_rate_limiter = _LoginRateLimiter(
+            max_failed_attempts=_LOGIN_MAX_FAILED_ATTEMPTS,
+            window_seconds=_LOGIN_WINDOW_SECONDS,
+        )
+    return app.state.login_rate_limiter
+
+
+def reset_login_rate_limiter(
+    client_ip: Optional[str] = None,
+    username: Optional[str] = None,
+) -> None:
+    """Resetea el limitador dedicado de login en app.state (completo o por clave)."""
+    if hasattr(app.state, "login_rate_limiter"):
+        app.state.login_rate_limiter.reset(client_ip=client_ip, username=username)
 
 
 class MissionPayload(BaseModel):
@@ -1821,17 +1935,17 @@ def login_access_token(
     response: Response,
     container: Any = Depends(get_container),
 ):
-    """Emite token Bearer + Cookie HttpOnly; SameSite=Strict + X-CSRF-Token validando vía AuthenticationManager."""
+    """Emite token Bearer + Cookie HttpOnly; SameSite=Lax + X-CSRF-Token validando vía AuthenticationManager."""
     username = payload.username.strip()
     client_ip = (request.client.host if request.client else "unknown") or "unknown"
-    rate_limiter = get_rate_limiter()
-    try:
-        rate_limiter.acquire(f"gateway:login:user:{username}")
-        rate_limiter.acquire(f"gateway:login:ip:{client_ip}")
-    except Exception as exc:
-        if isinstance(exc, RateLimiterExceededException) or type(exc).__name__ == "RateLimiterExceededException":
-            raise HTTPException(status_code=429, detail="Rate limit exceeded for login attempts")
-        raise
+    login_limiter = get_login_rate_limiter()
+    retry_after = login_limiter.check_retry_after(client_ip, username)
+    if retry_after is not None:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many failed login attempts. Try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
 
     try:
         auth_mgr = container.resolve("AuthenticationManager")
@@ -1841,11 +1955,14 @@ def login_access_token(
 
     token = auth_mgr.authenticate(username, payload.password)
     if not token:
+        login_limiter.record_failure(client_ip, username)
         raise HTTPException(
             status_code=401,
             detail="Invalid username or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+    login_limiter.record_success(client_ip, username)
 
     csrf_token = _issue_csrf_token_for_session(token, container=container)
     secure_cookie = _is_cookie_secure(request)
@@ -4762,7 +4879,7 @@ async def hub_chat_stream(
     if not payload.message.strip() and not payload.images:
         raise HTTPException(status_code=400, detail="message or images required")
 
-    user_id = identity.user_id if identity is not None else "hector"
+    user_id = identity.user_id if identity is not None else _get_default_user_id()
     hub_agent = _get_hub_agent_service(container)
     images = tuple(
         ImageAttachment(mime_type=img.mime_type, data_base64=img.data_base64)
@@ -5422,7 +5539,7 @@ async def hub_get_connections(
     identity = _authenticate_http_request(authorization, ws_id, "read", container)
     if not WorkspaceRegistry.is_authorized(ws_id):
         raise HTTPException(status_code=403, detail="Workspace not authorized")
-    uid = identity.user_id if identity is not None else "hector"
+    uid = identity.user_id if identity is not None else _get_default_user_id()
     try:
         vp = container.resolve("LocalVoicePipeline")
     except Exception:  # noqa: BLE001
@@ -5442,7 +5559,7 @@ async def hub_update_connections(
     identity = _authenticate_http_request(authorization, ws_id, "write", container)
     if not WorkspaceRegistry.is_authorized(ws_id):
         raise HTTPException(status_code=403, detail="Workspace not authorized")
-    uid = identity.user_id if identity is not None else "hector"
+    uid = identity.user_id if identity is not None else _get_default_user_id()
 
     env_updates: Dict[str, str] = {}
     if payload.brain_mode is not None:
@@ -5627,7 +5744,7 @@ async def hub_upload_file(
     identity = _authenticate_http_request(authorization, ws_id, "execute", container)
     if not WorkspaceRegistry.is_authorized(ws_id):
         raise HTTPException(status_code=403, detail="Workspace not authorized")
-    uid = identity.user_id if identity is not None else "hector"
+    uid = identity.user_id if identity is not None else _get_default_user_id()
 
     raw_body = await request.body()
     content_type = request.headers.get("content-type", "application/json")
@@ -5705,7 +5822,7 @@ async def hub_list_documents(
     identity = _authenticate_http_request(authorization, ws_id, "read", container)
     if not WorkspaceRegistry.is_authorized(ws_id):
         raise HTTPException(status_code=403, detail="Workspace not authorized")
-    uid = identity.user_id if identity is not None else "hector"
+    uid = identity.user_id if identity is not None else _get_default_user_id()
 
     def _query_docs() -> List[Dict[str, Any]]:
         conn = rag_store._connect()
@@ -5751,7 +5868,7 @@ async def hub_delete_document(
     identity = _authenticate_http_request(authorization, ws_id, "write", container)
     if not WorkspaceRegistry.is_authorized(ws_id):
         raise HTTPException(status_code=403, detail="Workspace not authorized")
-    uid = identity.user_id if identity is not None else "hector"
+    uid = identity.user_id if identity is not None else _get_default_user_id()
 
     try:
         report = await anyio.to_thread.run_sync(

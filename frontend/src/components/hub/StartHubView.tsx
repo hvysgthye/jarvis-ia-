@@ -698,7 +698,7 @@ export function StartHubView({
                 size="hero"
                 label="LISTO PARA AYUDARTE"
               />
-              <h2>Hola Héctor, ¿en qué trabajamos hoy?</h2>
+              <h2>Hola, ¿en qué trabajamos hoy?</h2>
               <p className="hub-muted-note">
                 Puedo organizar tus archivos, controlar aplicaciones y Chrome, revisar tu correo o recordar lo importante.
               </p>

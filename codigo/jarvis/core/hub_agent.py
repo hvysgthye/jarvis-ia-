@@ -35,8 +35,24 @@ from jarvis.adapters.contracts import (
 from .unified_approvals import UnifiedApprovalService
 
 
+def _get_default_user_id() -> str:
+    return os.environ.get("JARVIS_DEFAULT_USER", "").strip() or "default_user"
+
+
+def _build_hub_system_prompt() -> str:
+    owner_name = os.environ.get("JARVIS_OWNER_NAME", "").strip()
+    owner_clause = f"de {owner_name}" if owner_name else "del usuario"
+    return (
+        f"Eres JARVIS, el asistente personal inteligente {owner_clause} en su computadora. "
+        "Responde siempre en español de manera clara, natural, concisa y útil. "
+        "Tienes acceso a herramientas reales cuando están disponibles en este turno; úsalas cuando el usuario pida "
+        "acciones concretas o información de sus archivos, sistema o integraciones, y basa tu respuesta únicamente "
+        "en los resultados observados y en el contexto recuperado. Nunca inventes resultados ni ejecuciones."
+    )
+
+
 _JARVIS_HUB_SYSTEM_PROMPT = (
-    "Eres JARVIS, el asistente personal inteligente de Héctor en su computadora Windows. "
+    "Eres JARVIS, el asistente personal inteligente del usuario en su computadora. "
     "Responde siempre en español de manera clara, natural, concisa y útil. "
     "Tienes acceso a herramientas reales cuando están disponibles en este turno; úsalas cuando el usuario pida "
     "acciones concretas o información de sus archivos, sistema o integraciones, y basa tu respuesta únicamente "
@@ -320,11 +336,13 @@ class HubAgentService:
         memory_snippets: Sequence[str],
         rag_hits: Sequence[Dict[str, Any]],
     ) -> str:
-        sections: List[str] = [_JARVIS_HUB_SYSTEM_PROMPT]
+        sections: List[str] = [_build_hub_system_prompt()]
         if memory_snippets:
             mem_lines = "\n".join(f"- {m}" for m in memory_snippets[:5] if m)
             if mem_lines:
-                sections.append(f"Recuerdos relevantes sobre Héctor y su entorno:\n{mem_lines}")
+                owner_name = os.environ.get("JARVIS_OWNER_NAME", "").strip()
+                subject = owner_name if owner_name else "el usuario"
+                sections.append(f"Recuerdos relevantes sobre {subject} y su entorno:\n{mem_lines}")
         if rag_hits:
             rag_lines: List[str] = []
             for hit in rag_hits[:4]:
@@ -427,7 +445,7 @@ class HubAgentService:
         max_steps: Optional[int] = None,
     ) -> AsyncIterator[HubStreamEvent]:
         ws = (workspace_id or "default_workspace").strip() or "default_workspace"
-        uid = (user_id or "hector").strip() or "hector"
+        uid = (user_id or "").strip() or _get_default_user_id()
         sid = (session_id or "hub_session_1").strip() or "hub_session_1"
         clean_msg = (message or "").strip()
         if not clean_msg and not images:

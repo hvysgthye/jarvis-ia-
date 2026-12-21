@@ -8,7 +8,7 @@ Plataforma cognitiva autónoma multi-tenant *event-driven* con arquitectura hexa
 
 | Componente | Tecnología y Rol | Superficie de Red / Seguridad |
 | :--- | :--- | :--- |
-| **`jarvis-api`** | FastAPI + Uvicorn (`RuntimeEngine` + DI unificado) | Puerto `8000`, `JARVIS_AUTH_ENABLED=true` fail-closed, Cookies `HttpOnly; SameSite=Strict` + `X-CSRF-Token`, WS tickets single-use (TTL 30 s, sin `?token=`), RBAC separado (`read`/`write`/`execute`/`approve`/`audit`). |
+| **`jarvis-api`** | FastAPI + Uvicorn (`RuntimeEngine` + DI unificado) | Puerto `8000`, `JARVIS_AUTH_ENABLED=true` fail-closed, Cookies `HttpOnly; SameSite=Lax` + `X-CSRF-Token`, WS tickets single-use (TTL 30 s, sin `?token=`), RBAC separado (`read`/`write`/`execute`/`approve`/`audit`). |
 | **`jarvis-web`** | Next.js `16.5.1` App Router PWA (`frontend/`) | Puerto `3000`, `manifest.webmanifest`, cabeceras CSP/`X-Frame-Options: DENY`, 0 CVEs en `npm audit --audit-level=high`, paneles reales RAG (`ADR-029`), Trazas (`ADR-031`), Voz (`ADR-028`) y Aprobaciones (`ADR-002`). |
 | **`jarvis-whatsapp-bridge`** | Node.js 20 + Baileys (`scripts/whatsapp_bridge/`) | Red privada interna **`jarvis_internal`** (`expose: ["8090"]`, sin puerto público en host), `X-Jarvis-Bridge-Token` (`timingSafeEqual`), webhooks firmados HMAC-SHA256 con ventana anti-replay de 300 s y staging anti-LFI `WA_MEDIA_STAGING_DIR`. |
 | **`jarvis_desktop`** | Agente nativo ligero Windows 11 (`desktop/`) | `python -m jarvis_desktop` / `jarvis-desktop` (~15 MB RAM), `Shell_NotifyIconW` System Tray, `RegisterHotKey` (`Ctrl+Alt+J` / `Ctrl+Alt+Space`), `DoubleClapDetector` PCM, DPAPI Win64 con limpieza `memset` y 0 acceso a SQLite/`jarvis.*` (`ADR-030`). |

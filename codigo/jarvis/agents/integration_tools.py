@@ -376,10 +376,15 @@ class IntegrationToolRegistry:
         arguments: Optional[Mapping[str, Any]] = None,
         *,
         workspace_id: str = "default_workspace",
-        user_id: str = "hector",
+        user_id: Optional[str] = None,
         confirmed: bool = True,
     ) -> DesktopToolInvocationResult:
         args = dict(arguments or {})
+        resolved_user_id = (
+            (user_id or "").strip()
+            or os.environ.get("JARVIS_DEFAULT_USER", "").strip()
+            or "default_user"
+        )
         try:
             # --- WhatsApp ---
             if name == "whatsapp_status":
@@ -425,7 +430,7 @@ class IntegrationToolRegistry:
                     "WHATSAPP_CAPABILITY",
                     {"action": "send_message", "to": str(args.get("to") or ""), "message": str(args.get("message") or "")},
                     workspace_id,
-                    user_id,
+                    resolved_user_id,
                     confirmed=True,
                 )
                 res = self._whatsapp_cap.execute(req)
@@ -446,7 +451,13 @@ class IntegrationToolRegistry:
                     params = {"action": "read_message", "message_id": str(args.get("message_id") or "")}
                 else:
                     params = {"action": "send_email", "to": str(args.get("to") or ""), "subject": str(args.get("subject") or ""), "body": str(args.get("body") or "")}
-                req = self._build_cap_request("GMAIL_CAPABILITY", params, workspace_id, user_id, confirmed=(name == "gmail_send"))
+                req = self._build_cap_request(
+                    "GMAIL_CAPABILITY",
+                    params,
+                    workspace_id,
+                    resolved_user_id,
+                    confirmed=(name == "gmail_send"),
+                )
                 res = self._gmail_cap.execute(req)
                 return DesktopToolInvocationResult(
                     ok=bool(res.success),
@@ -477,7 +488,7 @@ class IntegrationToolRegistry:
                     "GDRIVE_CAPABILITY",
                     params,
                     workspace_id,
-                    user_id,
+                    resolved_user_id,
                     confirmed=(name == "gdrive_move_or_delete"),
                 )
                 res = self._gdrive_cap.execute(req)
@@ -505,7 +516,13 @@ class IntegrationToolRegistry:
                         "content": str(args.get("content") or ""),
                         "mode": str(args.get("mode") or "create_or_append"),
                     }
-                req = self._build_cap_request("OBSIDIAN_CAPABILITY", params, workspace_id, user_id, confirmed=True)
+                req = self._build_cap_request(
+                    "OBSIDIAN_CAPABILITY",
+                    params,
+                    workspace_id,
+                    resolved_user_id,
+                    confirmed=True,
+                )
                 res = self._obsidian_cap.execute(req)
                 return DesktopToolInvocationResult(
                     ok=bool(res.success),

@@ -194,7 +194,7 @@ class DependencyContainer:
                 id_provider.register_identity(admin_identity)
 
         if getattr(cfg, "personal_local_mode", False) and not is_production:
-            local_owner = admin_user or "hector"
+            local_owner = admin_user or os.environ.get("JARVIS_DEFAULT_USER", "").strip() or "default_user"
             if id_provider.get_identity_by_username(local_owner) is None:
                 local_identity = UserIdentity(
                     user_id=local_owner,

@@ -1057,3 +1057,110 @@ def test_p1_10_encrypted_sync_closes_toctou_replay_and_outbound_seq_atomicity(
 
     assert outcomes.count("ACCEPTED") == 1
     assert outcomes.count("REJECTED_REPLAY") == 7
+
+
+# ==============================================================================
+# P2 (SEC-03): Rate limit dedicado por (client_ip, username) en POST /api/v1/auth/login
+# ==============================================================================
+
+
+def test_p2_sec03_login_rate_limit_blocks_after_5_failures_with_retry_after_and_resets_on_success(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("JARVIS_AUTH_ENABLED", "true")
+    ws_id = f"ws_p2_sec03_{uuid.uuid4().hex[:6]}"
+    WorkspaceRegistry.register(ws_id)
+
+    cfg = SystemConfiguration(
+        infrastructure_mode="mock",
+        db_path=str(tmp_path / "events.db"),
+        vector_db_path=str(tmp_path / "vector.db"),
+        telemetry_db_path=str(tmp_path / "tel.db"),
+    )
+    container = DependencyContainer.build_default(cfg)
+    cred_store = container.resolve("CredentialStore")
+    id_provider = container.resolve("IdentityProvider")
+
+    for uname, pwd in (("alice_sec03", "ValidPass!2026A"), ("bob_sec03", "ValidPass!2026B")):
+        cred_store.register_user(uname, pwd)
+        id_provider.register_identity(
+            UserIdentity(
+                user_id=f"usr_{uname}",
+                username=uname,
+                role=Role.OPERATOR,
+                permissions=["read"],
+                metadata={"workspaces": [ws_id]},
+            )
+        )
+
+    orig_overrides = dict(gateway_api.app.dependency_overrides)
+    gateway_api.app.dependency_overrides[gateway_api.get_container] = lambda: container
+    gateway_api.reset_login_rate_limiter()
+    try:
+        with TestClient(gateway_api.app) as client:
+            # (a) 5 intentos fallidos en POST /api/v1/auth/login -> 401 (normalizando username en minúsculas)
+            for idx in range(5):
+                variant_user = "Alice_Sec03" if idx % 2 == 0 else "alice_sec03"
+                resp = client.post(
+                    "/api/v1/auth/login",
+                    json={"username": variant_user, "password": "wrong-password"},
+                )
+                assert resp.status_code == 401, f"Intento fallido #{idx + 1} debía devolver 401"
+
+            # (b) 6.º intento dentro de los 60 s -> 429 con cabecera Retry-After numérica (> 0)
+            blocked = client.post(
+                "/api/v1/auth/login",
+                json={"username": "ALICE_SEC03", "password": "wrong-password"},
+            )
+            assert blocked.status_code == 429
+            retry_after_hdr = blocked.headers.get("retry-after")
+            assert retry_after_hdr is not None and retry_after_hdr.isdigit()
+            assert 0 < int(retry_after_hdr) <= 60
+
+            # (c) Otra clave (client_ip, bob_sec03) no queda bloqueada por alice_sec03;
+            # además, tras fallos previos (<5), un login exitoso resetea el contador y
+            # permite fallar 5 veces nuevas antes de volver a recibir 429.
+            for idx in range(4):
+                r_bob_fail = client.post(
+                    "/api/v1/auth/login",
+                    json={"username": "bob_sec03", "password": "bad-password"},
+                )
+                assert r_bob_fail.status_code == 401, f"Fallo previo bob #{idx + 1} debía devolver 401"
+
+            r_bob_ok = client.post(
+                "/api/v1/auth/login",
+                json={"username": "bob_sec03", "password": "ValidPass!2026B"},
+            )
+            assert r_bob_ok.status_code == 200
+            assert r_bob_ok.json()["username"] == "bob_sec03"
+
+            # Tras el login exitoso de bob_sec03, el contador debe estar en 0 (5 fallos -> 401, 6.º -> 429)
+            for idx in range(5):
+                r_bob_after = client.post(
+                    "/api/v1/auth/login",
+                    json={"username": "bob_sec03", "password": "bad-password-again"},
+                )
+                assert r_bob_after.status_code == 401, f"Post-reset fallo bob #{idx + 1} debía devolver 401"
+
+            r_bob_blocked = client.post(
+                "/api/v1/auth/login",
+                json={"username": "bob_sec03", "password": "bad-password-again"},
+            )
+            assert r_bob_blocked.status_code == 429
+            bob_retry = r_bob_blocked.headers.get("retry-after")
+            assert bob_retry is not None and bob_retry.isdigit() and int(bob_retry) > 0
+
+            # Tras limpiar/expirar el bloqueo de alice_sec03, un login válido vuelve a funcionar
+            gateway_api.reset_login_rate_limiter()
+            r_alice_ok = client.post(
+                "/api/v1/auth/login",
+                json={"username": "alice_sec03", "password": "ValidPass!2026A"},
+            )
+            assert r_alice_ok.status_code == 200
+    finally:
+        gateway_api.reset_login_rate_limiter()
+        gateway_api.app.dependency_overrides.clear()
+        gateway_api.app.dependency_overrides.update(orig_overrides)
+        container.shutdown_resources()
+        WorkspaceRegistry.unregister(ws_id)
