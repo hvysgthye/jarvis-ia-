@@ -218,7 +218,6 @@ class ModelRouter(BaseLLMAdapter):
 
     def generate_stream_events(self, request: LLMRequest) -> Iterator[StreamChunkEvent]:
         """Streaming estructurado (texto + tool_calls) protegido por CircuitBreaker y failover."""
-        self._last_stream_tool_calls = ()
         bounded_request = self._trim_request_context(request)
         prompt_tokens = self._estimate_request_prompt_tokens(bounded_request)
         errors: List[str] = []
@@ -269,9 +268,6 @@ class ModelRouter(BaseLLMAdapter):
                         yield ev
                     elif ev.kind == "error":
                         yield ev
-
-                if collected_calls:
-                    self._last_stream_tool_calls = tuple(collected_calls)
 
                 comp_tokens = self._estimate_tokens("".join(emitted_chunks))
                 self._record_usage(

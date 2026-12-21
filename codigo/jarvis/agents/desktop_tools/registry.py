@@ -2,6 +2,7 @@
 Registro unificado de herramientas reales de escritorio Windows (Fase 3).
 """
 
+import inspect
 from typing import Any, Dict, List, Mapping, Optional
 
 from .chrome_browser_tool import ChromeBrowserToolkit
@@ -77,7 +78,13 @@ class DesktopToolRegistry:
             )
         return tools
 
-    def execute(self, name: str, arguments: Optional[Mapping[str, Any]] = None) -> DesktopToolInvocationResult:
+    def execute(
+        self,
+        name: str,
+        arguments: Optional[Mapping[str, Any]] = None,
+        *,
+        confirmed: bool = False,
+    ) -> DesktopToolInvocationResult:
         owner = self._owners.get(name)
         if owner is None:
             return DesktopToolInvocationResult(
@@ -85,6 +92,9 @@ class DesktopToolRegistry:
                 output_text="",
                 error=f"Herramienta de escritorio '{name}' no registrada.",
             )
+        params = inspect.signature(owner.execute).parameters
+        if "confirmed" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return owner.execute(name, arguments or {}, confirmed=bool(confirmed))
         return owner.execute(name, arguments or {})
 
     def close(self) -> None:

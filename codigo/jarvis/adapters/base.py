@@ -11,8 +11,8 @@ Dependencias Permitidas:
 
 import asyncio
 from abc import ABC, abstractmethod
-from typing import Iterator, Tuple
-from .contracts import LLMRequest, LLMResponse, StreamChunkEvent, ToolCallRequest
+from typing import Iterator
+from .contracts import LLMRequest, LLMResponse, StreamChunkEvent
 
 
 class BaseLLMAdapter(ABC):
@@ -21,7 +21,6 @@ class BaseLLMAdapter(ABC):
     def __init__(self, provider_name: str, default_model: str):
         self._provider_name = provider_name
         self._default_model = default_model
-        self._last_stream_tool_calls: Tuple[ToolCallRequest, ...] = ()
 
     @property
     def provider_name(self) -> str:
@@ -31,10 +30,6 @@ class BaseLLMAdapter(ABC):
     def default_model(self) -> str:
         return self._default_model
 
-    @property
-    def last_stream_tool_calls(self) -> Tuple[ToolCallRequest, ...]:
-        return tuple(getattr(self, "_last_stream_tool_calls", ()) or ())
-
     @abstractmethod
     def generate(self, request: LLMRequest) -> LLMResponse:
         """Ejecuta una inferencia síncrona hacia el modelo y devuelve LLMResponse."""
@@ -42,7 +37,6 @@ class BaseLLMAdapter(ABC):
 
     def generate_stream_events(self, request: LLMRequest) -> Iterator[StreamChunkEvent]:
         """Emite eventos estructurados de streaming (texto + tool_calls al cierre del turno)."""
-        self._last_stream_tool_calls = ()
         resp = self.generate(request)
         if not resp.success:
             raise RuntimeError(resp.error_message or f"Streaming fallido en {self.provider_name}")
@@ -54,7 +48,6 @@ class BaseLLMAdapter(ABC):
                 model_name=resp.model_name or self.default_model,
             )
         if resp.tool_calls:
-            self._last_stream_tool_calls = tuple(resp.tool_calls)
             yield StreamChunkEvent(
                 kind="tool_calls",
                 tool_calls=tuple(resp.tool_calls),

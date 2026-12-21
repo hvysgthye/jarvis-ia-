@@ -8,7 +8,11 @@ from .contracts import (
     RiskLevel,
 )
 from .registry import DesktopToolRegistry
-from .windows_apps_tool import WindowsAppsToolkit, evaluate_command_risk
+from .windows_apps_tool import (
+    WindowsAppsToolkit,
+    build_sanitized_powershell_env,
+    evaluate_command_risk,
+)
 from .windows_files_tool import WindowsFilesToolkit
 
 __all__ = [
@@ -20,6 +24,7 @@ __all__ = [
     "RiskLevel",
     "WindowsAppsToolkit",
     "WindowsFilesToolkit",
+    "build_sanitized_powershell_env",
     "evaluate_command_risk",
     "evaluate_interact_risk",
 ]

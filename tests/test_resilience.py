@@ -3,8 +3,9 @@ Pruebas Unitarias de Resiliencia y Tolerancia a Fallos (codigo/resilience/).
 Fase III — Programa E.
 """
 
+import threading
+import time
 import unittest
-
 
 from jarvis.resilience import (
     Bulkhead,
@@ -13,6 +14,7 @@ from jarvis.resilience import (
     ChaosTestingEngine,
     CircuitBreaker,
     CircuitBreakerOpenException,
+    CircuitState,
     RateLimiter,
     RateLimiterExceededException,
     RetryEngine,
@@ -82,6 +84,67 @@ class TestEnterpriseResilience(unittest.TestCase):
         retry_engine = RetryEngine(policy=RetryPolicy(max_retries=2, initial_delay_seconds=0.01))
         with self.assertRaises(ValueError):
             retry_engine.execute_with_retry(permanent_failure)
+
+    def test_07_circuit_breaker_resets_failure_count_on_success_in_closed(self):
+        cb = CircuitBreaker(failure_threshold=3, reset_timeout_seconds=1.0)
+
+        def fail_once():
+            raise RuntimeError("transient error")
+
+        for _ in range(5):
+            with self.assertRaises(RuntimeError):
+                cb.execute(fail_once)
+            with self.assertRaises(RuntimeError):
+                cb.execute(fail_once)
+            # Dos fallos seguidos de un éxito en CLOSED deben resetear _failure_count a 0
+            self.assertEqual(cb.execute(lambda: "ok"), "ok")
+            self.assertEqual(cb.state, CircuitState.CLOSED)
+            self.assertEqual(cb._failure_count, 0)
+
+    def test_08_circuit_breaker_half_open_allows_only_single_concurrent_probe(self):
+        cb = CircuitBreaker(failure_threshold=1, reset_timeout_seconds=0.03)
+        with self.assertRaises(RuntimeError):
+            cb.execute(lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+        self.assertEqual(cb.state, CircuitState.OPEN)
+
+        time.sleep(0.05)
+        self.assertEqual(cb.state, CircuitState.HALF_OPEN)
+
+        probe_started = threading.Event()
+        release_probe = threading.Event()
+        results = []
+        rejected = []
+
+        def slow_probe():
+            probe_started.set()
+            release_probe.wait(timeout=2.0)
+            return "recovered"
+
+        t1 = threading.Thread(target=lambda: results.append(cb.execute(slow_probe)))
+        t1.start()
+        self.assertTrue(probe_started.wait(timeout=2.0))
+
+        # Mientras la sonda única está en vuelo en HALF_OPEN, cualquier otra petición es rechazada
+        def competing_call():
+            try:
+                cb.execute(lambda: "should_not_run")
+            except CircuitBreakerOpenException as exc:
+                rejected.append(str(exc))
+
+        t2 = threading.Thread(target=competing_call)
+        t3 = threading.Thread(target=competing_call)
+        t2.start()
+        t3.start()
+        t2.join(timeout=2.0)
+        t3.join(timeout=2.0)
+
+        self.assertEqual(len(rejected), 2)
+        release_probe.set()
+        t1.join(timeout=2.0)
+
+        self.assertEqual(results, ["recovered"])
+        self.assertEqual(cb.state, CircuitState.CLOSED)
+        self.assertEqual(cb._failure_count, 0)
 
 
 if __name__ == "__main__":

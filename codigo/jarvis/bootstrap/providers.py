@@ -743,12 +743,18 @@ class SystemProviders:
                     risk_level=risk,
                 )
 
-            def evaluate_risk(self, name: str, arguments: dict) -> Optional[str]:
+            def evaluate_risk(
+                self,
+                name: str,
+                arguments: dict,
+                workspace_id: Optional[str] = None,
+            ) -> Optional[str]:
+                ws = (workspace_id or "").strip() or self._default_ws
                 if self._desk is not None and self._desk.get_spec(name) is not None:
                     r = self._desk.evaluate_risk(name, arguments or {})
                     return str(getattr(r, "value", r)).upper()
                 if self._integ is not None and self._integ.get_spec(name) is not None:
-                    r = self._integ.evaluate_risk(name, arguments or {}, workspace_id=self._default_ws)
+                    r = self._integ.evaluate_risk(name, arguments or {}, workspace_id=ws)
                     return str(getattr(r, "value", r)).upper()
                 spec = self.get_tool_spec(name)
                 return spec.risk_level if spec is not None else None
@@ -760,9 +766,11 @@ class SystemProviders:
                 workspace_id: str,
                 user_id: str,
                 session_id: str,
+                *,
+                confirmed: bool = False,
             ) -> HubToolExecutionResult:
                 if self._desk is not None and self._desk.get_spec(name) is not None:
-                    d_res = self._desk.execute(name, dict(arguments or {}))
+                    d_res = self._desk.execute(name, dict(arguments or {}), confirmed=bool(confirmed))
                     return HubToolExecutionResult(
                         success=bool(d_res.ok),
                         output=str(d_res.output_text or ""),

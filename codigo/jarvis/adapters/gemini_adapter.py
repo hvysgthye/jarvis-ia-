@@ -300,7 +300,6 @@ class GeminiAdapter(BaseLLMAdapter):
         if not self._api_key:
             raise RuntimeError("GEMINI_API_KEY no configurada.")
 
-        self._last_stream_tool_calls = ()
         model_name = str(request.parameters.get("model", self.default_model))
         endpoint = f"{self._base_url}/models/{model_name}:streamGenerateContent?alt=sse"
         headers = {
@@ -349,7 +348,6 @@ class GeminiAdapter(BaseLLMAdapter):
                                 )
 
         if collected_calls:
-            self._last_stream_tool_calls = tuple(collected_calls)
             yield StreamChunkEvent(
                 kind="tool_calls",
                 tool_calls=tuple(collected_calls),

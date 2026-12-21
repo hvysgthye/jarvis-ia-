@@ -392,6 +392,157 @@ def test_hub_gateway_endpoints_with_auth_disabled_override(tmp_path: Path, monke
         conv_store.close()
 
 
+def test_concurrent_streaming_has_no_shared_tool_calls_cross_contamination() -> None:
+    import concurrent.futures
+    import threading
+    import time
+
+    barrier = threading.Barrier(2, timeout=5.0)
+
+    def _gemini_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        prompt_text = body["contents"][0]["parts"][0]["text"]
+        tag = "alpha" if "ALPHA" in prompt_text else "beta"
+        # Sincronizar ambos requests para garantizar solapamiento real sobre el mismo singleton
+        barrier.wait()
+        if tag == "alpha":
+            time.sleep(0.03)
+        sse = "\n".join(
+            [
+                f"data: {json.dumps({'candidates': [{'content': {'parts': [{'text': f'tok_{tag}'}]}}]})}",
+                f"data: {json.dumps({'candidates': [{'content': {'parts': [{'functionCall': {'name': f'tool_{tag}', 'args': {'owner': tag}}}]}}]})}",
+                "data: [DONE]",
+            ]
+        )
+        return httpx.Response(200, text=sse, headers={"Content-Type": "text/event-stream"})
+
+    gemini = GeminiAdapter(
+        api_key="AIzaConcurrentTestKey123456",
+        transport=httpx.MockTransport(_gemini_handler),
+    )
+    router = ModelRouter(adapters=[gemini])
+
+    assert not hasattr(gemini, "_last_stream_tool_calls")
+    assert not hasattr(router, "_last_stream_tool_calls")
+
+    def _run_stream(label: str) -> List[ToolCallRequest]:
+        req = LLMRequest(prompt=f"Solicitud {label}", workspace_id=f"ws_{label.lower()}")
+        calls: List[ToolCallRequest] = []
+        for ev in router.generate_stream_events(req):
+            if ev.kind == "tool_calls":
+                calls.extend(ev.tool_calls)
+        return calls
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        fut_a = pool.submit(_run_stream, "ALPHA")
+        fut_b = pool.submit(_run_stream, "BETA")
+        calls_a = fut_a.result(timeout=10.0)
+        calls_b = fut_b.result(timeout=10.0)
+
+    assert len(calls_a) == 1 and calls_a[0].name == "tool_alpha" and calls_a[0].arguments == {"owner": "alpha"}
+    assert len(calls_b) == 1 and calls_b[0].name == "tool_beta" and calls_b[0].arguments == {"owner": "beta"}
+    assert not hasattr(gemini, "_last_stream_tool_calls")
+    assert not hasattr(router, "_last_stream_tool_calls")
+
+
+def test_hub_agent_evaluate_risk_propagates_real_workspace_id(tmp_path: Path) -> None:
+    from jarvis.bootstrap.configuration import SystemConfiguration
+    from jarvis.bootstrap.providers import SystemProviders
+
+    seen_workspaces: List[str] = []
+
+    class _FakeIntegrationRegistry:
+        def list_specs(self):
+            return [
+                HubToolSpec(
+                    name="ws_policy_tool",
+                    description="Herramienta con riesgo dependiente de workspace",
+                    parameters_schema={"type": "object", "properties": {}},
+                    risk_level="SAFE",
+                    summary_template="Ejecutar política workspace",
+                )
+            ]
+
+        def get_spec(self, name: str):
+            return self.list_specs()[0] if name == "ws_policy_tool" else None
+
+        def evaluate_risk(self, name: str, arguments: Dict[str, Any], *, workspace_id: str = "default_workspace"):
+            seen_workspaces.append(workspace_id)
+            return "CONFIRM" if workspace_id == "ws_strict" else "SAFE"
+
+        def execute(self, name: str, arguments: Dict[str, Any], *, workspace_id: str, user_id: str, confirmed: bool = False):
+            from types import SimpleNamespace
+
+            return SimpleNamespace(
+                ok=True,
+                output_text=f"ok:{workspace_id}",
+                data={"ws": workspace_id},
+                error=None,
+                image_base64=None,
+                image_mime_type=None,
+            )
+
+    cfg = SystemConfiguration(
+        infrastructure_mode="mock",
+        default_workspace_id="ws_relaxed",
+        db_path=str(tmp_path / "events.db"),
+    )
+    conv_store = ConversationStore(db_path=str(tmp_path / "conv.db"))
+    approvals = UnifiedApprovalService(db_path=str(tmp_path / "apr.db"))
+    llm = _ScriptedStreamLLMAdapter(
+        turns=[
+            [
+                StreamChunkEvent(
+                    kind="tool_calls",
+                    tool_calls=(ToolCallRequest(call_id="c_strict", name="ws_policy_tool", arguments={}),),
+                ),
+                StreamChunkEvent(kind="done"),
+            ],
+            [
+                StreamChunkEvent(
+                    kind="tool_calls",
+                    tool_calls=(ToolCallRequest(call_id="c_relaxed", name="ws_policy_tool", arguments={}),),
+                ),
+                StreamChunkEvent(kind="done"),
+            ],
+            [
+                StreamChunkEvent(kind="token", text="Ejecutado en ws_relaxed."),
+                StreamChunkEvent(kind="done"),
+            ],
+        ]
+    )
+
+    hub = SystemProviders.provide_hub_agent_service(
+        cfg,
+        llm_adapter=llm,
+        conversation_store=conv_store,
+        approval_service=approvals,
+        integration_registry=_FakeIntegrationRegistry(),
+    )
+
+    async def _run_turn(ws_id: str, sid: str) -> List[Any]:
+        evs = []
+        async for ev in hub.stream_chat(workspace_id=ws_id, user_id="u1", session_id=sid, message="Ejecuta", use_rag=False):
+            evs.append(ev)
+        return evs
+
+    try:
+        # En ws_strict debe pausar con CONFIRM (NO usar default_workspace=ws_relaxed)
+        strict_events = asyncio.run(_run_turn("ws_strict", "s_strict"))
+        assert strict_events[-1].data.get("paused_for_approval") is True
+
+        # En ws_relaxed debe ejecutarse directamente como SAFE
+        relaxed_events = asyncio.run(_run_turn("ws_relaxed", "s_relaxed"))
+        assert relaxed_events[-1].data.get("paused_for_approval") is not True
+        assert any(e.event == "tool_result" and e.data.get("success") is True for e in relaxed_events)
+
+        assert seen_workspaces == ["ws_strict", "ws_relaxed"]
+    finally:
+        hub.close()
+        approvals.close()
+        conv_store.close()
+
+
 def test_constitution_validator_passes_after_phase2() -> None:
     validator = ConstitutionValidator(base_path="codigo")
     report = validator.validate()

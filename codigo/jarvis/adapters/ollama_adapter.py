@@ -349,7 +349,6 @@ class OllamaAdapter(BaseLLMAdapter):
         )
 
     def generate_stream_events(self, request: LLMRequest) -> Iterator[StreamChunkEvent]:
-        self._last_stream_tool_calls = ()
         model_name = str(request.parameters.get("model", self.default_model))
         is_chat = self._use_chat_endpoint(request)
         endpoint = f"{self._host_url}/api/chat" if is_chat else f"{self._host_url}/api/generate"
@@ -430,7 +429,6 @@ class OllamaAdapter(BaseLLMAdapter):
                 model_name=model_name,
             )
         if collected_calls:
-            self._last_stream_tool_calls = tuple(collected_calls)
             yield StreamChunkEvent(
                 kind="tool_calls",
                 tool_calls=tuple(collected_calls),

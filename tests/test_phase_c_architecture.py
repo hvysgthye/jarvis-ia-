@@ -2,6 +2,7 @@ import ast
 from collections import defaultdict
 import concurrent.futures
 import os
+from pathlib import Path
 import threading
 import time
 from types import MappingProxyType
@@ -20,14 +21,20 @@ from jarvis.gateway.api import app
 # ==============================================================================
 
 
-def _find_subpackage_cycles(root_dir: str):
+_JARVIS_PACKAGE_ROOT = Path(__file__).resolve().parents[1] / "codigo" / "jarvis"
+
+
+def _find_subpackage_cycles(root_dir: str | Path):
+    root_path = Path(root_dir)
     edges = defaultdict(set)
-    for dirpath, _, files in os.walk(root_dir):
+    files_scanned = 0
+    for dirpath, _, files in os.walk(root_path):
         for fname in files:
             if not fname.endswith(".py"):
                 continue
+            files_scanned += 1
             full_path = os.path.join(dirpath, fname)
-            rel = os.path.relpath(full_path, root_dir)
+            rel = os.path.relpath(full_path, root_path)
             parts = rel.split(os.sep)
             pkg = parts[0] if len(parts) > 1 else "__root__"
             with open(full_path, "r", encoding="utf-8") as fh:
@@ -44,6 +51,8 @@ def _find_subpackage_cycles(root_dir: str):
                         tgt = node.module.split(".")[1]
                         if tgt != pkg:
                             edges[pkg].add(tgt)
+
+    assert files_scanned > 0, f"No se inspeccionaron archivos .py en {root_path}"
 
     index = [0]
     indices = {}
@@ -81,19 +90,47 @@ def _find_subpackage_cycles(root_dir: str):
     return sccs
 
 
-def test_task_c1_subpackage_import_graph_is_strict_dag():
-    """Verifica por AST (Tarjan SCC) que existen 0 ciclos entre subpaquetes de codigo/jarvis."""
-    cycles = _find_subpackage_cycles("codigo/jarvis")
+def test_task_c1_subpackage_import_graph_is_strict_dag(tmp_path, monkeypatch):
+    """Verifica por AST (Tarjan SCC) que existen 0 ciclos entre subpaquetes de codigo/jarvis desde cualquier cwd."""
+    monkeypatch.chdir(tmp_path)
+    cycles = _find_subpackage_cycles(_JARVIS_PACKAGE_ROOT)
     assert cycles == [], f"Ciclos detectados entre subpaquetes: {cycles}"
+
+    empty_dir = tmp_path / "empty_pkg"
+    empty_dir.mkdir()
+    with pytest.raises(AssertionError, match="No se inspeccionaron archivos"):
+        _find_subpackage_cycles(empty_dir)
+
+
+def test_task_c1_gateway_has_zero_imports_from_bootstrap_or_runtime():
+    """Ningún archivo de codigo/jarvis/gateway puede importar jarvis.bootstrap ni jarvis.runtime."""
+    gateway_dir = _JARVIS_PACKAGE_ROOT / "gateway"
+    forbidden_hits = []
+    files_scanned = 0
+    for py_file in sorted(gateway_dir.rglob("*.py")):
+        files_scanned += 1
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.startswith(("jarvis.bootstrap", "jarvis.runtime")):
+                        forbidden_hits.append(f"{py_file.name}:{node.lineno} -> {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                if node.module and node.module.startswith(("jarvis.bootstrap", "jarvis.runtime")):
+                    forbidden_hits.append(f"{py_file.name}:{node.lineno} -> {node.module}")
+    assert files_scanned > 0
+    assert forbidden_hits == [], f"Imports prohibidos en gateway: {forbidden_hits}"
 
 
 def test_task_c1_no_sys_path_hacks_in_jarvis_package():
     """Ningún módulo productivo bajo codigo/jarvis/ debe mutar sys.path."""
     hits = []
-    for dirpath, _, files in os.walk("codigo/jarvis"):
+    files_scanned = 0
+    for dirpath, _, files in os.walk(_JARVIS_PACKAGE_ROOT):
         for fname in files:
             if not fname.endswith(".py"):
                 continue
+            files_scanned += 1
             full_path = os.path.join(dirpath, fname)
             with open(full_path, "r", encoding="utf-8") as fh:
                 src = fh.read()
@@ -103,6 +140,7 @@ def test_task_c1_no_sys_path_hacks_in_jarvis_package():
                     if isinstance(node.value, ast.Name) and node.value.id == "sys":
                         hits.append(full_path)
                         break
+    assert files_scanned > 0, f"No se inspeccionaron archivos .py en {_JARVIS_PACKAGE_ROOT}"
     assert hits == [], f"Se encontraron mutaciones/accesos a sys.path en: {hits}"
 
 

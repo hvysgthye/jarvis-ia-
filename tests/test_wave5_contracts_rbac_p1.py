@@ -635,26 +635,27 @@ def test_p1_7_circuit_breaker_thread_safe_and_model_router_half_open_and_respons
     assert trimmed_prompt.response_format == "json_object"
 
     # 3. HALF_OPEN en generate_stream: fallo pre-primer-chunk NO cierra el breaker (lo reabre OPEN)
+    primary_key = router._breaker_key(primary)
     out1 = list(router.generate_stream(LLMRequest(prompt="ping", workspace_id="ws_ho")))
     assert out1 == ["ok_chunk"]
-    assert router._breakers["primary"].state == CircuitState.OPEN
+    assert router._breakers[primary_key].state == CircuitState.OPEN
 
     time.sleep(0.04)
-    assert router._breakers["primary"].state == CircuitState.HALF_OPEN
+    assert router._breakers[primary_key].state == CircuitState.HALF_OPEN
 
     # Primary sigue fallando antes del primer chunk -> breaker vuelve a OPEN (NO CLOSED!) y failover a backup
     out2 = list(router.generate_stream(LLMRequest(prompt="ping2", workspace_id="ws_ho")))
     assert out2 == ["ok_chunk"]
-    assert router._breakers["primary"].state == CircuitState.OPEN
+    assert router._breakers[primary_key].state == CircuitState.OPEN
 
     # Ahora primary se recupera y entrega chunk real -> HALF_OPEN transiciona a CLOSED
     time.sleep(0.04)
-    assert router._breakers["primary"].state == CircuitState.HALF_OPEN
+    assert router._breakers[primary_key].state == CircuitState.HALF_OPEN
     primary._fail_before_first = False
     primary._chunks = ["recovered_chunk"]
     out3 = list(router.generate_stream(LLMRequest(prompt="ping3", workspace_id="ws_ho")))
     assert out3 == ["recovered_chunk"]
-    assert router._breakers["primary"].state == CircuitState.CLOSED
+    assert router._breakers[primary_key].state == CircuitState.CLOSED
 
 
 def test_p1_8_step_engine_correlation_id_and_governed_tools_traces_and_caps(

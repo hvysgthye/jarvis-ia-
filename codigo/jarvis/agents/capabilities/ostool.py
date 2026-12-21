@@ -4,12 +4,14 @@ En modo mock/pruebas mantiene el simulador determinista seguro;
 en modo real delega al DesktopToolRegistry respetando el semáforo de riesgo.
 """
 
+import inspect
 import os
 from typing import Any, Optional
 
 from .base import BaseCapability
 from .contracts import CapabilityResult
 from jarvis.agents.contracts import AgentTaskRequest
+from jarvis.agents.desktop_tools.windows_apps_tool import _FORBIDDEN_DYNAMIC_OR_CHAIN_RE
 
 
 class OSToolCapability(BaseCapability):
@@ -50,15 +52,23 @@ class OSToolCapability(BaseCapability):
                     error_message="Ejecución de comandos destructivos bloqueada por política de seguridad.",
                 )
             sec_policies = dict(getattr(getattr(request, "execution_context", None), "security_policies", {}) or {})
-            if risk_val == "CONFIRM" and not sec_policies.get("user_confirmed"):
+            is_confirmed = bool(sec_policies.get("user_confirmed"))
+            if risk_val == "CONFIRM" and not is_confirmed:
                 return CapabilityResult(
                     success=False,
                     output_text="",
-                    requires_confirmation=True,
+                    data={"requires_confirmation": True},
                     confirmation_reason=f"El comando '{command}' requiere confirmación humana.",
                     error_message="Confirmación humana requerida para ejecutar comando.",
                 )
-            res = self._desktop_registry.execute("system_run_command", {"command": str(command)})
+            exec_fn = self._desktop_registry.execute
+            exec_params = inspect.signature(exec_fn).parameters
+            if "confirmed" in exec_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in exec_params.values()
+            ):
+                res = exec_fn("system_run_command", {"command": str(command)}, confirmed=is_confirmed)
+            else:
+                res = exec_fn("system_run_command", {"command": str(command)})
             return CapabilityResult(
                 success=bool(res.ok),
                 output_text=res.output_text,
@@ -67,11 +77,11 @@ class OSToolCapability(BaseCapability):
             )
 
         # Simulación determinista para modo mock/pruebas
-        if "rm " in command or "del " in command:
+        if _FORBIDDEN_DYNAMIC_OR_CHAIN_RE.search(str(command)) or "rm " in command or "del " in command:
             return CapabilityResult(
                 success=False,
                 output_text="",
-                error_message="Ejecución de comandos destructivos bloqueada por política de seguridad.",
+                error_message="Ejecución de comandos destructivos o dinámicos bloqueada por política de seguridad.",
             )
 
         if "simular_error_os" in command:

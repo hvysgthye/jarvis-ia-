@@ -75,57 +75,132 @@ _PROTECTED_PROCESSES = frozenset(
     }
 )
 
-_SAFE_READONLY_CMD_PREFIXES = (
-    "get-date",
-    "get-location",
-    "get-process",
-    "get-service",
-    "get-childitem",
-    "get-computerinfo",
-    "get-netipaddress",
-    "get-volume",
-    "get-uptime",
-    "whoami",
-    "hostname",
-    "ipconfig",
-    "ver",
-    "pwd",
-    "dir",
-    "ls",
-    "echo",
-    "git status",
-    "git log",
-    "git branch",
-    "systeminfo",
-    "tasklist",
+_SAFE_READONLY_CMD_ALLOWLIST = frozenset(
+    {
+        "get-date",
+        "get-location",
+        "get-process",
+        "get-service",
+        "get-childitem",
+        "get-computerinfo",
+        "get-netipaddress",
+        "get-volume",
+        "get-uptime",
+        "whoami",
+        "hostname",
+        "ipconfig",
+        "ver",
+        "pwd",
+        "dir",
+        "ls",
+        "echo",
+        "git status",
+        "git log",
+        "git branch",
+        "systeminfo",
+        "tasklist",
+    }
 )
 
-_BLOCKED_CMD_PATTERNS = (
-    re.compile(r"\b(?:format|diskpart|bcdedit|cipher\s+/w|sdelete|vssadmin\s+delete)\b", re.IGNORECASE),
-    re.compile(r"\breg\s+delete\b", re.IGNORECASE),
-    re.compile(r"\bshutdown\b", re.IGNORECASE),
-    re.compile(r"\bremove-item\b.*-recurse", re.IGNORECASE),
-    re.compile(r"\brm\s+-rf\b", re.IGNORECASE),
+_CONFIRM_ACTION_CMD_ALLOWLIST = frozenset(
+    {
+        "start-service",
+        "stop-service",
+        "restart-service",
+        "set-location",
+        "new-item",
+        "copy-item",
+        "move-item",
+        "rename-item",
+        "netstat",
+        "ping",
+        "nslookup",
+        "tracert",
+        "git diff",
+        "git fetch",
+        "git pull",
+        "git checkout",
+        "git add",
+        "git commit",
+        "winget",
+        "choco",
+        "pip",
+        "python",
+        "node",
+        "npm",
+    }
 )
 
-_SHELL_CHAIN_RE = re.compile(r"[;&|`<>]|\$\(")
+_FORBIDDEN_DYNAMIC_OR_CHAIN_RE = re.compile(
+    r"[;&|`<>]|\$\(|[\r\n]"
+    r"|(?:^|\s)(?:iex|invoke-expression|invoke-command|icm)\b"
+    r"|(?:^|\s)-(?:e|en|enc|enco|encod|encode|encoded|encodedcommand)\b",
+    re.IGNORECASE,
+)
+
+_ALLOWED_OS_ENV_KEYS = frozenset(
+    {
+        "SYSTEMROOT",
+        "PATH",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "SYSTEMDRIVE",
+        "COMSPEC",
+        "WINDIR",
+        "PATHEXT",
+    }
+)
+
+_BLOCKED_ENV_PREFIXES = (
+    "JARVIS_",
+    "GEMINI_",
+    "OPENAI_",
+    "ANTHROPIC_",
+    "AWS_",
+    "AZURE_",
+    "GOOGLE_",
+    "DATABASE_",
+)
+
+_BLOCKED_ENV_TOKENS = ("TOKEN", "SECRET", "PASSWORD", "KEY")
+
+
+def build_sanitized_powershell_env(source_env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+    """Construye un entorno mínimo del SO para subprocesos PowerShell sin secretos ni variables sensibles."""
+    raw_env = os.environ if source_env is None else source_env
+    safe_env: Dict[str, str] = {}
+    for key, value in raw_env.items():
+        upper_key = str(key).upper()
+        if upper_key not in _ALLOWED_OS_ENV_KEYS:
+            continue
+        if upper_key.startswith(_BLOCKED_ENV_PREFIXES):
+            continue
+        if any(tok in upper_key for tok in _BLOCKED_ENV_TOKENS):
+            continue
+        safe_env[str(key)] = str(value)
+    return safe_env
 
 
 def evaluate_command_risk(command: str) -> RiskLevel:
-    """Evalúa dinámicamente si un comando es SAFE (solo lectura), CONFIRM o BLOCKED."""
+    """Evalúa mediante allowlist estricta si un comando es SAFE (solo lectura), CONFIRM o BLOCKED."""
     clean = (command or "").strip()
     if not clean:
         return RiskLevel.BLOCKED
-    for pat in _BLOCKED_CMD_PATTERNS:
-        if pat.search(clean):
-            return RiskLevel.BLOCKED
-    if _SHELL_CHAIN_RE.search(clean):
+    if _FORBIDDEN_DYNAMIC_OR_CHAIN_RE.search(clean):
+        return RiskLevel.BLOCKED
+    tokens = clean.split()
+    if not tokens:
+        return RiskLevel.BLOCKED
+    first = tokens[0].lower()
+    first_two = f"{first} {tokens[1].lower()}" if len(tokens) >= 2 else first
+    if first_two in _SAFE_READONLY_CMD_ALLOWLIST or first in _SAFE_READONLY_CMD_ALLOWLIST:
+        return RiskLevel.SAFE
+    if first_two in _CONFIRM_ACTION_CMD_ALLOWLIST or first in _CONFIRM_ACTION_CMD_ALLOWLIST:
         return RiskLevel.CONFIRM
-    lower = clean.lower()
-    for prefix in _SAFE_READONLY_CMD_PREFIXES:
-        if lower == prefix or lower.startswith(prefix + " "):
-            return RiskLevel.SAFE
-    return RiskLevel.CONFIRM
+    return RiskLevel.BLOCKED
 
 
 def _lookup_app_paths_registry(exe_name: str) -> Optional[str]:
@@ -315,7 +390,13 @@ class WindowsAppsToolkit:
             return evaluate_command_risk(str((arguments or {}).get("command") or ""))
         return None
 
-    def execute(self, name: str, arguments: Mapping[str, Any]) -> DesktopToolInvocationResult:
+    def execute(
+        self,
+        name: str,
+        arguments: Mapping[str, Any],
+        *,
+        confirmed: bool = False,
+    ) -> DesktopToolInvocationResult:
         args = dict(arguments or {})
         try:
             if name == "apps_open":
@@ -335,7 +416,7 @@ class WindowsAppsToolkit:
             if name == "system_status":
                 return self._system_status()
             if name == "system_run_command":
-                return self._run_command(str(args.get("command") or ""))
+                return self._run_command(str(args.get("command") or ""), confirmed=bool(confirmed))
             return DesktopToolInvocationResult(ok=False, output_text="", error=f"Herramienta desconocida: {name}")
         except Exception as exc:  # noqa: BLE001
             return DesktopToolInvocationResult(ok=False, output_text="", error=f"Error en {name}: {exc}")
@@ -561,20 +642,28 @@ class WindowsAppsToolkit:
             },
         )
 
-    def _run_command(self, command: str) -> DesktopToolInvocationResult:
+    def _run_command(self, command: str, *, confirmed: bool = False) -> DesktopToolInvocationResult:
         risk = evaluate_command_risk(command)
         if risk == RiskLevel.BLOCKED:
             return DesktopToolInvocationResult(
                 ok=False,
                 output_text="",
-                error=f"BLOCKED: el comando '{command}' está prohibido por seguridad.",
+                error=f"BLOCKED: el comando '{command}' no está permitido por la allowlist de seguridad.",
             )
+        if risk == RiskLevel.CONFIRM and not confirmed:
+            return DesktopToolInvocationResult(
+                ok=False,
+                output_text="",
+                error=f"CONFIRMATION_REQUIRED: el comando '{command}' requiere aprobación explícita verificada fuera del modelo.",
+            )
+        safe_env = build_sanitized_powershell_env()
         proc = subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
             capture_output=True,
             text=True,
             timeout=20,
             check=False,
+            env=safe_env,
         )
         stdout = (proc.stdout or "").strip()
         stderr = (proc.stderr or "").strip()

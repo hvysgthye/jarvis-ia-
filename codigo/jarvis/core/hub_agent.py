@@ -13,6 +13,7 @@ import asyncio
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+import inspect
 import json
 import os
 import re
@@ -572,7 +573,13 @@ class HubAgentService:
                 effective_risk = spec.risk_level
                 eval_risk_fn = getattr(self._tools, "evaluate_risk", None)
                 if callable(eval_risk_fn):
-                    dyn = eval_risk_fn(tc.name, args_dict)
+                    eval_params = inspect.signature(eval_risk_fn).parameters
+                    if "workspace_id" in eval_params or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in eval_params.values()
+                    ):
+                        dyn = eval_risk_fn(tc.name, args_dict, workspace_id=ws)
+                    else:
+                        dyn = eval_risk_fn(tc.name, args_dict)
                     if dyn is not None:
                         effective_risk = str(getattr(dyn, "value", dyn)).strip().upper()
 
@@ -607,7 +614,13 @@ class HubAgentService:
                     t_args = dict(args_dict)
 
                     def _deferred_handler() -> HubToolExecutionResult:
-                        res = tool_catalog.execute_tool(t_name, t_args, ws, uid, sid)
+                        exec_params = inspect.signature(tool_catalog.execute_tool).parameters
+                        if "confirmed" in exec_params or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in exec_params.values()
+                        ):
+                            res = tool_catalog.execute_tool(t_name, t_args, ws, uid, sid, confirmed=True)
+                        else:
+                            res = tool_catalog.execute_tool(t_name, t_args, ws, uid, sid)
                         note_msg = (
                             f"[Acción aprobada: {t_name}] {res.output}"
                             if res.success

@@ -167,12 +167,16 @@ def _run_proactivity_tick(container: Any) -> Dict[str, int]:
     due_fired = 0
     autonomy_ticks = 0
     try:
-        runner = container.resolve("AutonomyDaemonRunner")
-        from jarvis.runtime.autonomy_daemon import DaemonLifecycleState
-
-        if getattr(runner, "_state", None) == DaemonLifecycleState.RUNNING:
-            runner.run_once([], lambda _c: None)
-            autonomy_ticks += 1
+        autonomy_cb = getattr(app.state, "autonomy_tick_callback", None) or _autonomy_tick_callback
+        if callable(autonomy_cb):
+            autonomy_ticks += int(autonomy_cb(container) or 0)
+        else:
+            runner = container.resolve("AutonomyDaemonRunner")
+            raw_state = getattr(runner, "state", getattr(runner, "_state", None))
+            state_name = str(getattr(raw_state, "value", raw_state) or "").upper()
+            if state_name == "RUNNING":
+                runner.run_once([], lambda _c: None)
+                autonomy_ticks += 1
     except Exception as exc:  # noqa: BLE001
         _logger.debug("Autonomy tick skipped/non-fatal: %s", exc)
     try:
@@ -359,6 +363,8 @@ class ContainerResolver(Protocol):
 
 _container_factory: Optional[Callable[[], Any]] = None
 _runtime_factory: Optional[Callable[[Any], Any]] = None
+_model_router_reloader: Optional[Callable[[Any], Any]] = None
+_autonomy_tick_callback: Optional[Callable[[Any], int]] = None
 _intelligence_gateway_override: Optional[IntelligenceGateway] = None
 _cockpit_service_override: Optional[CockpitTelemetryService] = None
 _default_cockpit_service = CockpitTelemetryService()
@@ -556,6 +562,18 @@ def register_runtime_factory(factory: Callable[[Any], Any]) -> None:
     """Registra la fábrica de RuntimeEngine desde la capa runtime (sin acoplamiento inverso)."""
     global _runtime_factory
     _runtime_factory = factory
+
+
+def register_model_router_reloader(reloader: Callable[[Any], Any]) -> None:
+    """Registra el callback de recarga de ModelRouter desde bootstrap (sin ciclo gateway -> bootstrap)."""
+    global _model_router_reloader
+    _model_router_reloader = reloader
+
+
+def register_autonomy_tick_callback(callback: Callable[[Any], int]) -> None:
+    """Registra el callback de tick de AutonomyDaemonRunner desde bootstrap/runtime (sin ciclo gateway -> runtime)."""
+    global _autonomy_tick_callback
+    _autonomy_tick_callback = callback
 
 
 def _is_auth_enabled() -> bool:
@@ -874,12 +892,23 @@ def get_container():
     return app.state.container
 
 
-def create_gateway_app(container_factory: Optional[Callable[[], Any]] = None) -> FastAPI:
-    """Configura la fábrica de contenedores y devuelve la instancia FastAPI del Gateway."""
+def create_gateway_app(
+    container_factory: Optional[Callable[[], Any]] = None,
+    *,
+    model_router_reloader: Optional[Callable[[Any], Any]] = None,
+    autonomy_tick_callback: Optional[Callable[[Any], int]] = None,
+) -> FastAPI:
+    """Configura la fábrica de contenedores y callbacks inyectados del Gateway."""
     if container_factory is not None:
         register_container_factory(container_factory)
         if hasattr(app.state, "container"):
             delattr(app.state, "container")
+    if model_router_reloader is not None:
+        register_model_router_reloader(model_router_reloader)
+        app.state.model_router_reloader = model_router_reloader
+    if autonomy_tick_callback is not None:
+        register_autonomy_tick_callback(autonomy_tick_callback)
+        app.state.autonomy_tick_callback = autonomy_tick_callback
     return app
 
 
@@ -5503,15 +5532,9 @@ async def hub_update_connections(
 
         if any(k in env_updates for k in ("JARVIS_LLM_PROVIDER", "GEMINI_API_KEY", "JARVIS_OLLAMA_MODEL")):
             try:
-                from jarvis.bootstrap.configuration import SystemConfiguration
-                from jarvis.bootstrap.providers import SystemProviders
-
-                router = container.resolve("ModelRouter")
-                if getattr(container.config, "infrastructure_mode", "mock") == "real" and hasattr(router, "_adapters"):
-                    fresh_router = SystemProviders.provide_model_router(SystemConfiguration.from_env())
-                    if hasattr(fresh_router, "_adapters"):
-                        router._adapters = list(fresh_router._adapters)
-                        router._breakers = dict(fresh_router._breakers)
+                reloader = getattr(app.state, "model_router_reloader", None) or _model_router_reloader
+                if callable(reloader):
+                    reloader(container)
             except Exception as exc:  # noqa: BLE001
                 _logger.debug("Live ModelRouter reload skipped: %s", exc)
 
