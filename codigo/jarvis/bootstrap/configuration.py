@@ -14,6 +14,8 @@ import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, Tuple
 
+from jarvis.persistence.database_registry import CANONICAL_DB_FILENAMES, DatabaseRegistry
+
 
 _VALID_LLM_PROVIDERS = frozenset({"mock", "gemini", "ollama", "router"})
 
@@ -77,6 +79,7 @@ class SystemConfiguration:
     execution_timeout_seconds: float = 30.0
     memory_enabled: bool = True
     event_bus_enabled: bool = True
+    data_dir: str = "data"
     db_path: str = "data/jarvis_events.db"
     vector_db_path: str = "data/jarvis_vectors.db"
     telemetry_db_path: str = "data/jarvis_telemetry.db"
@@ -84,10 +87,46 @@ class SystemConfiguration:
     autonomy_db_path: str = "data/autonomy.db"
     sync_outbox_db_path: str = "data/sync_outbox.db"
     approvals_db_path: str = "data/jarvis_approvals.db"
+    notifications_db_path: str = "data/jarvis_notifications.db"
+    cognitive_memory_db_path: str = "data/jarvis_cognitive_memory.db"
+    secrets_db_path: str = "data/jarvis_secrets.db"
     allowed_folders: Tuple[str, ...] = field(default_factory=tuple)
     obsidian_vault_path: str = ""
     chrome_cdp_url: str = ""
     custom_settings: Dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def database_registry(self) -> DatabaseRegistry:
+        """Devuelve el DatabaseRegistry canónico alineado al directorio de datos activo."""
+        anchor_dir = (self.data_dir or "data").strip() or "data"
+        if (
+            anchor_dir == "data"
+            and self.db_path
+            and self.db_path != ":memory:"
+            and not str(self.db_path).startswith("file:")
+        ):
+            parent = os.path.dirname(self.db_path)
+            if parent and os.path.normpath(parent) != "data":
+                anchor_dir = parent
+
+        field_map = {
+            "events": self.db_path,
+            "vector": self.vector_db_path,
+            "telemetry": self.telemetry_db_path,
+            "rag": self.rag_db_path,
+            "sync_outbox": self.sync_outbox_db_path,
+            "autonomy": self.autonomy_db_path,
+            "approvals": self.approvals_db_path,
+            "notifications": self.notifications_db_path,
+            "cognitive_memory": self.cognitive_memory_db_path,
+            "secrets": self.secrets_db_path,
+        }
+        overrides: Dict[str, Optional[str]] = {}
+        for name, val in field_map.items():
+            default_rel = f"data/{CANONICAL_DB_FILENAMES[name]}"
+            if val and (val != default_rel or anchor_dir == "data"):
+                overrides[name] = val
+        return DatabaseRegistry.from_data_dir(data_dir=anchor_dir, overrides=overrides)
 
     @classmethod
     def default(cls) -> "SystemConfiguration":
@@ -133,13 +172,18 @@ class SystemConfiguration:
         fallbacks = tuple(p.strip().lower() for p in raw_fallbacks.split(",") if p.strip())
         if not fallbacks and fallback_prov:
             fallbacks = (fallback_prov,)
-        db_path = os.environ.get("JARVIS_DB_PATH", "data/jarvis_events.db")
-        vector_db_path = os.environ.get("JARVIS_VECTOR_DB_PATH", "data/jarvis_vectors.db")
-        telemetry_db_path = os.environ.get("JARVIS_TELEMETRY_DB_PATH", "data/jarvis_telemetry.db")
-        rag_db_path = os.environ.get("JARVIS_RAG_DB_PATH", "data/rag_local.db")
-        autonomy_db_path = os.environ.get("JARVIS_AUTONOMY_DB_PATH", "data/autonomy.db")
-        sync_outbox_db_path = os.environ.get("JARVIS_SYNC_OUTBOX_DB_PATH", "data/sync_outbox.db")
-        approvals_db_path = os.environ.get("JARVIS_APPROVALS_DB_PATH", "data/jarvis_approvals.db")
+        db_registry = DatabaseRegistry.from_env(default_data_dir="data")
+        data_dir = db_registry.data_dir
+        db_path = db_registry.events
+        vector_db_path = db_registry.vector
+        telemetry_db_path = db_registry.telemetry
+        rag_db_path = db_registry.rag
+        autonomy_db_path = db_registry.autonomy
+        sync_outbox_db_path = db_registry.sync_outbox
+        approvals_db_path = db_registry.approvals
+        notifications_db_path = db_registry.notifications
+        cognitive_memory_db_path = db_registry.cognitive_memory
+        secrets_db_path = db_registry.secrets
 
         env_norm = (env or "").strip().lower()
         host_norm = os.environ.get("JARVIS_HOST", "127.0.0.1").strip().lower()
@@ -183,6 +227,7 @@ class SystemConfiguration:
             max_context_tokens=max_ctx,
             llm_fallback_providers=fallbacks,
             personal_local_mode=personal_local_mode,
+            data_dir=data_dir,
             db_path=db_path,
             vector_db_path=vector_db_path,
             telemetry_db_path=telemetry_db_path,
@@ -190,6 +235,9 @@ class SystemConfiguration:
             autonomy_db_path=autonomy_db_path,
             sync_outbox_db_path=sync_outbox_db_path,
             approvals_db_path=approvals_db_path,
+            notifications_db_path=notifications_db_path,
+            cognitive_memory_db_path=cognitive_memory_db_path,
+            secrets_db_path=secrets_db_path,
             allowed_folders=allowed_folders,
             obsidian_vault_path=obsidian_vault_path,
             chrome_cdp_url=chrome_cdp_url,

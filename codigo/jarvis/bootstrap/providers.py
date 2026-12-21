@@ -133,6 +133,10 @@ class SystemProviders:
         if explicit:
             return explicit
         if config.infrastructure_mode == "real":
+            reg_map = config.database_registry.as_dict()
+            for candidate in reg_map.values():
+                if os.path.basename(candidate) == filename:
+                    return candidate
             if (
                 config.db_path
                 and config.db_path != ":memory:"
@@ -140,7 +144,7 @@ class SystemProviders:
                 and os.path.dirname(config.db_path)
             ):
                 return str(Path(config.db_path).parent / filename)
-            return str(Path("data") / filename)
+            return str(Path(config.data_dir or "data") / filename)
         # Modo mock/test: evitar escribir artefactos en ./data del repositorio
         return str(Path(tempfile.gettempdir()) / "jarvis_runtime_ephemeral" / filename)
 

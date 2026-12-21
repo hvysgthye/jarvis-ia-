@@ -424,3 +424,92 @@ def test_interactive_login_session_survives_container_restart_while_bootstrap_to
             delattr(app.state, "container")
         c2.shutdown_resources()
         WorkspaceRegistry.unregister(ws_id)
+
+
+def test_database_registry_unified_paths_and_backup_manager_covers_all_10_sqlite_dbs(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """ARCH-03: DatabaseRegistry unifica las 10 DBs SQLite y BackupManager respalda/restaura todas en manifest.json."""
+    import os
+    from jarvis.bootstrap.configuration import DatabaseRegistry
+    from jarvis.events.persistent_event_store import PersistentEventStore
+    from jarvis.mcp.local_server import resolve_local_mcp_vector_db
+    from jarvis.memory.store import CognitiveMemoryStore
+    from jarvis.persistence.database_registry import CANONICAL_DB_ENV_VARS, CANONICAL_DB_FILENAMES
+
+    # 1. Defaults canónicos consistentes en configuration.py, local_server.py, PersistentEventStore y CognitiveMemoryStore
+    for env_var in (*CANONICAL_DB_ENV_VARS.values(), "JARVIS_DATA_DIR"):
+        monkeypatch.delenv(env_var, raising=False)
+
+    cfg_default = SystemConfiguration.from_env()
+    reg_default = cfg_default.database_registry
+    assert set(reg_default.as_dict().keys()) == set(CANONICAL_DB_FILENAMES.keys())
+    assert len(reg_default.as_dict()) == 10
+    for name, fname in CANONICAL_DB_FILENAMES.items():
+        assert reg_default.as_dict()[name] == f"data/{fname}"
+
+    import inspect
+
+    assert inspect.signature(PersistentEventStore.__init__).parameters["db_path"].default == "data/jarvis_events.db"
+    assert (
+        inspect.signature(CognitiveMemoryStore.__init__).parameters["db_path"].default
+        == "data/jarvis_cognitive_memory.db"
+    )
+
+    fake_repo = tmp_path / "repo_fake"
+    mcp_vec = resolve_local_mcp_vector_db(fake_repo)
+    assert os.path.normpath(mcp_vec) == os.path.normpath(str(fake_repo / "data" / "jarvis_vectors.db"))
+
+    # 2. BackupManager conectado vía DependencyContainer respalda las 10 DBs activas sin mezclar raíz con data/
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("JARVIS_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("JARVIS_INFRA_MODE", "real")
+    monkeypatch.setenv("JARVIS_LLM_PROVIDER", "mock")
+
+    cfg_real = SystemConfiguration.from_env()
+    reg_real = cfg_real.database_registry
+    assert isinstance(reg_real, DatabaseRegistry)
+    for name, db_path in reg_real.as_dict().items():
+        assert os.path.dirname(os.path.abspath(db_path)) == os.path.abspath(str(data_dir))
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS sentinel (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+            conn.execute("INSERT OR REPLACE INTO sentinel (k, v) VALUES ('state', ?)", (f"V1_{name}",))
+            conn.commit()
+
+    container = DependencyContainer.build_default(cfg_real)
+    try:
+        bm: BackupManager = container.resolve("BackupManager")
+        bundle = bm.create_multi_db_bundle(backup_dir=str(tmp_path / "backups"))
+        assert bundle["integrity_ok"] is True
+
+        manifest_path = Path(bundle["path"]) / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        sqlite_entries = [e for e in manifest["files"] if e["kind"] == "sqlite_db"]
+        manifest_labels = {e["label"] for e in sqlite_entries}
+
+        assert manifest_labels == set(CANONICAL_DB_FILENAMES.keys())
+        assert len(sqlite_entries) == 10
+        expected_dir = os.path.normcase(os.path.normpath(os.path.abspath(str(data_dir))))
+        for entry in sqlite_entries:
+            orig_norm = os.path.normpath(os.path.abspath(entry["original_path"]))
+            assert entry["original_path"] == orig_norm
+            assert os.path.normcase(os.path.dirname(orig_norm)) == expected_dir
+
+        # Mutar las 10 DBs y verificar restauración completa desde el bundle
+        for name, db_path in reg_real.as_dict().items():
+            with sqlite3.connect(db_path) as conn:
+                conn.execute("UPDATE sentinel SET v = ? WHERE k = 'state'", (f"MUTATED_{name}",))
+                conn.commit()
+
+        restored = bm.restore_bundle(bundle["path"])
+        assert restored["integrity_ok"] is True
+        assert restored["restored_count"] >= 10
+        for name, db_path in reg_real.as_dict().items():
+            with sqlite3.connect(db_path) as conn:
+                val = conn.execute("SELECT v FROM sentinel WHERE k = 'state'").fetchone()[0]
+                assert val == f"V1_{name}"
+    finally:
+        container.shutdown_resources()
+        WorkspaceRegistry.configure_persistence(None)

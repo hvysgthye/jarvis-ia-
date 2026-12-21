@@ -9,6 +9,12 @@ from .sqlite_snapshot_engine import SQLiteSnapshotEngine
 from .mission_persistence import MissionPersistenceManager
 from .recovery import RecoveryEngine
 from .backup import BackupManager
+from .database_registry import (
+    CANONICAL_DB_ENV_VARS,
+    CANONICAL_DB_FILENAMES,
+    CANONICAL_DB_NAMES,
+    DatabaseRegistry,
+)
 from .sqlite_utils import open_sqlite, try_vacuum_and_checkpoint
 
 __all__ = [
@@ -20,6 +26,10 @@ __all__ = [
     "MissionPersistenceManager",
     "RecoveryEngine",
     "BackupManager",
+    "DatabaseRegistry",
+    "CANONICAL_DB_FILENAMES",
+    "CANONICAL_DB_ENV_VARS",
+    "CANONICAL_DB_NAMES",
     "open_sqlite",
     "try_vacuum_and_checkpoint",
 ]

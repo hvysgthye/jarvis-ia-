@@ -28,7 +28,7 @@ def _normalize_payload(obj: Any) -> Any:
     return str(obj)
 
 class PersistentEventStore(EventStore):
-    def __init__(self, db_path: str = "events.db"):
+    def __init__(self, db_path: str = "data/jarvis_events.db"):
         self.db_path = db_path
         self._lock = threading.RLock()
         self._connections: List[sqlite3.Connection] = []

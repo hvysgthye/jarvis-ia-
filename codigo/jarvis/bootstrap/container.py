@@ -115,6 +115,8 @@ class DependencyContainer:
 
         # 1. Registrar Configuracion y Observabilidad
         container.register_instance("SystemConfiguration", cfg)
+        db_registry = cfg.database_registry
+        container.register_instance("DatabaseRegistry", db_registry)
         cfg.validate_production_readiness()
         
         if cfg.infrastructure_mode == 'real':
@@ -122,10 +124,10 @@ class DependencyContainer:
             from jarvis.events.workspace_registry import WorkspaceRegistry
             from jarvis.observability.metrics import SQLiteMetricsEngine
             from jarvis.observability.logger import SQLiteLogger
-            WorkspaceRegistry.configure_persistence(cfg.db_path)
-            container.register_instance('EventStore', PersistentEventStore(db_path=cfg.db_path))
-            container.register_instance('MetricsEngine', SQLiteMetricsEngine(db_path=getattr(cfg, "telemetry_db_path", "telemetry.db")))
-            container.register_instance('Logger', SQLiteLogger(db_path=getattr(cfg, "telemetry_db_path", "telemetry.db")))
+            WorkspaceRegistry.configure_persistence(db_registry.events)
+            container.register_instance('EventStore', PersistentEventStore(db_path=db_registry.events))
+            container.register_instance('MetricsEngine', SQLiteMetricsEngine(db_path=db_registry.telemetry))
+            container.register_instance('Logger', SQLiteLogger(db_path=db_registry.telemetry))
         else:
             from jarvis.events import InMemoryEventStore
             from jarvis.observability.metrics import MetricsEngine
@@ -264,25 +266,18 @@ class DependencyContainer:
 
         backup_retention = int(os.environ.get("JARVIS_BACKUP_RETENTION", "7") or 7)
         if cfg.infrastructure_mode == "real":
-            extra_dbs = {
-                "vector": cfg.vector_db_path,
-                "telemetry": getattr(cfg, "telemetry_db_path", "telemetry.db"),
-                "rag": SystemProviders._resolve_sqlite_sibling(cfg, "JARVIS_RAG_DB_PATH", "rag_local.db"),
-                "sync_outbox": SystemProviders._resolve_sqlite_sibling(
-                    cfg, "JARVIS_SYNC_OUTBOX_DB_PATH", "sync_outbox.db"
-                ),
-            }
+            bm_registry = db_registry
             bm_vault_path = vault_path
         else:
-            extra_dbs = {}
+            bm_registry = None
             bm_vault_path = None
         container.register_factory(
             "BackupManager",
-            lambda c, _ret=backup_retention, _extra=extra_dbs, _vp=bm_vault_path: BackupManager(
-                db_path=cfg.db_path if cfg.infrastructure_mode == "real" else None,
+            lambda c, _ret=backup_retention, _reg=bm_registry, _vp=bm_vault_path: BackupManager(
+                db_path=_reg.events if _reg is not None else None,
                 max_backups=_ret,
-                extra_db_paths=_extra,
                 vault_path=_vp,
+                database_registry=_reg,
             ),
             Scope.SINGLETON,
         )

@@ -18,7 +18,7 @@ class IMemoryStore(ABC):
 
 
 class CognitiveMemoryStore(IMemoryStore):
-    def __init__(self, db_path: str = "cognitive_memory.db"):
+    def __init__(self, db_path: str = "data/jarvis_cognitive_memory.db"):
         self.db_path = db_path
         self._lock = threading.RLock()
         self._simulate_checkpoint_failure_for_test = False

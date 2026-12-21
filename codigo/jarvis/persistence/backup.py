@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from jarvis.memory.governance import MemoryGovernanceController
 from .contracts import BackupMetadata
+from .database_registry import DatabaseRegistry
 from .snapshot import SnapshotEngine
 from .sqlite_utils import open_sqlite
 
@@ -61,12 +62,19 @@ class BackupManager:
         extra_db_paths: Optional[Dict[str, str]] = None,
         vault_path: Optional[str] = None,
         tombstone_paths: Optional[List[str]] = None,
+        database_registry: Optional[DatabaseRegistry] = None,
     ):
         self._snapshot_engine = snapshot_engine
-        self._db_path = db_path
+        self._database_registry: Optional[DatabaseRegistry] = database_registry
+        self._db_path = db_path or (database_registry.events if database_registry is not None else None)
         self._backup_dir = backup_dir
         self._max_backups = max(1, int(max_backups))
-        self._extra_db_paths: Dict[str, str] = dict(extra_db_paths or {})
+        merged_extra: Dict[str, str] = {}
+        if database_registry is not None:
+            merged_extra.update(database_registry.extra_dbs())
+        if extra_db_paths:
+            merged_extra.update(extra_db_paths)
+        self._extra_db_paths: Dict[str, str] = merged_extra
         self._vault_path: Optional[str] = vault_path
         self._tombstone_paths: List[str] = list(tombstone_paths or [])
         self._backups: Dict[str, BackupMetadata] = {}
@@ -265,11 +273,26 @@ class BackupManager:
         tombstone_paths: Optional[List[str]] = None,
     ) -> Tuple[Dict[str, str], List[str], Optional[str]]:
         db_map: Dict[str, str] = {}
-        if self._db_path and os.path.isfile(self._db_path):
-            db_map["jarvis"] = os.path.abspath(self._db_path)
+        seen_realpaths: Set[str] = set()
+
+        def _register_db(label: str, path: Optional[str]) -> None:
+            if not path or not os.path.isfile(path) or _is_forbidden_secret_key_path(path):
+                return
+            norm_path = os.path.normpath(os.path.abspath(path))
+            real_key = os.path.normcase(os.path.realpath(norm_path))
+            if real_key in seen_realpaths:
+                return
+            seen_realpaths.add(real_key)
+            db_map[str(label)] = norm_path
+
+        if self._database_registry is not None:
+            for label, path in self._database_registry.as_dict().items():
+                _register_db(label, path)
+        elif self._db_path:
+            _register_db("jarvis", self._db_path)
+
         for label, path in {**self._extra_db_paths, **(extra_db_paths or {})}.items():
-            if path and os.path.isfile(path) and not _is_forbidden_secret_key_path(path):
-                db_map[str(label)] = os.path.abspath(path)
+            _register_db(str(label), path)
 
         seen_tombs: set[str] = set()
         tomb_list: List[str] = []
@@ -278,14 +301,14 @@ class BackupManager:
             candidate_tombs.append(f"{dbp}.tombstones.jsonl")
         for tp in candidate_tombs:
             if tp and os.path.isfile(tp) and not _is_forbidden_secret_key_path(tp):
-                ap = os.path.abspath(tp)
+                ap = os.path.normpath(os.path.abspath(tp))
                 if ap not in seen_tombs:
                     seen_tombs.add(ap)
                     tomb_list.append(ap)
 
         resolved_vault = vault_path or self._vault_path
         if resolved_vault and os.path.isfile(resolved_vault) and not _is_forbidden_secret_key_path(resolved_vault):
-            resolved_vault = os.path.abspath(resolved_vault)
+            resolved_vault = os.path.normpath(os.path.abspath(resolved_vault))
         else:
             resolved_vault = None
 
@@ -398,6 +421,10 @@ class BackupManager:
         """Conjunto canónico (realpath + normcase) de todas las rutas registradas en este BackupManager."""
         allowed: Set[str] = set()
         db_paths: List[str] = []
+        if self._database_registry is not None:
+            for p in self._database_registry.as_dict().values():
+                if p:
+                    db_paths.append(p)
         if self._db_path:
             db_paths.append(self._db_path)
         for p in self._extra_db_paths.values():
