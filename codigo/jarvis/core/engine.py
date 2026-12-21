@@ -39,7 +39,6 @@ from .services import CoreServices
 from jarvis.events.subscribers import EventSubscriber, SubscriberPool
 from jarvis.observability.tracing import DistributedTracing
 from jarvis.resilience.circuit_breaker import CircuitBreaker, CircuitBreakerOpenException
-from jarvis.resilience.contracts import CircuitState
 
 _core_logger = logging.getLogger(__name__)
 

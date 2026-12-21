@@ -11,6 +11,8 @@ import secrets
 import time
 import uuid
 from typing import Any, Dict, Mapping, Optional
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from .contracts import SecurityEvent
 
 
@@ -28,6 +30,7 @@ class EventSigner:
     """Firmador autenticado de auditoría y planes ADR-002 mediante HMAC-SHA256 en tiempo constante."""
 
     _process_fallback_key: bytes = secrets.token_bytes(32)
+    _derived_master_keys: Dict[str, bytes] = {}
 
     @classmethod
     def _resolve_key(cls, secret_key: Optional[str] = None) -> bytes:
@@ -38,6 +41,21 @@ class EventSigner:
             return env_key.encode("utf-8")
         if os.environ.get("JARVIS_ENV", "test").strip().lower() == "production":
             raise ValueError("JARVIS_EVENT_SIGNING_KEY is required in production.")
+        master_key = os.environ.get("JARVIS_SECRET_MASTER_KEY", "").strip()
+        if master_key:
+            cached = cls._derived_master_keys.get(master_key)
+            if cached is not None:
+                return cached
+            derived = HKDF(
+                algorithm=hashes.SHA256(),
+                length=32,
+                salt=b"jarvis-event-signer-v1",
+                info=b"jarvis-event-signing-key",
+            ).derive(master_key.encode("utf-8"))
+            if len(cls._derived_master_keys) >= 16:
+                cls._derived_master_keys.clear()
+            cls._derived_master_keys[master_key] = derived
+            return derived
         return cls._process_fallback_key
 
     @classmethod

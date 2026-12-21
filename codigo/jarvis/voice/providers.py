@@ -21,7 +21,7 @@ import struct
 import subprocess
 import threading
 import time
-from typing import Any, Callable, List, Optional, Sequence
+from typing import Any, Callable, List, Optional, Sequence, Tuple
 import wave
 
 from .contracts import (
@@ -847,3 +847,72 @@ class LoopbackPCMTestingVoiceProvider(LocalSTTProvider, LocalTTSProvider):
             latency_ms=round((time.perf_counter() - t0) * 1000.0, 4),
             provider_name=self.provider_name,
         )
+
+
+def pcm16_to_wav_bytes(pcm_bytes: bytes, sample_rate_hz: int = 16_000) -> bytes:
+    """Empaqueta bytes PCM int16 mono a flujo WAV completo en memoria."""
+    frame = PCMFrame(
+        samples_bytes=pcm_bytes or b"",
+        sample_rate_hz=max(8_000, int(sample_rate_hz)),
+        channels=1,
+        sample_width_bytes=2,
+    )
+    return pcm_frames_to_wav_bytes((frame,))
+
+
+def decode_audio_payload_to_pcm16(
+    raw_bytes: bytes,
+    mime_type: str = "audio/wav",
+    default_sample_rate: int = 16_000,
+) -> Tuple[bytes, int]:
+    """Extrae muestras PCM int16 desde WAV o PCM crudo sin fallar si el formato es WebM/desconocido."""
+    if not raw_bytes:
+        return b"", max(8_000, int(default_sample_rate))
+    mime_lower = (mime_type or "").strip().lower()
+    if raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WAVE":
+        try:
+            with wave.open(io.BytesIO(raw_bytes), "rb") as wf:
+                rate = max(8_000, int(wf.getframerate() or default_sample_rate))
+                channels = max(1, int(wf.getnchannels() or 1))
+                width = max(1, int(wf.getsampwidth() or 2))
+                frames = wf.readframes(wf.getnframes())
+                if width == 2 and channels == 1:
+                    return frames, rate
+                if width == 2 and channels > 1:
+                    n_samples = len(frames) // (2 * channels)
+                    unpacked = struct.unpack(f"<{n_samples * channels}h", frames[: n_samples * 2 * channels])
+                    mono = [
+                        int(sum(unpacked[i : i + channels]) / channels)
+                        for i in range(0, len(unpacked), channels)
+                    ]
+                    return struct.pack(f"<{len(mono)}h", *mono), rate
+                return frames, rate
+        except Exception:  # noqa: BLE001
+            pass
+    if "pcm" in mime_lower or "wav" in mime_lower:
+        return raw_bytes, max(8_000, int(default_sample_rate))
+    return raw_bytes, max(8_000, int(default_sample_rate))
+
+
+def synthesize_tts_wav_with_fallback(
+    text: str,
+    tts_provider: Optional[LocalTTSProvider] = None,
+    *,
+    sample_rate_hz: int = 16_000,
+) -> Tuple[bytes, str]:
+    """Sintetiza respuesta a WAV usando PiperTTSProvider cuando está disponible o fallback WAV limpio."""
+    clean = (text or "").strip()
+    if tts_provider is not None:
+        try:
+            rep = tts_provider.check_availability()
+            if rep.status == VoiceAvailabilityStatus.PASS and clean:
+                chunk = tts_provider.synthesize_clause(clean[:800], clause_index=0)
+                if chunk.pcm_bytes:
+                    wav = pcm16_to_wav_bytes(chunk.pcm_bytes, sample_rate_hz=chunk.sample_rate_hz)
+                    return wav, str(tts_provider.provider_name)
+        except Exception as exc:  # noqa: BLE001
+            _logger.debug("TTS provider fallback activado: %s", exc)
+
+    # Degradación limpia: WAV silencioso/breve válido cuando no hay pesos .onnx instalados
+    tone = generate_pcm_tone_frame(duration_ms=40.0, sample_rate_hz=sample_rate_hz, frequency_hz=440.0, amplitude=0.0)
+    return pcm16_to_wav_bytes(tone.samples_bytes, sample_rate_hz=sample_rate_hz), "fallback_wav"

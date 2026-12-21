@@ -101,33 +101,58 @@ class Orchestrator:
                     data=swarm_data,
                 )
 
+            if isinstance(plan.intent, str):
+                raw_msg = plan.intent
+            elif hasattr(plan.intent, "entities") and isinstance(plan.intent.entities, dict):
+                raw_msg = str(plan.intent.entities.get("raw_message") or "")
+            else:
+                raw_msg = ""
+
             max_steps = 3
             current_step = context.session_metadata.get("start_step", 0)
             last_result = None
+            selected_target = str(context.session_metadata.get("target") or plan.assigned_target)
 
             while current_step < max_steps:
                 current_step += 1
 
-                # 1. Reasoning
+                # 1. Reasoning (omitir llamada ciega al LLM en conversación directa)
                 target_val = context.session_metadata.get("target") or plan.assigned_target
-                cap_reg = getattr(self._agent_engine, "capability_registry", None)
-                registered_caps = (
-                    list(cap_reg.list_capabilities())
-                    if cap_reg is not None and hasattr(cap_reg, "list_capabilities")
-                    else []
+                is_direct_conversation = (
+                    target_val == "LLM_CAPABILITY"
+                    and not context.session_metadata.get("use_reasoning")
+                    and not context.session_metadata.get("allow_retry")
                 )
-                reasoning_context: Dict[str, Any] = {"target": target_val, "step": current_step}
-                if registered_caps:
-                    reasoning_context["allowed_capabilities"] = registered_caps
-                    
-                reasoning_plan = cognitive_engine.reasoning.execute_reasoning_pipeline(
-                    target_goal=plan.intent.intent_type.name,
-                    context_data=reasoning_context,
-                    workspace_id=context.workspace_id,
-                )
+                if is_direct_conversation:
+                    selected_target = "LLM_CAPABILITY"
+                    task_params: Dict[str, Any] = {}
+                    hypothesis_desc = raw_msg or "Conversación directa"
+                else:
+                    cap_reg = getattr(self._agent_engine, "capability_registry", None)
+                    registered_caps = (
+                        list(cap_reg.list_capabilities())
+                        if cap_reg is not None and hasattr(cap_reg, "list_capabilities")
+                        else []
+                    )
+                    reasoning_context: Dict[str, Any] = {
+                        "target": target_val,
+                        "step": current_step,
+                        "user_message": raw_msg,
+                        "memories": memory_snippets[:5],
+                    }
+                    if registered_caps:
+                        reasoning_context["allowed_capabilities"] = registered_caps
+
+                    reasoning_plan = cognitive_engine.reasoning.execute_reasoning_pipeline(
+                        target_goal=raw_msg or plan.intent.intent_type.name,
+                        context_data=reasoning_context,
+                        workspace_id=context.workspace_id,
+                    )
+                    selected_target = reasoning_plan.selected_hypothesis.target_capability
+                    task_params = dict(reasoning_plan.selected_hypothesis.parameters or {})
+                    hypothesis_desc = reasoning_plan.selected_hypothesis.description
 
                 # 2. Agent Execution
-                task_params = dict(reasoning_plan.selected_hypothesis.parameters or {})
                 _internal_meta_keys = {
                     "correlation_id",
                     "causation_id",
@@ -159,7 +184,6 @@ class Orchestrator:
                 proof_sig = str(session_meta.get("confirmation_proof") or "")
                 confirmed_by = str(session_meta.get("confirmed_by") or "")
                 confirmed_target = str(session_meta.get("confirmed_target") or "")
-                selected_target = reasoning_plan.selected_hypothesis.target_capability
 
                 server_confirmed = bool(
                     proof_sig
@@ -182,23 +206,16 @@ class Orchestrator:
                         "confirmation_proof": proof_sig,
                     }
 
-                if isinstance(plan.intent, str):
-                    raw_msg = plan.intent
-                elif hasattr(plan.intent, "entities") and isinstance(plan.intent.entities, dict):
-                    raw_msg = str(plan.intent.entities.get("raw_message") or "")
-                else:
-                    raw_msg = ""
-
                 if selected_target == "LLM_CAPABILITY" and not task_params.get("prompt"):
-                    task_params["prompt"] = raw_msg or reasoning_plan.selected_hypothesis.description
+                    task_params["prompt"] = raw_msg or hypothesis_desc
 
                 task_objective = (
-                    (raw_msg or reasoning_plan.selected_hypothesis.description)
+                    (raw_msg or hypothesis_desc)
                     if (
                         selected_target.startswith(("skill:", "mcp:"))
                         or selected_target in ("GMAIL_CAPABILITY", "GDRIVE_CAPABILITY", "WHATSAPP_CAPABILITY")
                     )
-                    else reasoning_plan.selected_hypothesis.description
+                    else hypothesis_desc
                 )
 
                 task_req = AgentTaskRequest(
@@ -220,14 +237,14 @@ class Orchestrator:
                 span_ctx = DistributedTracing.create_child_span(trace_ctx) if trace_ctx else None
 
                 if getattr(self, "_logger_ext", None):
-                    self._logger_ext.info(f"Executing step {current_step}: {reasoning_plan.selected_hypothesis.target_capability}", trace_ctx=span_ctx)
+                    self._logger_ext.info(f"Executing step {current_step}: {selected_target}", trace_ctx=span_ctx)
                 
                 t0 = time.time()
                 agent_result = self._agent_engine.execute_task(task_req)
                 t1 = time.time()
                 
                 if getattr(self, "_metrics_ext", None):
-                    self._metrics_ext.record_metric("agent_execution_time", (t1 - t0) * 1000, "ms", tags={"target": reasoning_plan.selected_hypothesis.target_capability, "step": str(current_step), "trace_id": getattr(span_ctx, "trace_id", None), "span_id": getattr(span_ctx, "span_id", None)})
+                    self._metrics_ext.record_metric("agent_execution_time", (t1 - t0) * 1000, "ms", tags={"target": selected_target, "step": str(current_step), "trace_id": getattr(span_ctx, "trace_id", None), "span_id": getattr(span_ctx, "span_id", None)})
 
                 if getattr(self, "_logger_ext", None):
                     self._logger_ext.info(f"Step {current_step} completed with success={agent_result.success}", trace_ctx=span_ctx)
@@ -239,27 +256,30 @@ class Orchestrator:
                     )
 
                 # 3. Reflection & 4. Cognitive Decision
-                reflection_context = {
-                    "allow_retry": context.session_metadata.get("allow_retry", False),
-                }
-                try:
-                    reflection_report = cognitive_engine.reflection.generate_reflection(
-                        mission_id=corr_id,
-                        success=agent_result.success,
-                        execution_steps_count=current_step,
-                        result_data=reflection_context,
-                        workspace_id=context.workspace_id,
-                    )
-                    decision = cognitive_engine.evaluate_reflection(reflection_report, current_step, max_steps)
-                except (ValueError, TypeError) as refl_err:
-                    if not agent_result.success:
-                        raise
-                    if getattr(self, "_logger_ext", None):
-                        self._logger_ext.warning(
-                            f"Reflection degraded gracefully after successful step {current_step}: {refl_err}",
-                            trace_ctx=span_ctx,
-                        )
+                if is_direct_conversation and agent_result.success:
                     decision = "SUCCESS"
+                else:
+                    reflection_context = {
+                        "allow_retry": context.session_metadata.get("allow_retry", False),
+                    }
+                    try:
+                        reflection_report = cognitive_engine.reflection.generate_reflection(
+                            mission_id=corr_id,
+                            success=agent_result.success,
+                            execution_steps_count=current_step,
+                            result_data=reflection_context,
+                            workspace_id=context.workspace_id,
+                        )
+                        decision = cognitive_engine.evaluate_reflection(reflection_report, current_step, max_steps)
+                    except (ValueError, TypeError) as refl_err:
+                        if not agent_result.success:
+                            raise
+                        if getattr(self, "_logger_ext", None):
+                            self._logger_ext.warning(
+                                f"Reflection degraded gracefully after successful step {current_step}: {refl_err}",
+                                trace_ctx=span_ctx,
+                            )
+                        decision = "SUCCESS"
                 
                 last_result = agent_result
                 
@@ -286,7 +306,7 @@ class Orchestrator:
                 )
 
             if last_result.success:
-                selected_cap = reasoning_plan.selected_hypothesis.target_capability
+                selected_cap = selected_target
                 res_meta = dict(last_result.data or {})
                 provider_name = str(res_meta.get("provider_name") or "").strip()
                 raw_summary = (last_result.summary or "").strip()
@@ -326,12 +346,12 @@ class Orchestrator:
             else:
                 error_detail = last_result.error_message or last_result.summary or "Fallo en la ejecución de la capacidad."
                 output_msg = (
-                    f"Fallo en la ejecución de la capacidad '{reasoning_plan.selected_hypothesis.target_capability}' "
+                    f"Fallo en la ejecución de la capacidad '{selected_target}' "
                     f"en el Workspace '{context.workspace_id}' tras {current_step} pasos cognitivos: {error_detail}"
                 )
                 result_data = {
                     "plan_id": plan.plan_id,
-                    "target": reasoning_plan.selected_hypothesis.target_capability,
+                    "target": selected_target,
                     "steps_completed": current_step,
                     "success": False,
                     "agent_report_id": last_result.execution_report.report_id if last_result and last_result.execution_report else None,

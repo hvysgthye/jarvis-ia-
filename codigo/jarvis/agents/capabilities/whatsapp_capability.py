@@ -120,7 +120,7 @@ class WhatsAppSendCapability(BaseCapability):
         bridge_secret: Optional[str] = None,
         media_staging_dir: Optional[str] = None,
     ):
-        self._bridge_url = (bridge_url or os.environ.get("JARVIS_WA_BRIDGE_URL", "http://127.0.0.1:8090")).rstrip("/")
+        self._bridge_url = (bridge_url or os.environ.get("JARVIS_WA_BRIDGE_URL", "http://127.0.0.1:8095")).rstrip("/")
         self._transport = transport
         self._owner_phone = owner_phone or os.environ.get("JARVIS_WA_OWNER_PHONE", "")
         self._http_transport = http_transport

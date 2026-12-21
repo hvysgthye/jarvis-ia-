@@ -13,7 +13,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 import httpx
 
 from .base import BaseLLMAdapter
-from .contracts import ChatMessage, LLMRequest, LLMResponse, ToolCallRequest, unfreeze_value
+from .contracts import ChatMessage, LLMRequest, LLMResponse, StreamChunkEvent, ToolCallRequest, unfreeze_value
 from .openai_compatible import (
     OpenAICompatibleConfig,
     OpenAICompatibleRequest,
@@ -50,14 +50,14 @@ class GeminiAdapter(BaseLLMAdapter):
     def __init__(
         self,
         api_key: Optional[str] = None,
-        default_model: str = "gemini-3.5-flash-lite",
+        default_model: str = "gemini-2.5-flash",
         timeout_seconds: float = 60.0,
         max_retries: int = 2,
         retry_delay: float = 0.2,
         transport: Optional[httpx.BaseTransport] = None,
         base_url: Optional[str] = None,
     ):
-        resolved_model = default_model or os.environ.get("JARVIS_GEMINI_MODEL", "gemini-3.5-flash-lite")
+        resolved_model = default_model or os.environ.get("JARVIS_GEMINI_MODEL", "gemini-2.5-flash")
         super().__init__(provider_name="gemini_api", default_model=resolved_model)
         self._api_key = (api_key if api_key is not None else os.environ.get("GEMINI_API_KEY", "")).strip()
         raw_timeout = os.environ.get("JARVIS_LLM_TIMEOUT", "").strip()
@@ -109,6 +109,16 @@ class GeminiAdapter(BaseLLMAdapter):
                 parts: List[Dict[str, Any]] = []
                 if msg.content:
                     parts.append({"text": msg.content})
+                for img in getattr(msg, "images", ()) or ():
+                    if img.data_base64:
+                        parts.append(
+                            {
+                                "inlineData": {
+                                    "mimeType": img.mime_type or "image/png",
+                                    "data": img.data_base64,
+                                }
+                            }
+                        )
                 for tc in msg.tool_calls:
                     parts.append(
                         {
@@ -286,10 +296,11 @@ class GeminiAdapter(BaseLLMAdapter):
             latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
         )
 
-    def generate_stream(self, request: LLMRequest) -> Iterator[str]:
+    def generate_stream_events(self, request: LLMRequest) -> Iterator[StreamChunkEvent]:
         if not self._api_key:
             raise RuntimeError("GEMINI_API_KEY no configurada.")
 
+        self._last_stream_tool_calls = ()
         model_name = str(request.parameters.get("model", self.default_model))
         endpoint = f"{self._base_url}/models/{model_name}:streamGenerateContent?alt=sse"
         headers = {
@@ -297,6 +308,7 @@ class GeminiAdapter(BaseLLMAdapter):
             "x-goog-api-key": self._api_key,
         }
         payload = self._build_payload(request)
+        collected_calls: List[ToolCallRequest] = []
 
         with self._make_client() as client:
             with client.stream("POST", endpoint, headers=headers, json=payload) as resp:
@@ -314,8 +326,46 @@ class GeminiAdapter(BaseLLMAdapter):
                         continue
                     parts = (candidates[0].get("content") or {}).get("parts") or []
                     for part in parts:
-                        if isinstance(part, dict) and part.get("text"):
-                            yield str(part["text"])
+                        if not isinstance(part, dict):
+                            continue
+                        if part.get("text"):
+                            yield StreamChunkEvent(
+                                kind="token",
+                                text=str(part["text"]),
+                                provider_name=self.provider_name,
+                                model_name=model_name,
+                            )
+                        if "functionCall" in part and isinstance(part["functionCall"], dict):
+                            fc = part["functionCall"]
+                            fn_name = str(fc.get("name", ""))
+                            fn_args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                            if fn_name:
+                                collected_calls.append(
+                                    ToolCallRequest(
+                                        call_id=f"gemini_call_{len(collected_calls)}_{fn_name}",
+                                        name=fn_name,
+                                        arguments=fn_args,
+                                    )
+                                )
+
+        if collected_calls:
+            self._last_stream_tool_calls = tuple(collected_calls)
+            yield StreamChunkEvent(
+                kind="tool_calls",
+                tool_calls=tuple(collected_calls),
+                provider_name=self.provider_name,
+                model_name=model_name,
+            )
+        yield StreamChunkEvent(
+            kind="done",
+            provider_name=self.provider_name,
+            model_name=model_name,
+        )
+
+    def generate_stream(self, request: LLMRequest) -> Iterator[str]:
+        for ev in self.generate_stream_events(request):
+            if ev.kind == "token" and ev.text:
+                yield ev.text
 
 
 class GeminiOpenAICompatibleBridge:

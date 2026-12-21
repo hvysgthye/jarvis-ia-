@@ -272,8 +272,9 @@ class _Win32TrayHost:
 
     def _open_voice_hud(self) -> None:
         self._app.voice_overlay.set_state(VoiceOverlayState.LISTENING)
-        sep = "&" if "?" in self._pwa_url else "?"
-        focus_or_open_pwa_window(f"{self._pwa_url}{sep}mode=hud&autolisten=1", title_hint="JARVIS")
+        if focus_or_open_pwa_window(self._pwa_url, title_hint="JARVIS") != "focused":
+            sep = "&" if "?" in self._pwa_url else "?"
+            focus_or_open_pwa_window(f"{self._pwa_url}{sep}mode=hud&autolisten=1", title_hint="JARVIS")
 
     def run_forever(self) -> int:
         if sys.platform != "win32":
@@ -373,9 +374,9 @@ class _Win32TrayHost:
 
         def _update_tooltip() -> None:
             snap = self._app.refresh_status()
-            tip = f"JARVIS Desktop ({snap.tray_state.value})"
+            tip = f"JARVIS ({snap.tray_state.value})"
             if snap.pending_approvals_count > 0:
-                tip += f" · {snap.pending_approvals_count} ADR-002"
+                tip += f" · {snap.pending_approvals_count} pendiente(s)"
             nid.szTip = tip[:127]
             if self._hwnd:
                 shell32.Shell_NotifyIconW(_NIM_MODIFY, ctypes.byref(nid))
@@ -385,15 +386,15 @@ class _Win32TrayHost:
             if not hmenu:
                 return
             try:
-                user32.AppendMenuW(hmenu, _MF_STRING, _MENU_ID_OPEN_COCKPIT, "Abrir Cockpit PWA (Ctrl+Alt+J)")
+                user32.AppendMenuW(hmenu, _MF_STRING, _MENU_ID_OPEN_COCKPIT, "Abrir JARVIS Start Hub (Ctrl+Alt+J)")
                 user32.AppendMenuW(hmenu, _MF_STRING, _MENU_ID_VOICE_PTT, "Activar Voz / HUD (Ctrl+Alt+Space)")
                 clap_label = (
-                    "Pausar Clap Sentinel"
+                    "Pausar detección de aplausos"
                     if (self._clap is not None and self._clap.active)
-                    else "Reanudar Clap Sentinel"
+                    else "Reanudar detección de aplausos"
                 )
                 user32.AppendMenuW(hmenu, _MF_STRING, _MENU_ID_TOGGLE_CLAP, clap_label)
-                user32.AppendMenuW(hmenu, _MF_STRING, _MENU_ID_REFRESH_STATUS, "Sincronizar Estado del Servidor")
+                user32.AppendMenuW(hmenu, _MF_STRING, _MENU_ID_REFRESH_STATUS, "Actualizar estado")
                 user32.AppendMenuW(hmenu, _MF_SEPARATOR, 0, None)
                 user32.AppendMenuW(hmenu, _MF_STRING, _MENU_ID_EXIT, "Salir")
 

@@ -404,6 +404,46 @@ class GoogleDriveCapability(BaseCapability):
                 data={"action": action, "uploaded": uploaded},
             )
 
+        if action == "create_folder":
+            name = str(params.get("name") or "").strip()
+            if not name:
+                return CapabilityResult(success=False, output_text="", error_message="Falta parámetro obligatorio: name.")
+            created = self._client.create_folder(name=name, folder_id=folder_id)
+            return CapabilityResult(
+                success=True,
+                output_text=f"Carpeta '{name}' creada correctamente en Google Drive.",
+                data={"action": action, "folder": created},
+            )
+
+        if action == "move_file":
+            file_id = str(params.get("file_id") or "").strip()
+            target_folder_id = str(
+                params.get("target_folder_id") or params.get("new_parent_id") or params.get("folder_id") or ""
+            ).strip()
+            if not file_id or not target_folder_id:
+                return CapabilityResult(
+                    success=False,
+                    output_text="",
+                    error_message="Faltan parámetros obligatorios: file_id y target_folder_id.",
+                )
+            moved = self._client.move_file(file_id=file_id, target_folder_id=target_folder_id)
+            return CapabilityResult(
+                success=True,
+                output_text=f"Archivo '{file_id}' movido a carpeta '{target_folder_id}'.",
+                data={"action": action, "file": moved},
+            )
+
+        if action == "delete_file":
+            file_id = str(params.get("file_id") or "").strip()
+            if not file_id:
+                return CapabilityResult(success=False, output_text="", error_message="Falta parámetro obligatorio: file_id.")
+            deleted = self._client.delete_file(file_id=file_id)
+            return CapabilityResult(
+                success=True,
+                output_text=f"Archivo '{file_id}' enviado a la Papelera de Google Drive.",
+                data={"action": action, "file": deleted},
+            )
+
         return CapabilityResult(success=False, output_text="", error_message=f"Acción Google Drive no soportada: {action}")
 
     def _execute_via_rest(self, action: str, params: Dict[str, Any], token: str, workspace_id: str) -> CapabilityResult:
@@ -501,6 +541,63 @@ class GoogleDriveCapability(BaseCapability):
                 success=True,
                 output_text=f"Archivo '{name}' subido a Drive (id: {fid}).",
                 data={"action": action, "file": created, "backend": "rest"},
+            )
+
+        if action == "create_folder":
+            name = str(params.get("name") or "").strip()
+            if not name:
+                return CapabilityResult(success=False, output_text="", error_message="Falta parámetro obligatorio: name.")
+            metadata = {
+                "name": name,
+                "mimeType": "application/vnd.google-apps.folder",
+            }
+            if folder_id:
+                metadata["parents"] = [folder_id]
+            created = self._rest_json("POST", f"{self.DRIVE_API_BASE}/files", token, metadata)
+            return CapabilityResult(
+                success=True,
+                output_text=f"Carpeta '{name}' creada en Google Drive (id: {created.get('id')}).",
+                data={"action": action, "folder": created, "backend": "rest"},
+            )
+
+        if action == "move_file":
+            file_id = str(params.get("file_id") or "").strip()
+            target_folder_id = str(
+                params.get("target_folder_id") or params.get("new_parent_id") or params.get("folder_id") or ""
+            ).strip()
+            if not file_id or not target_folder_id:
+                return CapabilityResult(
+                    success=False,
+                    output_text="",
+                    error_message="Faltan parámetros obligatorios: file_id y target_folder_id.",
+                )
+            meta = self._rest_json("GET", f"{self.DRIVE_API_BASE}/files/{file_id}?fields=id,name,parents", token)
+            prev_parents = ",".join(str(p) for p in (meta.get("parents") or []) if p)
+            qs_params: Dict[str, str] = {"addParents": target_folder_id, "fields": "id,name,parents"}
+            if prev_parents:
+                qs_params["removeParents"] = prev_parents
+            qs = urllib.parse.urlencode(qs_params)
+            moved = self._rest_json("PATCH", f"{self.DRIVE_API_BASE}/files/{file_id}?{qs}", token, {})
+            return CapabilityResult(
+                success=True,
+                output_text=f"Archivo '{meta.get('name') or file_id}' movido a '{target_folder_id}'.",
+                data={"action": action, "file": moved, "backend": "rest"},
+            )
+
+        if action == "delete_file":
+            file_id = str(params.get("file_id") or "").strip()
+            if not file_id:
+                return CapabilityResult(success=False, output_text="", error_message="Falta parámetro obligatorio: file_id.")
+            trashed = self._rest_json(
+                "PATCH",
+                f"{self.DRIVE_API_BASE}/files/{file_id}?fields=id,name,trashed",
+                token,
+                {"trashed": True},
+            )
+            return CapabilityResult(
+                success=True,
+                output_text=f"Archivo '{trashed.get('name') or file_id}' enviado a la Papelera de Google Drive.",
+                data={"action": action, "file": trashed, "trashed": True, "backend": "rest"},
             )
 
         return CapabilityResult(success=False, output_text="", error_message=f"Acción Google Drive REST no soportada: {action}")
@@ -620,6 +717,30 @@ class GoogleDriveCapability(BaseCapability):
                 output_text=cli_out.get("raw") or "Archivo subido vía gdrive CLI.",
                 data={"action": action, "backend": "cli"},
             )
+
+        if action == "create_folder":
+            name = str(params.get("name") or "").strip()
+            if not name:
+                return CapabilityResult(success=False, output_text="", error_message="Falta parámetro obligatorio: name.")
+            args = ["mutate", "mkdir", name, *(["--parent-id", folder_id] if folder_id else [])]
+            cli_out = self._run_cli(args)
+            return CapabilityResult(
+                success=True,
+                output_text=cli_out.get("raw") or f"Carpeta '{name}' creada vía gdrive CLI.",
+                data={"action": action, "backend": "cli"},
+            )
+
+        if action == "delete_file":
+            file_id = str(params.get("file_id") or "").strip()
+            if not file_id:
+                return CapabilityResult(success=False, output_text="", error_message="Falta parámetro obligatorio: file_id.")
+            cli_out = self._run_cli(["mutate", "delete", file_id])
+            return CapabilityResult(
+                success=True,
+                output_text=cli_out.get("raw") or f"Archivo '{file_id}' enviado a la Papelera vía gdrive CLI.",
+                data={"action": action, "backend": "cli"},
+            )
+
         return CapabilityResult(success=False, output_text="", error_message=f"Acción gdrive CLI no soportada: {action}")
 
     def execute(self, request: AgentTaskRequest) -> CapabilityResult:

@@ -102,13 +102,14 @@ class IdentityProvider:
 class SessionManager:
     """Gestor thread-safe de sesiones activas con tokens criptográficos, expiración TTL, cota LRU y persistencia opcional SQLite."""
 
-    def __init__(self, default_ttl_seconds: float = 3600.0, max_sessions: int = 10000, db_path: Optional[str] = None):
+    def __init__(self, default_ttl_seconds: float = 2592000.0, max_sessions: int = 10000, db_path: Optional[str] = None):
         if default_ttl_seconds <= 0:
             raise ValueError("default_ttl_seconds must be positive")
         self._default_ttl_seconds = float(default_ttl_seconds)
         self._max_sessions = max(16, int(max_sessions))
         self._db_path = db_path if (db_path and db_path != ":memory:") else None
         self._sessions: Dict[str, Tuple[UserIdentity, float]] = {}  # token -> (identity, expires_at)
+        self._csrf_tokens: Dict[str, str] = {}  # token_hash -> csrf_token
         self._lock = threading.Lock()
         if self._db_path:
             self._ensure_schema()
@@ -135,6 +136,15 @@ class SessionManager:
                     permissions_json TEXT NOT NULL,
                     metadata_json TEXT NOT NULL,
                     expires_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS auth_csrf_tokens (
+                    token_hash TEXT PRIMARY KEY,
+                    csrf_token TEXT NOT NULL,
+                    updated_at REAL NOT NULL
                 )
                 """
             )
@@ -276,10 +286,73 @@ class SessionManager:
                     return identity
         return None
 
+    def issue_csrf_token(self, session_token: str) -> str:
+        tok_hash = self._hash_token(session_token)
+        csrf_tok = secrets.token_urlsafe(32)
+        now = time.time()
+        with self._lock:
+            self._csrf_tokens[tok_hash] = csrf_tok
+            if len(self._csrf_tokens) > self._max_sessions:
+                oldest_hash = next(iter(self._csrf_tokens))
+                self._csrf_tokens.pop(oldest_hash, None)
+        if self._db_path:
+            conn = sqlite3.connect(self._db_path, timeout=5.0)
+            try:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO auth_csrf_tokens (token_hash, csrf_token, updated_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (tok_hash, csrf_tok, now),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        return csrf_tok
+
+    def get_csrf_token(self, session_token: str) -> Optional[str]:
+        if not session_token:
+            return None
+        tok_hash = self._hash_token(session_token)
+        with self._lock:
+            cached = self._csrf_tokens.get(tok_hash)
+            if cached:
+                return cached
+        if self._db_path:
+            conn = sqlite3.connect(self._db_path, timeout=5.0)
+            try:
+                row = conn.execute(
+                    "SELECT csrf_token FROM auth_csrf_tokens WHERE token_hash = ?",
+                    (tok_hash,),
+                ).fetchone()
+                if row and row[0]:
+                    csrf_tok = str(row[0])
+                    with self._lock:
+                        self._csrf_tokens[tok_hash] = csrf_tok
+                    return csrf_tok
+            finally:
+                conn.close()
+        return None
+
+    def revoke_csrf_token(self, session_token: str) -> None:
+        if not session_token:
+            return
+        tok_hash = self._hash_token(session_token)
+        with self._lock:
+            self._csrf_tokens.pop(tok_hash, None)
+        if self._db_path:
+            conn = sqlite3.connect(self._db_path, timeout=5.0)
+            try:
+                conn.execute("DELETE FROM auth_csrf_tokens WHERE token_hash = ?", (tok_hash,))
+                conn.commit()
+            finally:
+                conn.close()
+
     def revoke_session(self, token: str) -> None:
         with self._lock:
             self._sessions.pop(token, None)
         self._delete_persisted_token(token)
+        self.revoke_csrf_token(token)
 
     def cleanup_expired(self) -> int:
         now = time.time()

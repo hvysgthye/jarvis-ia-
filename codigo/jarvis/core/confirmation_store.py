@@ -8,7 +8,6 @@ atómico single-use y aislamiento estricto por `workspace_id`.
 
 from dataclasses import dataclass
 import json
-import os
 import sqlite3
 import threading
 import time

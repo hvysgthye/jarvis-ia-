@@ -6,13 +6,81 @@ Soporta /api/generate (prompt simple) y /api/chat (multi-turno, tool calling, st
 
 import json
 import os
+import re
 import time
 import urllib.parse
 from typing import Any, Dict, Iterator, List, Optional
 import httpx
 
 from .base import BaseLLMAdapter
-from .contracts import LLMRequest, LLMResponse, ToolCallRequest, unfreeze_value
+from .contracts import LLMRequest, LLMResponse, StreamChunkEvent, ToolCallRequest, unfreeze_value
+
+
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_THINK_OPEN_TAIL_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
+
+
+def _strip_think_tags(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = _THINK_BLOCK_RE.sub("", text)
+    cleaned = _THINK_OPEN_TAIL_RE.sub("", cleaned)
+    return cleaned
+
+
+class _ThinkStreamFilter:
+    """Elimina bloques <think>...</think> en streaming sin filtrar pensamiento al usuario."""
+
+    _OPEN_TAG = "<think>"
+    _CLOSE_TAG = "</think>"
+
+    def __init__(self) -> None:
+        self._in_think = False
+        self._buf = ""
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        self._buf += chunk
+        out: List[str] = []
+        while self._buf:
+            lower = self._buf.lower()
+            if self._in_think:
+                end_idx = lower.find(self._CLOSE_TAG)
+                if end_idx != -1:
+                    self._buf = self._buf[end_idx + len(self._CLOSE_TAG) :]
+                    self._in_think = False
+                    continue
+                keep = len(self._CLOSE_TAG) - 1
+                if len(self._buf) > keep:
+                    self._buf = self._buf[-keep:]
+                break
+            start_idx = lower.find(self._OPEN_TAG)
+            if start_idx != -1:
+                if start_idx > 0:
+                    out.append(self._buf[:start_idx])
+                self._buf = self._buf[start_idx + len(self._OPEN_TAG) :]
+                self._in_think = True
+                continue
+            partial = 0
+            for k in range(min(len(self._OPEN_TAG) - 1, len(lower)), 0, -1):
+                if self._OPEN_TAG.startswith(lower[-k:]):
+                    partial = k
+                    break
+            emit_len = len(self._buf) - partial
+            if emit_len > 0:
+                out.append(self._buf[:emit_len])
+                self._buf = self._buf[emit_len:]
+            break
+        return "".join(out)
+
+    def flush(self) -> str:
+        if self._in_think:
+            self._buf = ""
+            return ""
+        rem = self._buf
+        self._buf = ""
+        return rem
 
 
 class OllamaAdapter(BaseLLMAdapter):
@@ -23,14 +91,14 @@ class OllamaAdapter(BaseLLMAdapter):
     def __init__(
         self,
         host_url: Optional[str] = None,
-        default_model: str = "llama3",
+        default_model: str = "qwen3.5:9b",
         timeout_seconds: float = 60.0,
         max_retries: int = 2,
         retry_delay: float = 0.1,
         raise_on_error: bool = False,
         transport: Optional[httpx.BaseTransport] = None,
     ):
-        resolved_model = default_model or os.environ.get("JARVIS_OLLAMA_MODEL", "llama3")
+        resolved_model = default_model or os.environ.get("JARVIS_OLLAMA_MODEL", "qwen3.5:9b")
         super().__init__(provider_name="ollama_local", default_model=resolved_model)
         resolved_url = (
             host_url
@@ -64,6 +132,16 @@ class OllamaAdapter(BaseLLMAdapter):
     def _use_chat_endpoint(self, request: LLMRequest) -> bool:
         return bool(request.messages or request.tools)
 
+    @staticmethod
+    def _should_disable_thinking(model_name: str, request: LLMRequest) -> bool:
+        params = request.parameters or {}
+        if params.get("think") is True or params.get("enable_thinking") is True:
+            return False
+        if params.get("think") is False or bool(request.tools):
+            return True
+        lower_model = (model_name or "").strip().lower()
+        return lower_model.startswith(("qwen3", "deepseek-r1"))
+
     def _build_chat_payload(self, request: LLMRequest, model_name: str, stream: bool) -> Dict[str, Any]:
         messages: List[Dict[str, Any]] = []
         if request.system_instruction:
@@ -71,7 +149,15 @@ class OllamaAdapter(BaseLLMAdapter):
 
         if request.messages:
             for msg in request.messages:
+                role_lower = (msg.role or "user").lower()
                 entry: Dict[str, Any] = {"role": msg.role, "content": msg.content}
+                if role_lower == "tool":
+                    entry["tool_name"] = msg.name or msg.tool_call_id or "tool"
+                    if msg.tool_call_id:
+                        entry["tool_call_id"] = msg.tool_call_id
+                msg_images = [img.data_base64 for img in (getattr(msg, "images", ()) or ()) if img.data_base64]
+                if msg_images:
+                    entry["images"] = msg_images
                 if msg.tool_calls:
                     entry["tool_calls"] = [
                         {
@@ -95,6 +181,8 @@ class OllamaAdapter(BaseLLMAdapter):
                 "num_predict": request.max_tokens,
             },
         }
+        if self._should_disable_thinking(model_name, request):
+            payload["think"] = False
         if request.tools:
             payload["tools"] = [
                 {
@@ -126,6 +214,8 @@ class OllamaAdapter(BaseLLMAdapter):
                 "num_predict": request.max_tokens,
             },
         }
+        if self._should_disable_thinking(model_name, request):
+            payload["think"] = False
         if request.system_instruction:
             payload["system"] = request.system_instruction
         if (
@@ -145,7 +235,7 @@ class OllamaAdapter(BaseLLMAdapter):
         if is_chat:
             raw_msg = res_data.get("message")
             msg = raw_msg if isinstance(raw_msg, dict) else {}
-            output_text = str(msg.get("content") or res_data.get("response") or "")
+            output_text = _strip_think_tags(str(msg.get("content") or res_data.get("response") or "")).strip()
             raw_tcs = msg.get("tool_calls")
             tcs_list = raw_tcs if isinstance(raw_tcs, list) else []
             for idx, tc in enumerate(tcs_list):
@@ -168,7 +258,7 @@ class OllamaAdapter(BaseLLMAdapter):
                         )
                     )
         else:
-            output_text = str(res_data.get("response", ""))
+            output_text = _strip_think_tags(str(res_data.get("response", ""))).strip()
 
         try:
             prompt_tok = int(res_data.get("prompt_eval_count", 0) or 0)
@@ -258,7 +348,8 @@ class OllamaAdapter(BaseLLMAdapter):
             latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
         )
 
-    def generate_stream(self, request: LLMRequest) -> Iterator[str]:
+    def generate_stream_events(self, request: LLMRequest) -> Iterator[StreamChunkEvent]:
+        self._last_stream_tool_calls = ()
         model_name = str(request.parameters.get("model", self.default_model))
         is_chat = self._use_chat_endpoint(request)
         endpoint = f"{self._host_url}/api/chat" if is_chat else f"{self._host_url}/api/generate"
@@ -267,6 +358,8 @@ class OllamaAdapter(BaseLLMAdapter):
             if is_chat
             else self._build_generate_payload(request, model_name, stream=True)
         )
+        think_filter = _ThinkStreamFilter()
+        collected_calls: List[ToolCallRequest] = []
 
         try:
             with self._make_client() as client:
@@ -291,11 +384,66 @@ class OllamaAdapter(BaseLLMAdapter):
                             raw_msg = chunk.get("message")
                             msg = raw_msg if isinstance(raw_msg, dict) else {}
                             text = msg.get("content") or ""
+                            raw_tcs = msg.get("tool_calls")
+                            if isinstance(raw_tcs, list):
+                                for tc in raw_tcs:
+                                    if not isinstance(tc, dict):
+                                        continue
+                                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                                    name = str(fn.get("name", ""))
+                                    args = fn.get("arguments") or {}
+                                    if isinstance(args, str):
+                                        try:
+                                            args = json.loads(args)
+                                        except json.JSONDecodeError:
+                                            args = {"raw": args}
+                                    if name:
+                                        collected_calls.append(
+                                            ToolCallRequest(
+                                                call_id=str(tc.get("id") or f"ollama_call_{len(collected_calls)}_{name}"),
+                                                name=name,
+                                                arguments=args if isinstance(args, dict) else {"value": args},
+                                            )
+                                        )
                         else:
                             text = chunk.get("response") or ""
                         if text:
-                            yield str(text)
+                            filtered = think_filter.feed(str(text))
+                            if filtered:
+                                yield StreamChunkEvent(
+                                    kind="token",
+                                    text=filtered,
+                                    provider_name=self.provider_name,
+                                    model_name=model_name,
+                                )
         except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPError, OSError) as exc:
             raise RuntimeError(
                 f"Error de comunicación en streaming con Ollama ({self._host_url}): {exc}"
             ) from exc
+
+        tail = think_filter.flush()
+        if tail:
+            yield StreamChunkEvent(
+                kind="token",
+                text=tail,
+                provider_name=self.provider_name,
+                model_name=model_name,
+            )
+        if collected_calls:
+            self._last_stream_tool_calls = tuple(collected_calls)
+            yield StreamChunkEvent(
+                kind="tool_calls",
+                tool_calls=tuple(collected_calls),
+                provider_name=self.provider_name,
+                model_name=model_name,
+            )
+        yield StreamChunkEvent(
+            kind="done",
+            provider_name=self.provider_name,
+            model_name=model_name,
+        )
+
+    def generate_stream(self, request: LLMRequest) -> Iterator[str]:
+        for ev in self.generate_stream_events(request):
+            if ev.kind == "token" and ev.text:
+                yield ev.text

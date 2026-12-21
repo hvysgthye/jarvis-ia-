@@ -40,8 +40,8 @@ $NextBuildDir = Join-Path $FrontendDir ".next"
 $StandaloneDir = Join-Path $NextBuildDir "standalone"
 $StandaloneServer = Join-Path $StandaloneDir "server.js"
 
-$LiveDataDir = Join-Path $env:TEMP "jarvis_live_data"
-$LogsDir = Join-Path $env:TEMP "jarvis_logs"
+$LiveDataDir = Join-Path $RepoRoot "data"
+$LogsDir = Join-Path $RepoRoot "logs"
 $PidsFile = Join-Path $env:TEMP "jarvis_local_pids.json"
 
 $LoopbackHost = "127.0.0.1"
@@ -399,16 +399,23 @@ $GatewayEnv = @{
     PYTHONPATH               = $EffectivePyPath
     PYTHONDONTWRITEBYTECODE  = "1"
     JARVIS_WORKSPACE_ID      = $WorkspaceId
-    JARVIS_LLM_PROVIDER      = "ollama"
+    JARVIS_PERSONAL_LOCAL_MODE = "true"
+    JARVIS_LLM_PROVIDER      = "router"
+    JARVIS_PRIMARY_PROVIDER  = "gemini"
+    JARVIS_LLM_FALLBACK_PROVIDER = "ollama"
+    JARVIS_GEMINI_MODEL      = "gemini-2.5-flash"
     OLLAMA_HOST              = "${LoopbackHost}:${OllamaPort}"
     OLLAMA_BASE_URL          = "http://${LoopbackHost}:${OllamaPort}"
-    JARVIS_OLLAMA_MODEL      = "gemma3:4b-it-qat"
-    OLLAMA_MODEL             = "gemma3:4b-it-qat"
+    JARVIS_OLLAMA_MODEL      = "qwen3.5:9b"
+    OLLAMA_MODEL             = "qwen3.5:9b"
     JARVIS_DATA_DIR          = $LiveDataDir
-    JARVIS_DB_PATH           = (Join-Path $LiveDataDir "jarvis.db")
-    JARVIS_VECTOR_DB_PATH    = (Join-Path $LiveDataDir "vector.db")
-    JARVIS_TELEMETRY_DB_PATH = (Join-Path $LiveDataDir "telemetry.db")
+    JARVIS_DB_PATH           = (Join-Path $LiveDataDir "jarvis_events.db")
+    JARVIS_VECTOR_DB_PATH    = (Join-Path $LiveDataDir "jarvis_vectors.db")
+    JARVIS_TELEMETRY_DB_PATH = (Join-Path $LiveDataDir "jarvis_telemetry.db")
     JARVIS_RAG_DB_PATH       = (Join-Path $LiveDataDir "rag_local.db")
+    JARVIS_AUTONOMY_DB_PATH  = (Join-Path $LiveDataDir "autonomy.db")
+    JARVIS_SYNC_OUTBOX_DB_PATH = (Join-Path $LiveDataDir "sync_outbox.db")
+    JARVIS_APPROVALS_DB_PATH = (Join-Path $LiveDataDir "jarvis_approvals.db")
 }
 
 # Respeta JARVIS_AUTH_ENABLED de .env (por defecto fail-closed = true en SystemConfiguration).

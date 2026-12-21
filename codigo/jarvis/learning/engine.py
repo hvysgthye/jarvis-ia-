@@ -29,7 +29,9 @@ class LearningEngine(EventSubscriber):
         self._memory = memory_engine
         self._cognition = cognitive_engine
         
-        # Suscribirse a eventos de Swarm y Reflection
+        # Suscribirse a eventos reales de AgentExecutor, Swarm y Reflection
+        self._event_bus.subscribe("AgentCompleted", self)
+        self._event_bus.subscribe("AgentFailed", self)
         self._event_bus.subscribe("AgentTaskCompleted", self)
         self._event_bus.subscribe("AgentTaskFailed", self)
         self._event_bus.subscribe("ReflectionReport", self)
@@ -44,10 +46,17 @@ class LearningEngine(EventSubscriber):
 
     def _process_event(self, event: SystemEvent) -> None:
         # 1. Collector: Construir Experience
-        if event.event_type in ("AgentTaskCompleted", "AgentTaskFailed"):
-            success = event.payload.get("success", False)
-            action_taken = event.payload.get("task_id", "unknown_task")
-            metrics = event.payload.get("data", {})
+        if event.event_type in ("AgentCompleted", "AgentFailed", "AgentTaskCompleted", "AgentTaskFailed"):
+            default_success = event.event_type in ("AgentCompleted", "AgentTaskCompleted")
+            success = bool(event.payload.get("success", default_success))
+            action_taken = str(
+                event.payload.get("task_id")
+                or event.payload.get("capability")
+                or event.payload.get("agent_type")
+                or "unknown_task"
+            )
+            raw_metrics = event.payload.get("data", {})
+            metrics = raw_metrics if isinstance(raw_metrics, dict) else {}
         elif event.event_type == "ReflectionReport":
             success = True
             action_taken = "reflection"

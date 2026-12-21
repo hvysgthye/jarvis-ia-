@@ -512,6 +512,33 @@ class WhatsAppChannelAdapter(BaseChannelAdapter):
                 if item.status == "PENDING" and (ws_filter is None or item.workspace_id == ws_filter)
             ]
 
+    def list_recent_messages(
+        self,
+        workspace_id: Optional[str] = None,
+        limit: int = 10,
+    ) -> List[Dict[str, Any]]:
+        ws_filter = workspace_id.strip() if isinstance(workspace_id, str) and workspace_id.strip() else None
+        safe_limit = max(1, min(int(limit), 50))
+        with self._lock:
+            items = [
+                item
+                for item in reversed(list(self._pending_items.values()))
+                if ws_filter is None or item.workspace_id == ws_filter
+            ][:safe_limit]
+        return [
+            {
+                "item_id": it.item_id,
+                "kind": it.kind,
+                "sender_or_recipient": it.recipient_phone,
+                "sender_name": it.sender_name,
+                "original_text": it.original_text,
+                "proposed_reply": it.proposed_reply,
+                "status": it.status,
+                "created_at": it.created_at,
+            }
+            for it in items
+        ]
+
     def get_pending(self, item_id: str, workspace_id: Optional[str] = None) -> Optional[WhatsAppPendingItemState]:
         ws_filter = workspace_id.strip() if isinstance(workspace_id, str) and workspace_id.strip() else None
         with self._lock:

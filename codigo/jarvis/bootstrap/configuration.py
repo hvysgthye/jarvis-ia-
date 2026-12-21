@@ -65,20 +65,28 @@ class SystemConfiguration:
     llm_provider: str = "mock"  # "mock", "gemini", "ollama", "router"
     llm_model: Optional[str] = None
     llm_fallback_provider: str = ""
-    gemini_model: str = "gemini-3.5-flash-lite"
-    ollama_model: str = "llama3"
+    gemini_model: str = "gemini-2.5-flash"
+    ollama_model: str = "qwen3.5:9b"
     ollama_host: str = "http://localhost:11434"
     max_context_tokens: int = 16000
     llm_fallback_providers: Tuple[str, ...] = field(default_factory=tuple)
     debug_mode: bool = False
+    personal_local_mode: bool = False
     default_workspace_id: str = "default_workspace"
     max_agent_steps: int = 10
     execution_timeout_seconds: float = 30.0
     memory_enabled: bool = True
     event_bus_enabled: bool = True
-    db_path: str = "sqlite.db"
-    vector_db_path: str = "vector.db"
-    telemetry_db_path: str = "telemetry.db"
+    db_path: str = "data/jarvis_events.db"
+    vector_db_path: str = "data/jarvis_vectors.db"
+    telemetry_db_path: str = "data/jarvis_telemetry.db"
+    rag_db_path: str = "data/rag_local.db"
+    autonomy_db_path: str = "data/autonomy.db"
+    sync_outbox_db_path: str = "data/sync_outbox.db"
+    approvals_db_path: str = "data/jarvis_approvals.db"
+    allowed_folders: Tuple[str, ...] = field(default_factory=tuple)
+    obsidian_vault_path: str = ""
+    chrome_cdp_url: str = ""
     custom_settings: Dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -100,15 +108,19 @@ class SystemConfiguration:
 
         env = os.environ.get("JARVIS_ENV", "test")
         infra_mode = os.environ.get("JARVIS_INFRA_MODE", "mock")
-        llm_prov = os.environ.get("JARVIS_LLM_PROVIDER", "mock").strip().lower()
+        raw_llm_prov = os.environ.get("JARVIS_LLM_PROVIDER", "").strip().lower()
+        if raw_llm_prov:
+            llm_prov = raw_llm_prov
+        else:
+            llm_prov = "router" if infra_mode.strip().lower() == "real" else "mock"
         llm_model = os.environ.get("JARVIS_LLM_MODEL") or None
         fallback_prov = (
             os.environ.get("JARVIS_LLM_FALLBACK_PROVIDER")
             or os.environ.get("JARVIS_FALLBACK_PROVIDER")
             or ""
         ).strip().lower()
-        gemini_model = os.environ.get("JARVIS_GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
-        ollama_model = os.environ.get("JARVIS_OLLAMA_MODEL", "llama3").strip() or "llama3"
+        gemini_model = os.environ.get("JARVIS_GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+        ollama_model = os.environ.get("JARVIS_OLLAMA_MODEL", "qwen3.5:9b").strip() or "qwen3.5:9b"
         ollama_host = (
             os.environ.get("OLLAMA_BASE_URL")
             or os.environ.get("OLLAMA_HOST")
@@ -121,9 +133,43 @@ class SystemConfiguration:
         fallbacks = tuple(p.strip().lower() for p in raw_fallbacks.split(",") if p.strip())
         if not fallbacks and fallback_prov:
             fallbacks = (fallback_prov,)
-        db_path = os.environ.get("JARVIS_DB_PATH", "jarvis_events.db")
-        vector_db_path = os.environ.get("JARVIS_VECTOR_DB_PATH", "jarvis_vectors.db")
-        telemetry_db_path = os.environ.get("JARVIS_TELEMETRY_DB_PATH", "jarvis_telemetry.db")
+        db_path = os.environ.get("JARVIS_DB_PATH", "data/jarvis_events.db")
+        vector_db_path = os.environ.get("JARVIS_VECTOR_DB_PATH", "data/jarvis_vectors.db")
+        telemetry_db_path = os.environ.get("JARVIS_TELEMETRY_DB_PATH", "data/jarvis_telemetry.db")
+        rag_db_path = os.environ.get("JARVIS_RAG_DB_PATH", "data/rag_local.db")
+        autonomy_db_path = os.environ.get("JARVIS_AUTONOMY_DB_PATH", "data/autonomy.db")
+        sync_outbox_db_path = os.environ.get("JARVIS_SYNC_OUTBOX_DB_PATH", "data/sync_outbox.db")
+        approvals_db_path = os.environ.get("JARVIS_APPROVALS_DB_PATH", "data/jarvis_approvals.db")
+
+        env_norm = (env or "").strip().lower()
+        host_norm = os.environ.get("JARVIS_HOST", "127.0.0.1").strip().lower()
+        raw_personal = os.environ.get("JARVIS_PERSONAL_LOCAL_MODE", "").strip().lower()
+        if env_norm == "production":
+            personal_local_mode = False
+        elif raw_personal in ("true", "1", "yes", "on"):
+            personal_local_mode = True
+        elif raw_personal in ("false", "0", "no", "off"):
+            personal_local_mode = False
+        else:
+            personal_local_mode = (
+                env_norm == "development" and host_norm in ("127.0.0.1", "::1", "localhost")
+            )
+
+        raw_allowed = os.environ.get("JARVIS_ALLOWED_FOLDERS", "").strip()
+        if raw_allowed:
+            sep = ";" if ";" in raw_allowed else ("|" if "|" in raw_allowed else ",")
+            allowed_folders = tuple(p.strip() for p in raw_allowed.split(sep) if p.strip())
+        else:
+            user_home = os.path.expanduser("~")
+            allowed_folders = (
+                os.path.join(user_home, "Desktop"),
+                os.path.join(user_home, "Documents"),
+                os.path.join(user_home, "Downloads"),
+                r"C:\JARVIS",
+            )
+
+        obsidian_vault_path = os.environ.get("JARVIS_OBSIDIAN_VAULT_PATH", "").strip()
+        chrome_cdp_url = os.environ.get("JARVIS_CHROME_CDP_URL", "").strip()
 
         return cls(
             environment=env,
@@ -136,9 +182,17 @@ class SystemConfiguration:
             ollama_host=ollama_host,
             max_context_tokens=max_ctx,
             llm_fallback_providers=fallbacks,
+            personal_local_mode=personal_local_mode,
             db_path=db_path,
             vector_db_path=vector_db_path,
             telemetry_db_path=telemetry_db_path,
+            rag_db_path=rag_db_path,
+            autonomy_db_path=autonomy_db_path,
+            sync_outbox_db_path=sync_outbox_db_path,
+            approvals_db_path=approvals_db_path,
+            allowed_folders=allowed_folders,
+            obsidian_vault_path=obsidian_vault_path,
+            chrome_cdp_url=chrome_cdp_url,
         )
 
     @staticmethod

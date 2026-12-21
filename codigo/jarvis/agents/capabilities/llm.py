@@ -25,14 +25,13 @@ class LLMTimeoutException(LLMClientException):
     pass
 
 
-_PROJECT_BRIEFING_SYSTEM_INSTRUCTION = (
-    "Cuando el usuario pregunte por el estado, avance o resumen de un proyecto "
-    "(por ejemplo: '¿Dónde nos quedamos con...?'), responde utilizando exclusivamente "
-    "los recuerdos de memoria semántica proporcionados en el contexto. "
-    "No inventes información; si falta algún dato, indica explícitamente 'sin datos registrados'. "
-    "Estructura la respuesta de forma breve y natural para ser leída en voz alta en estos 5 puntos: "
-    "1) último hito, 2) decisiones tomadas, 3) pendientes, 4) riesgos y 5) siguiente acción recomendada."
+_JARVIS_PERSONAL_SYSTEM_INSTRUCTION = (
+    "Eres JARVIS, el asistente personal inteligente de Héctor. "
+    "Responde en español de forma natural, clara, directa y útil. "
+    "Utiliza los recuerdos y el contexto proporcionado cuando sea relevante, sin inventar datos ni resultados. "
+    "Si falta información para completar una tarea, dilo con honestidad y sugiere el siguiente paso práctico."
 )
+_PROJECT_BRIEFING_SYSTEM_INSTRUCTION = _JARVIS_PERSONAL_SYSTEM_INSTRUCTION
 
 
 class DummyLLMClient:

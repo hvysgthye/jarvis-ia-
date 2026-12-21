@@ -246,6 +246,20 @@ class LocalVoicePipeline:
         self._state = VoicePipelineState.IDLE
         self._active_turn_id: Optional[str] = None
         self._active_cancels: Dict[str, Tuple[str, str, threading.Event, List[Any]]] = {}
+        self._last_turn_audio: Dict[str, Tuple[bytes, int]] = {}
+
+    def pop_turn_wav_bytes(self, turn_id: str) -> Optional[bytes]:
+        """Recupera y elimina de RAM el audio WAV sintetizado para un turno reciente."""
+        with self._lock:
+            entry = self._last_turn_audio.pop(turn_id, None)
+        if not entry:
+            return None
+        pcm_bytes, rate = entry
+        if not pcm_bytes:
+            return None
+        from .providers import pcm16_to_wav_bytes
+
+        return pcm16_to_wav_bytes(pcm_bytes, sample_rate_hz=rate)
 
     @property
     def state(self) -> VoicePipelineState:
@@ -536,10 +550,12 @@ class LocalVoicePipeline:
             clause_buffer = ""
             first_token_perf: Optional[float] = None
             first_audio_emitted = False
+            turn_pcm_chunks: List[bytes] = []
+            turn_pcm_rate = 16_000
 
             def _emit_clause(clause_txt: str) -> None:
                 nonlocal clauses_synthesized, pcm_bytes_emitted, first_audio_emitted
-                nonlocal tts_first_audio_ms, voice_e2e_first_audio_ms, interrupted, barge_in_stop_ms
+                nonlocal tts_first_audio_ms, voice_e2e_first_audio_ms, interrupted, barge_in_stop_ms, turn_pcm_rate
                 if cancel_evt.is_set():
                     interrupted = True
                     return
@@ -562,6 +578,8 @@ class LocalVoicePipeline:
                     voice_e2e_first_audio_ms = round((now_audio - t_user_speech_end) * 1000.0, 4)
                 clauses_synthesized += 1
                 pcm_bytes_emitted += len(chunk.pcm_bytes)
+                turn_pcm_chunks.append(chunk.pcm_bytes)
+                turn_pcm_rate = int(chunk.sample_rate_hz or 16_000)
                 if on_audio_chunk is not None:
                     on_audio_chunk(chunk)
 
@@ -609,6 +627,12 @@ class LocalVoicePipeline:
 
             final_state = VoicePipelineState.INTERRUPTED if interrupted else VoicePipelineState.IDLE
             self._set_state(final_state)
+            if turn_pcm_chunks and not interrupted:
+                with self._lock:
+                    if len(self._last_turn_audio) >= 16:
+                        oldest = next(iter(self._last_turn_audio))
+                        self._last_turn_audio.pop(oldest, None)
+                    self._last_turn_audio[turn_id] = (b"".join(turn_pcm_chunks), turn_pcm_rate)
             return VoiceTurnTelemetry(
                 turn_id=turn_id,
                 workspace_id=workspace_id,

@@ -61,6 +61,18 @@ def _find_chromium_pwa_binary() -> Optional[str]:
     return None
 
 
+_EXCLUDED_FOCUS_TITLES = (
+    "visual studio code",
+    "powershell",
+    "windows powershell",
+    "cmd.exe",
+    "command prompt",
+    "antigravity",
+    "cursor",
+    "windows terminal",
+)
+
+
 def _focus_existing_window_win32(title_hint: str) -> bool:
     """Enfoca una ventana visible existente cuyo título contenga `title_hint` sin duplicar pestañas."""
     if sys.platform != "win32":
@@ -94,7 +106,10 @@ def _focus_existing_window_win32(title_hint: str) -> bool:
             return True
         buf = ctypes.create_unicode_buffer(length + 1)
         user32.GetWindowTextW(hwnd, buf, length + 1)
-        if hint in buf.value.lower():
+        title_lower = buf.value.lower()
+        if hint in title_lower:
+            if hint == "jarvis" and any(ex in title_lower for ex in _EXCLUDED_FOCUS_TITLES):
+                return True
             matched_hwnd.append(hwnd)
             return False
         return True
@@ -146,6 +161,7 @@ class JarvisDesktopApp:
         transport: Optional[httpx.BaseTransport] = None,
     ) -> None:
         self.config = config
+        self._transport = transport
         self._lock = threading.RLock()
         self.single_instance = SingleInstanceGuard(config.single_instance_lock_path)
         self.keystore = DesktopKeystore(config.keystore_dir)
@@ -157,6 +173,7 @@ class JarvisDesktopApp:
         self._gateway_available = False
         self._pending_approvals_count = 0
         self._cockpit_visible = False
+        self._local_session_authenticated = False
         self._started = False
 
     @property
@@ -174,11 +191,11 @@ class JarvisDesktopApp:
 
     def _register_default_hotkeys(self) -> None:
         self.hotkeys.register(
-            HotkeyBinding("toggle_cockpit", "Ctrl+Shift+J", "toggle_cockpit", enabled=True),
+            HotkeyBinding("toggle_cockpit", "Ctrl+Alt+J", "toggle_cockpit", enabled=True),
             self._toggle_cockpit,
         )
         self.hotkeys.register(
-            HotkeyBinding("push_to_talk", "Ctrl+Shift+Space", "push_to_talk", enabled=True),
+            HotkeyBinding("push_to_talk", "Ctrl+Alt+Space", "push_to_talk", enabled=True),
             lambda: self.voice_overlay.set_state(VoiceOverlayState.LISTENING),
         )
         self.hotkeys.register(
@@ -207,22 +224,62 @@ class JarvisDesktopApp:
         self.voice_overlay.set_state(VoiceOverlayState.IDLE)
 
     def is_authenticated(self) -> bool:
-        return self.keystore.load_session(self.config.workspace_id, self.config.user_id) is not None
+        return (
+            self.keystore.load_session(self.config.workspace_id, self.config.user_id) is not None
+            or self._local_session_authenticated
+        )
+
+    def _probe_personal_local_status(self) -> tuple[bool, int]:
+        headers = {
+            "X-Workspace-ID": self.config.workspace_id,
+            "X-User-ID": self.config.user_id,
+        }
+        kwargs = {"base_url": self.config.gateway_base_url, "timeout": 2.0}
+        if self._transport is not None:
+            kwargs["transport"] = self._transport
+        try:
+            with httpx.Client(**kwargs) as http:
+                sess_resp = http.get("/api/v1/auth/session")
+                local_authed = False
+                if sess_resp.status_code == 200:
+                    sess_data = sess_resp.json()
+                    local_authed = bool(
+                        sess_data.get("authenticated") or sess_data.get("personal_local_mode")
+                    )
+                pending_count = 0
+                if local_authed:
+                    apr_resp = http.get("/api/v1/hub/approvals", params={"status": "PENDING"}, headers=headers)
+                    if apr_resp.status_code == 200:
+                        items = apr_resp.json().get("approvals", [])
+                        pending_count = sum(
+                            1 for a in items if str(a.get("status", "")).upper() == "PENDING"
+                        )
+                return local_authed, pending_count
+        except Exception:  # noqa: BLE001
+            return False, 0
 
     def refresh_status(self) -> DesktopStateSnapshot:
-        """Consulta `/v1/intelligence/health` y aprobaciones ADR-002 actualizando el estado de bandeja."""
+        """Consulta `/v1/intelligence/health` y aprobaciones pendientes en modo local o keystore."""
         health = self.client.check_health()
         pending_count = 0
+        has_keystore = self.keystore.load_session(self.config.workspace_id, self.config.user_id) is not None
 
-        if health.available and self.is_authenticated():
-            try:
-                apr_resp = self.client.list_approvals(include_resolved=False)
-                approvals = apr_resp.get("approvals", [])
-                pending_count = sum(1 for a in approvals if str(a.get("status", "")).upper() == "PENDING")
-            except (DesktopAuthError, GatewayUnavailableError):
-                pending_count = 0
-            except Exception:  # noqa: BLE001
-                pending_count = 0
+        if health.available:
+            if has_keystore:
+                try:
+                    apr_resp = self.client.list_approvals(include_resolved=False)
+                    approvals = apr_resp.get("approvals", [])
+                    pending_count = sum(1 for a in approvals if str(a.get("status", "")).upper() == "PENDING")
+                except (DesktopAuthError, GatewayUnavailableError):
+                    pending_count = 0
+                except Exception:  # noqa: BLE001
+                    pending_count = 0
+            else:
+                local_ok, local_pending = self._probe_personal_local_status()
+                self._local_session_authenticated = local_ok
+                pending_count = local_pending
+        else:
+            self._local_session_authenticated = False
 
         tray = compute_tray_state(health, pending_approvals_count=pending_count)
         with self._lock:

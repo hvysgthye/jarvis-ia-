@@ -5,15 +5,15 @@ Combina similitud coseno vectorial + ranking léxico FTS5 BM25 con Reciprocal Ra
 aislado estrictamente por workspace_id y filtrado por lifecycle_state != 'DELETED'.
 """
 
+from contextlib import contextmanager
 import heapq
 import json
 import logging
-import os
 import re
 import sqlite3
 import threading
 from types import MappingProxyType
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 
 from jarvis.events.exceptions import WorkspaceAccessDeniedException
 from jarvis.events.workspace_registry import WorkspaceRegistry
@@ -43,9 +43,10 @@ class PersistentVectorProvider(VectorStorageProvider):
     def __init__(self, embedding_provider: EmbeddingProvider, db_path: str = "vector_memory.db"):
         super().__init__(embedding_provider)
         self.db_path = db_path
-        self._local = threading.local()
         self._lock = threading.RLock()
         self._connections: List[sqlite3.Connection] = []
+        self._mem_conn: Optional[sqlite3.Connection] = None
+        self._is_memory = db_path == ":memory:" or str(db_path).startswith("file::memory:")
         self._closed = False
         self._fts_enabled = True
         self._vec0_enabled = False
@@ -58,11 +59,13 @@ class PersistentVectorProvider(VectorStorageProvider):
     def _configure_conn(self, conn: sqlite3.Connection) -> bool:
         return try_load_sqlite_vec(conn)
 
-    def _get_conn(self) -> sqlite3.Connection:
-        with self._lock:
-            if self._closed:
-                raise RuntimeError("PersistentVectorProvider is closed.")
-            if not hasattr(self._local, "conn"):
+    @contextmanager
+    def _op_conn(self) -> Iterator[sqlite3.Connection]:
+        """Abre conexión acotada por operación (sin acumular handles de hilos efímeros en Windows)."""
+        if self._closed:
+            raise RuntimeError("PersistentVectorProvider is closed.")
+        if self._is_memory:
+            if self._mem_conn is None:
                 conn = open_sqlite(
                     self.db_path,
                     timeout=15.0,
@@ -72,17 +75,65 @@ class PersistentVectorProvider(VectorStorageProvider):
                 )
                 if self._configure_conn(conn):
                     self._vec0_enabled = True
-                self._local.conn = conn
-                self._connections.append(conn)
-            return self._local.conn
+                self._mem_conn = conn
+            yield self._mem_conn
+            return
+
+        conn = open_sqlite(
+            self.db_path,
+            timeout=15.0,
+            isolation_level=None,
+            check_same_thread=False,
+            enable_wal=False,
+        )
+        try:
+            if self._vec0_enabled:
+                self._configure_conn(conn)
+            yield conn
+        finally:
+            conn.close()
+
+    def _get_conn(self) -> sqlite3.Connection:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("PersistentVectorProvider is closed.")
+            if self._is_memory:
+                if self._mem_conn is None:
+                    conn = open_sqlite(
+                        self.db_path,
+                        timeout=15.0,
+                        isolation_level=None,
+                        check_same_thread=False,
+                        enable_wal=False,
+                    )
+                    if self._configure_conn(conn):
+                        self._vec0_enabled = True
+                    self._mem_conn = conn
+                return self._mem_conn
+            conn = open_sqlite(
+                self.db_path,
+                timeout=15.0,
+                isolation_level=None,
+                check_same_thread=False,
+                enable_wal=False,
+            )
+            if self._configure_conn(conn):
+                self._vec0_enabled = True
+            self._connections.append(conn)
+            return conn
 
     def _init_db(self) -> None:
         conn = open_sqlite(
             self.db_path,
             timeout=15.0,
             check_same_thread=False,
-            enable_wal=True,
+            enable_wal=not self._is_memory,
         )
+        if self._is_memory:
+            self._mem_conn = conn
+            should_close = False
+        else:
+            should_close = True
         try:
             self._vec0_enabled = self._configure_conn(conn)
             conn.execute("""
@@ -128,7 +179,8 @@ class PersistentVectorProvider(VectorStorageProvider):
                 self._fts_enabled = False
             conn.commit()
         finally:
-            conn.close()
+            if should_close:
+                conn.close()
 
     def _ensure_vec0_table(self, conn: sqlite3.Connection, dim: int) -> bool:
         if not self._vec0_enabled or dim <= 0:
@@ -169,46 +221,46 @@ class PersistentVectorProvider(VectorStorageProvider):
         emb_dim = len(emb)
 
         with self._lock:
-            conn = self._get_conn()
-            vec0_ready = emb_dim > 0 and self._ensure_vec0_table(conn, emb_dim)
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                conn.execute(
-                    """INSERT OR REPLACE INTO vector_memory
-                       (memory_id, workspace_id, memory_type, content, tags, metadata,
-                        timestamp, embedding, lifecycle_state, embedding_blob, embedding_dim, embedding_model)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        item.memory_id,
-                        item.workspace_id,
-                        item.memory_type.value,
-                        item.content,
-                        json.dumps(item.tags),
-                        json.dumps(dict(item.metadata)),
-                        item.timestamp,
-                        "",
-                        item.lifecycle_state.value,
-                        sqlite3.Binary(emb_blob),
-                        emb_dim,
-                        self._embedding_model_id,
-                    ),
-                )
-                if vec0_ready:
-                    try:
-                        conn.execute("DELETE FROM vector_memory_vec WHERE memory_id = ?", (item.memory_id,))
-                        if item.lifecycle_state != LifecycleState.DELETED:
-                            conn.execute(
-                                "INSERT INTO vector_memory_vec (memory_id, embedding) VALUES (?, ?)",
-                                (item.memory_id, sqlite3.Binary(emb_blob)),
-                            )
-                    except sqlite3.OperationalError as vec_exc:
-                        _logger.warning("Skipping optional vector_memory_vec sync for '%s': %s", item.memory_id, vec_exc)
-                self._sync_fts(conn, item.memory_id, item.workspace_id, item.content, item.lifecycle_state)
-                conn.execute("COMMIT")
-            except Exception:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise
+            with self._op_conn() as conn:
+                vec0_ready = emb_dim > 0 and self._ensure_vec0_table(conn, emb_dim)
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute(
+                        """INSERT OR REPLACE INTO vector_memory
+                           (memory_id, workspace_id, memory_type, content, tags, metadata,
+                            timestamp, embedding, lifecycle_state, embedding_blob, embedding_dim, embedding_model)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            item.memory_id,
+                            item.workspace_id,
+                            item.memory_type.value,
+                            item.content,
+                            json.dumps(item.tags),
+                            json.dumps(dict(item.metadata)),
+                            item.timestamp,
+                            "",
+                            item.lifecycle_state.value,
+                            sqlite3.Binary(emb_blob),
+                            emb_dim,
+                            self._embedding_model_id,
+                        ),
+                    )
+                    if vec0_ready:
+                        try:
+                            conn.execute("DELETE FROM vector_memory_vec WHERE memory_id = ?", (item.memory_id,))
+                            if item.lifecycle_state != LifecycleState.DELETED:
+                                conn.execute(
+                                    "INSERT INTO vector_memory_vec (memory_id, embedding) VALUES (?, ?)",
+                                    (item.memory_id, sqlite3.Binary(emb_blob)),
+                                )
+                        except sqlite3.OperationalError as vec_exc:
+                            _logger.warning("Skipping optional vector_memory_vec sync for '%s': %s", item.memory_id, vec_exc)
+                    self._sync_fts(conn, item.memory_id, item.workspace_id, item.content, item.lifecycle_state)
+                    conn.execute("COMMIT")
+                except Exception:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
 
     def _row_to_item(self, row) -> Tuple[MemoryItem, List[float]]:
         if len(row) == 8:
@@ -249,12 +301,12 @@ class PersistentVectorProvider(VectorStorageProvider):
     def get_by_id(self, workspace_id: str, memory_id: str) -> Optional[MemoryItem]:
         self._validate_workspace(workspace_id)
         with self._lock:
-            conn = self._get_conn()
-            cursor = conn.execute(
-                f"SELECT {_SELECT_COLUMNS} FROM vector_memory WHERE memory_id = ? AND workspace_id = ? AND lifecycle_state != 'DELETED'",
-                (memory_id, workspace_id),
-            )
-            row = cursor.fetchone()
+            with self._op_conn() as conn:
+                cursor = conn.execute(
+                    f"SELECT {_SELECT_COLUMNS} FROM vector_memory WHERE memory_id = ? AND workspace_id = ? AND lifecycle_state != 'DELETED'",
+                    (memory_id, workspace_id),
+                )
+                row = cursor.fetchone()
         if row:
             return self._row_to_item(row)[0]
         return None
@@ -262,12 +314,12 @@ class PersistentVectorProvider(VectorStorageProvider):
     def list_by_workspace(self, workspace_id: str, memory_types: Optional[List[MemoryType]] = None) -> List[MemoryItem]:
         self._validate_workspace(workspace_id)
         with self._lock:
-            conn = self._get_conn()
-            cursor = conn.execute(
-                f"SELECT {_SELECT_COLUMNS} FROM vector_memory WHERE workspace_id = ? AND lifecycle_state != 'DELETED'",
-                (workspace_id,),
-            )
-            rows = cursor.fetchall()
+            with self._op_conn() as conn:
+                cursor = conn.execute(
+                    f"SELECT {_SELECT_COLUMNS} FROM vector_memory WHERE workspace_id = ? AND lifecycle_state != 'DELETED'",
+                    (workspace_id,),
+                )
+                rows = cursor.fetchall()
         items = [self._row_to_item(row)[0] for row in rows]
         if memory_types:
             items = [item for item in items if item.memory_type in memory_types]
@@ -276,36 +328,36 @@ class PersistentVectorProvider(VectorStorageProvider):
     def update_lifecycle(self, workspace_id: str, memory_id: str, state: LifecycleState) -> None:
         self._validate_workspace(workspace_id)
         with self._lock:
-            conn = self._get_conn()
-            has_vec_table = (
-                conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vector_memory_vec'"
-                ).fetchone()
-                is not None
-            )
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                conn.execute(
-                    "UPDATE vector_memory SET lifecycle_state = ? WHERE memory_id = ? AND workspace_id = ?",
-                    (state.value, memory_id, workspace_id),
-                )
-                if state == LifecycleState.DELETED and has_vec_table:
-                    try:
-                        conn.execute("DELETE FROM vector_memory_vec WHERE memory_id = ?", (memory_id,))
-                    except sqlite3.OperationalError as vec_exc:
-                        _logger.warning("Failed purging vector_memory_vec for '%s': %s", memory_id, vec_exc)
-                if self._fts_enabled:
-                    row = conn.execute(
-                        "SELECT content FROM vector_memory WHERE memory_id = ? AND workspace_id = ?",
-                        (memory_id, workspace_id),
+            with self._op_conn() as conn:
+                has_vec_table = (
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vector_memory_vec'"
                     ).fetchone()
-                    content = row[0] if row else ""
-                    self._sync_fts(conn, memory_id, workspace_id, content, state)
-                conn.execute("COMMIT")
-            except Exception:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise
+                    is not None
+                )
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute(
+                        "UPDATE vector_memory SET lifecycle_state = ? WHERE memory_id = ? AND workspace_id = ?",
+                        (state.value, memory_id, workspace_id),
+                    )
+                    if state == LifecycleState.DELETED and has_vec_table:
+                        try:
+                            conn.execute("DELETE FROM vector_memory_vec WHERE memory_id = ?", (memory_id,))
+                        except sqlite3.OperationalError as vec_exc:
+                            _logger.warning("Failed purging vector_memory_vec for '%s': %s", memory_id, vec_exc)
+                    if self._fts_enabled:
+                        row = conn.execute(
+                            "SELECT content FROM vector_memory WHERE memory_id = ? AND workspace_id = ?",
+                            (memory_id, workspace_id),
+                        ).fetchone()
+                        content = row[0] if row else ""
+                        self._sync_fts(conn, memory_id, workspace_id, content, state)
+                    conn.execute("COMMIT")
+                except Exception:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
 
     def search_similar(
         self,
@@ -347,30 +399,30 @@ class PersistentVectorProvider(VectorStorageProvider):
 
         top_heap: List[Tuple[float, str]] = []
         with self._lock:
-            conn = self._get_conn()
-            cur = conn.execute(sql, tuple(params))
-            while True:
-                batch = cur.fetchmany(_VECTOR_SCAN_BATCH_SIZE)
-                if not batch:
-                    break
-                for mid, emb_blob, legacy_json in batch:
-                    sim = cosine_similarity_f32(query_emb, q_norm, emb_blob, legacy_json)
-                    if sim >= threshold:
-                        if len(top_heap) < top_k:
-                            heapq.heappush(top_heap, (sim, str(mid)))
-                        elif sim > top_heap[0][0]:
-                            heapq.heapreplace(top_heap, (sim, str(mid)))
+            with self._op_conn() as conn:
+                cur = conn.execute(sql, tuple(params))
+                while True:
+                    batch = cur.fetchmany(_VECTOR_SCAN_BATCH_SIZE)
+                    if not batch:
+                        break
+                    for mid, emb_blob, legacy_json in batch:
+                        sim = cosine_similarity_f32(query_emb, q_norm, emb_blob, legacy_json)
+                        if sim >= threshold:
+                            if len(top_heap) < top_k:
+                                heapq.heappush(top_heap, (sim, str(mid)))
+                            elif sim > top_heap[0][0]:
+                                heapq.heapreplace(top_heap, (sim, str(mid)))
 
-            if not top_heap:
-                return []
+                if not top_heap:
+                    return []
 
-            ranked = sorted(top_heap, key=lambda x: (-x[0], x[1]))
-            hit_ids = [mid for _, mid in ranked]
-            placeholders = ",".join("?" for _ in hit_ids)
-            full_rows = conn.execute(
-                f"SELECT {_SELECT_COLUMNS} FROM vector_memory WHERE workspace_id = ? AND memory_id IN ({placeholders})",
-                (workspace_id, *hit_ids),
-            ).fetchall()
+                ranked = sorted(top_heap, key=lambda x: (-x[0], x[1]))
+                hit_ids = [mid for _, mid in ranked]
+                placeholders = ",".join("?" for _ in hit_ids)
+                full_rows = conn.execute(
+                    f"SELECT {_SELECT_COLUMNS} FROM vector_memory WHERE workspace_id = ? AND memory_id IN ({placeholders})",
+                    (workspace_id, *hit_ids),
+                ).fetchall()
 
         by_id = {str(r[0]): self._row_to_item(r)[0] for r in full_rows}
         return [by_id[mid] for mid in hit_ids if mid in by_id]
@@ -393,24 +445,24 @@ class PersistentVectorProvider(VectorStorageProvider):
         fts_query = " OR ".join(f'"{tok}"' for tok in tokens[:12])
 
         with self._lock:
-            conn = self._get_conn()
-            try:
-                rows = conn.execute(
-                    f"""
-                    SELECT v.{_SELECT_COLUMNS.replace(', ', ', v.')}
-                    FROM vector_memory_fts f
-                    JOIN vector_memory v ON v.memory_id = f.memory_id
-                    WHERE f.content MATCH ?
-                      AND f.workspace_id = ?
-                      AND v.workspace_id = ?
-                      AND v.lifecycle_state = 'ACTIVE'
-                    ORDER BY bm25(vector_memory_fts) ASC
-                    LIMIT ?
-                    """,
-                    (fts_query, workspace_id, workspace_id, max(1, int(limit) * 2)),
-                ).fetchall()
-            except sqlite3.OperationalError:
-                return []
+            with self._op_conn() as conn:
+                try:
+                    rows = conn.execute(
+                        f"""
+                        SELECT v.{_SELECT_COLUMNS.replace(', ', ', v.')}
+                        FROM vector_memory_fts f
+                        JOIN vector_memory v ON v.memory_id = f.memory_id
+                        WHERE f.content MATCH ?
+                          AND f.workspace_id = ?
+                          AND v.workspace_id = ?
+                          AND v.lifecycle_state = 'ACTIVE'
+                        ORDER BY bm25(vector_memory_fts) ASC
+                        LIMIT ?
+                        """,
+                        (fts_query, workspace_id, workspace_id, max(1, int(limit) * 2)),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    return []
 
         items = [self._row_to_item(row)[0] for row in rows]
         if memory_types:
@@ -469,11 +521,15 @@ class PersistentVectorProvider(VectorStorageProvider):
     def close(self) -> None:
         with self._lock:
             self._closed = True
+            if self._mem_conn is not None:
+                try:
+                    self._mem_conn.close()
+                except sqlite3.Error:
+                    pass
+                self._mem_conn = None
             for conn in self._connections:
                 try:
                     conn.close()
                 except sqlite3.Error:
                     pass
             self._connections.clear()
-            if hasattr(self._local, "conn"):
-                delattr(self._local, "conn")

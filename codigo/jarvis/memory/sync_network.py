@@ -19,7 +19,6 @@ from enum import Enum
 import ipaddress
 import json
 import os
-import sqlite3
 import threading
 import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple

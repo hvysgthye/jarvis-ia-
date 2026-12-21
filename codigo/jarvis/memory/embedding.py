@@ -309,3 +309,30 @@ class OllamaEmbeddingProvider(EmbeddingProvider):
             raise RuntimeError("Missing 'embeddings' in Ollama response")
         except Exception as exc:
             raise RuntimeError(f"Ollama Embedding API failed: {exc}") from exc
+
+
+class HybridSemanticEmbeddingProvider(EmbeddingProvider):
+    """Usa GeminiEmbeddingProvider cuando hay API key y cae automáticamente a OllamaEmbeddingProvider (nomic-embed-text)."""
+
+    def __init__(
+        self,
+        gemini_provider: Optional[GeminiEmbeddingProvider] = None,
+        ollama_provider: Optional[OllamaEmbeddingProvider] = None,
+    ):
+        self._gemini = gemini_provider if (gemini_provider and getattr(gemini_provider, "api_key", "")) else None
+        self._ollama = ollama_provider or OllamaEmbeddingProvider()
+        self.model = (
+            str(getattr(self._gemini, "model", "gemini-embedding-001"))
+            if self._gemini is not None
+            else str(getattr(self._ollama, "model", "nomic-embed-text"))
+        )
+
+    def get_embedding(self, text: str) -> List[float]:
+        if not text:
+            return []
+        if self._gemini is not None:
+            try:
+                return self._gemini.get_embedding(text)
+            except Exception as exc:  # noqa: BLE001
+                _logger.warning("GeminiEmbeddingProvider falló; usando fallback Ollama (nomic-embed-text): %s", exc)
+        return self._ollama.get_embedding(text)

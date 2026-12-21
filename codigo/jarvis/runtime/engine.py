@@ -382,10 +382,24 @@ class RuntimeEngine:
                 if backup_mgr is not None and callable(getattr(backup_mgr, "start_periodic_backups", None)):
                     backup_interval = float(os.environ.get("JARVIS_AUTO_BACKUP_INTERVAL", "21600") or 21600)
                     backup_mgr.start_periodic_backups(backup_interval)
-            if os.environ.get("JARVIS_PROACTIVE_MONITOR_ENABLED", "false").strip().lower() in ("1", "true", "yes"):
+            proactive_flag = os.environ.get("JARVIS_PROACTIVE_MONITOR_ENABLED", "auto").strip().lower()
+            if proactive_flag in ("1", "true", "yes", "auto"):
                 monitor = self._resolve_optional("ProactiveOmnichannelMonitor")
                 if monitor is not None and callable(getattr(monitor, "start", None)):
-                    monitor.start()
+                    should_start = proactive_flag in ("1", "true", "yes")
+                    if not should_start:
+                        oauth_mgr = self._resolve_optional("GoogleOAuthManager")
+                        has_google = False
+                        if oauth_mgr is not None and callable(getattr(oauth_mgr, "get_status", None)):
+                            try:
+                                ws_id = getattr(self._container.config, "default_workspace_id", "default_workspace")
+                                has_google = bool((oauth_mgr.get_status(workspace_id=ws_id) or {}).get("connected"))
+                            except Exception:  # noqa: BLE001
+                                has_google = False
+                        has_wa = bool(os.environ.get("JARVIS_WA_BRIDGE_URL", "").strip())
+                        should_start = has_google or has_wa
+                    if should_start:
+                        monitor.start()
 
     def shutdown(self) -> None:
         """Secuencia de apagado ordenado inverso: Watchdog -> Core -> Container -> EventBus -> STOPPED."""

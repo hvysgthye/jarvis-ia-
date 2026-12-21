@@ -32,9 +32,12 @@ from .providers import (
     LoopbackPCMTestingVoiceProvider,
     PiperTTSProvider,
     WhisperCppSTTProvider,
+    decode_audio_payload_to_pcm16,
     generate_pcm_tone_frame,
+    pcm16_to_wav_bytes,
     pcm_frames_to_float32_16k,
     pcm_frames_to_wav_bytes,
+    synthesize_tts_wav_with_fallback,
 )
 
 __all__ = [
@@ -62,8 +65,11 @@ __all__ = [
     "VolatilePCMRingBuffer",
     "WhisperCppSTTProvider",
     "compute_pcm16_rms",
+    "decode_audio_payload_to_pcm16",
     "generate_pcm_tone_frame",
+    "pcm16_to_wav_bytes",
     "pcm_frames_to_float32_16k",
     "pcm_frames_to_wav_bytes",
     "split_incremental_clauses",
+    "synthesize_tts_wav_with_fallback",
 ]

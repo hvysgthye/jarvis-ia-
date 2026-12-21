@@ -39,14 +39,22 @@ def _build_runtime_from_args(args: argparse.Namespace) -> RuntimeEngine:
             max_context_tokens=cfg.max_context_tokens,
             llm_fallback_providers=cfg.llm_fallback_providers,
             debug_mode=cfg.debug_mode,
+            personal_local_mode=cfg.personal_local_mode,
             default_workspace_id=cfg.default_workspace_id,
             max_agent_steps=cfg.max_agent_steps,
             execution_timeout_seconds=cfg.execution_timeout_seconds,
             memory_enabled=cfg.memory_enabled,
             event_bus_enabled=cfg.event_bus_enabled,
             db_path=args.db_path,
-            vector_db_path=os.path.join(db_dir, "vector.db") if db_dir else cfg.vector_db_path,
-            telemetry_db_path=os.path.join(db_dir, "telemetry.db") if db_dir else cfg.telemetry_db_path,
+            vector_db_path=os.path.join(db_dir, "jarvis_vectors.db") if db_dir else cfg.vector_db_path,
+            telemetry_db_path=os.path.join(db_dir, "jarvis_telemetry.db") if db_dir else cfg.telemetry_db_path,
+            rag_db_path=os.path.join(db_dir, "rag_local.db") if db_dir else cfg.rag_db_path,
+            autonomy_db_path=os.path.join(db_dir, "autonomy.db") if db_dir else cfg.autonomy_db_path,
+            sync_outbox_db_path=os.path.join(db_dir, "sync_outbox.db") if db_dir else cfg.sync_outbox_db_path,
+            approvals_db_path=os.path.join(db_dir, "jarvis_approvals.db") if db_dir else cfg.approvals_db_path,
+            allowed_folders=cfg.allowed_folders,
+            obsidian_vault_path=cfg.obsidian_vault_path,
+            chrome_cdp_url=cfg.chrome_cdp_url,
             custom_settings=cfg.custom_settings,
         )
     container = DependencyContainer.build_default(config=cfg)
@@ -161,7 +169,7 @@ def _cmd_mcp_serve(args: argparse.Namespace) -> int:
         workspace_id=args.workspace,
         workspace_root=args.workspace_root,
         skills_dir=args.skills_dir,
-        vector_db_path=args.vector_db_path or os.environ.get("JARVIS_VECTOR_DB_PATH", "data/vector.db"),
+        vector_db_path=args.vector_db_path or os.environ.get("JARVIS_VECTOR_DB_PATH", "data/jarvis_vectors.db"),
     )
     server.serve_stdio()
     return 0
@@ -202,7 +210,7 @@ def _cmd_backup(args: argparse.Namespace) -> int:
 
     restore_src = getattr(args, "restore", None)
     if restore_src:
-        target_db = args.db_path or os.environ.get("JARVIS_DB_PATH", "data/jarvis.db")
+        target_db = args.db_path or os.environ.get("JARVIS_DB_PATH", "data/jarvis_events.db")
         manager.restore_sqlite(restore_src, target_db)
         ok = manager.verify_sqlite_integrity(target_db)
         print(json.dumps({"restored_from": restore_src, "target_db": target_db, "integrity_ok": ok}))
@@ -219,7 +227,7 @@ def _cmd_backup(args: argparse.Namespace) -> int:
 
 
 def _cmd_token(args: argparse.Namespace) -> int:
-    db_path = args.db_path or os.environ.get("JARVIS_DB_PATH", "data/jarvis.db")
+    db_path = args.db_path or os.environ.get("JARVIS_DB_PATH", "data/jarvis_events.db")
     if args.token_action == "revoke":
         sess_mgr = SessionManager(db_path=db_path)
         sess_mgr.revoke_session(args.token)
@@ -260,7 +268,7 @@ def _cmd_token(args: argparse.Namespace) -> int:
 
 
 def _cmd_workspace(args: argparse.Namespace) -> int:
-    db_path = args.db_path or os.environ.get("JARVIS_DB_PATH", "data/jarvis.db")
+    db_path = args.db_path or os.environ.get("JARVIS_DB_PATH", "data/jarvis_events.db")
     WorkspaceRegistry.configure_persistence(db_path)
     if args.ws_action == "add":
         ws_id = args.workspace_id.strip()
@@ -322,7 +330,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_health.set_defaults(func=_cmd_health)
 
     p_backup = sub.add_parser("backup", help="Crea o verifica respaldos online SQLite")
-    p_backup.add_argument("--db-path", default="data/jarvis.db")
+    p_backup.add_argument("--db-path", default="data/jarvis_events.db")
     p_backup.add_argument("--out-dir", default="data/backups")
     p_backup.add_argument("--max-backups", type=int, default=7)
     p_backup.add_argument("--verify", default=None)

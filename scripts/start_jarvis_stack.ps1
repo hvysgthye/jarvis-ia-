@@ -1,7 +1,9 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [switch]$WithClapSentinel,
     [switch]$RebuildFrontend,
+    [switch]$NoDesktopAgent,
+    [switch]$NoBrowser,
     [switch]$DryRun,
     [int]$ApiPort = 8000,
     [int]$UiPort = 3000,
@@ -184,6 +186,118 @@ function Start-TrackedProcess {
     }
 }
 
+function Stop-ExistingJarvisProcesses {
+    param(
+        [string]$RepoRootPath,
+        [string]$ManifestPath,
+        [switch]$StopDesktopAgent
+    )
+    $stoppedIds = New-Object System.Collections.Generic.HashSet[int]
+
+    if (Test-Path -LiteralPath $ManifestPath) {
+        try {
+            $prevManifest = Get-Content -Path $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            foreach ($p in @($prevManifest.processes)) {
+                $pName = [string]$p.name
+                if (-not $StopDesktopAgent -and $pName -eq "jarvis-desktop") {
+                    continue
+                }
+                if ($pName -eq "ollama") {
+                    continue
+                }
+                $procId = 0
+                if ([int]::TryParse([string]$p.pid, [ref]$procId) -and $procId -gt 0 -and $procId -ne $PID) {
+                    $existing = Get-Process -Id $procId -ErrorAction SilentlyContinue
+                    if ($existing) {
+                        Write-Host "[STACK] Deteniendo instancia previa '$pName' (PID $procId)..."
+                        Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+                        [void]$stoppedIds.Add($procId)
+                    }
+                }
+            }
+        } catch {
+            Write-Verbose "No se pudo leer stack_pids.json previo: $_"
+        }
+    }
+
+    try {
+        $allProcs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue
+        foreach ($proc in $allProcs) {
+            $procId = [int]$proc.ProcessId
+            if ($procId -le 0 -or $procId -eq $PID -or $stoppedIds.Contains($procId)) {
+                continue
+            }
+            $cmd = [string]$proc.CommandLine
+            if ([string]::IsNullOrWhiteSpace($cmd)) {
+                continue
+            }
+            $isApi = ($cmd -match '-m\s+jarvis\s+serve') -or ($cmd -match 'jarvis\.gateway\.api')
+            $isUi = $cmd -like "*frontend\.next\standalone\server.js*"
+            $isBridge = $cmd -like "*scripts\whatsapp_bridge\server.js*"
+            $isDesktop = $StopDesktopAgent -and ($cmd -match '-m\s+jarvis_desktop')
+            if ($isApi -or $isUi -or $isBridge -or $isDesktop) {
+                Write-Host "[STACK] Deteniendo proceso residual (PID $procId)..."
+                Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+                [void]$stoppedIds.Add($procId)
+            }
+        }
+    } catch {
+        Write-Verbose "No se pudo enumerar procesos Win32_Process: $_"
+    }
+
+    if ($stoppedIds.Count -gt 0) {
+        Start-Sleep -Milliseconds 700
+    }
+}
+
+function Test-DesktopAgentRunning {
+    try {
+        $procs = Get-CimInstance Win32_Process -Filter "name='python.exe' OR name='pythonw.exe'" -ErrorAction SilentlyContinue
+        foreach ($p in $procs) {
+            if ([string]$p.CommandLine -match '-m\s+jarvis_desktop') {
+                return $true
+            }
+        }
+    } catch {
+        return $false
+    }
+    return $false
+}
+
+function Wait-HttpReady {
+    param(
+        [string]$Label,
+        [string]$Url,
+        [int]$TimeoutSeconds = 45,
+        [switch]$ExpectReadyJson
+    )
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $lastErr = ""
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $resp = Invoke-WebRequest -Uri $Url -Method Get -TimeoutSec 3 -UseBasicParsing -ErrorAction Stop
+            if ($resp.StatusCode -ge 200 -and $resp.StatusCode -lt 300) {
+                if (-not $ExpectReadyJson) {
+                    Write-Host "[STACK] $Label listo ($Url -> HTTP $($resp.StatusCode))"
+                    return
+                }
+                $parsed = $resp.Content | ConvertFrom-Json
+                if ($parsed.status -eq "ready" -or $parsed.status -eq "ok") {
+                    Write-Host "[STACK] $Label listo ($Url -> $($parsed.status))"
+                    return
+                }
+                $lastErr = "status=$($parsed.status)"
+            } else {
+                $lastErr = "HTTP $($resp.StatusCode)"
+            }
+        } catch {
+            $lastErr = $_.Exception.Message
+        }
+        Start-Sleep -Milliseconds 600
+    }
+    throw "Timeout esperando $Label en $Url ($lastErr)."
+}
+
 $loadedEnvCount = Import-DotEnvSafe -Path $EnvFile
 
 $PythonExe = Resolve-PythonExe
@@ -204,10 +318,21 @@ if (Test-Path $LocalBridgeNodeModules) {
 }
 
 $NextCli = Join-Path $FrontendDir "node_modules\next\dist\bin\next"
+$FrontendSrcDir = Join-Path $FrontendDir "src"
 $FrontendBuildNeeded = $RebuildFrontend -or (-not (Test-Path $StandaloneServer))
+if (-not $FrontendBuildNeeded -and (Test-Path $StandaloneServer) -and (Test-Path $FrontendSrcDir)) {
+    $standaloneTime = (Get-Item $StandaloneServer).LastWriteTimeUtc
+    $newerSrc = Get-ChildItem -Path $FrontendSrcDir -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.LastWriteTimeUtc -gt $standaloneTime } |
+        Select-Object -First 1
+    if ($newerSrc) {
+        $FrontendBuildNeeded = $true
+    }
+}
 $OllamaReachable = Test-TcpPort -HostName "127.0.0.1" -Port 11434
 
 $CodigoPath = Join-Path $RepoRoot "codigo"
+$DesktopPath = Join-Path $RepoRoot "desktop"
 $ExistingPyPath = [Environment]::GetEnvironmentVariable("PYTHONPATH", "Process")
 $EffectivePyPath = if ([string]::IsNullOrWhiteSpace($ExistingPyPath)) {
     $CodigoPath
@@ -218,6 +343,7 @@ $EffectivePyPath = if ([string]::IsNullOrWhiteSpace($ExistingPyPath)) {
 $ClapScript = Join-Path $RepoRoot "scripts\clap_sentinel.py"
 $BridgeServer = Join-Path $BridgeDir "server.js"
 $UiUrl = "http://127.0.0.1:$UiPort"
+$ApiReadyUrl = "http://127.0.0.1:$ApiPort/readyz"
 $HudUrl = "http://127.0.0.1:$UiPort/?mode=hud&autolisten=1"
 
 if ($DryRun) {
@@ -231,6 +357,7 @@ if ($DryRun) {
     Write-Host "OllamaExe          : $(if ($OllamaExe) { $OllamaExe } else { '<not found>' }) (127.0.0.1:11434 reachable: $OllamaReachable)"
     Write-Host "WA Bridge Modules  : $BridgeResolution"
     Write-Host "Frontend Standalone: $StandaloneServer (build needed: $FrontendBuildNeeded)"
+    Write-Host "Desktop Tray Agent : enabled=$([bool](-not $NoDesktopAgent)) (already running: $(Test-DesktopAgentRunning))"
     Write-Host "Commands:"
     if (-not $OllamaReachable -and $OllamaExe) {
         Write-Host "  [ollama]          $OllamaExe serve"
@@ -239,20 +366,28 @@ if ($DryRun) {
         Write-Host "  [wa-deps]         npm install --no-audit --no-fund (cwd: $BridgeDir)"
     }
     if ($FrontendBuildNeeded) {
-        Write-Host "  [frontend-build]  `"$NodeExe`" `"$NextCli`" build (cwd: $FrontendDir) + copy .next/static -> .next/standalone/.next/static"
+        Write-Host "  [frontend-build]  `"$NodeExe`" `"$NextCli`" build (cwd: $FrontendDir) + sync .next/static & public -> standalone"
     }
-    Write-Host "  [jarvis-api]      `"$PythonExe`" -m jarvis serve --host 127.0.0.1 --port $ApiPort"
+    Write-Host "  [jarvis-api]      `"$PythonExe`" -m jarvis serve --host 127.0.0.1 --port $ApiPort (PYTHONUNBUFFERED=1)"
     Write-Host "  [jarvis-ui]       `"$NodeExe`" `"$StandaloneServer`" (PORT=$UiPort HOSTNAME=127.0.0.1)"
     Write-Host "  [whatsapp-bridge] `"$NodeExe`" `"$BridgeServer`" (WA_BRIDGE_PORT=$BridgePort$(if ($BridgeNodePath) { ", NODE_PATH=$BridgeNodePath" }))"
+    if (-not $NoDesktopAgent) {
+        Write-Host "  [jarvis-desktop]  `"$PythonExe`" -m jarvis_desktop --gateway-url http://127.0.0.1:$ApiPort --pwa-url `"$UiUrl`""
+    }
     if ($WithClapSentinel) {
         Write-Host "  [clap-sentinel]   `"$PythonExe`" `"$ClapScript`" --api-url http://127.0.0.1:$ApiPort --ui-url `"$HudUrl`""
     }
-    Write-Host "  [browser]         $UiUrl"
+    Write-Host "  [health-checks]   GET $ApiReadyUrl ; GET $UiUrl"
+    if (-not $NoBrowser) {
+        Write-Host "  [browser]         $UiUrl"
+    }
     exit 0
 }
 
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 New-Item -ItemType Directory -Force -Path $LogsDir | Out-Null
+
+Stop-ExistingJarvisProcesses -RepoRootPath $RepoRoot -ManifestPath $PidsFile -StopDesktopAgent:(-not $NoDesktopAgent)
 
 $TrackedProcesses = New-Object System.Collections.ArrayList
 
@@ -293,7 +428,10 @@ if ($BridgeInstallNeeded) {
 if ($FrontendBuildNeeded) {
     Write-Host "[STACK] Compilando frontend Next.js standalone..."
     $prevTelemetry = [Environment]::GetEnvironmentVariable("NEXT_TELEMETRY_DISABLED", "Process")
+    $prevPath = [Environment]::GetEnvironmentVariable("PATH", "Process")
+    $NodeDir = Split-Path -Parent $NodeExe
     [Environment]::SetEnvironmentVariable("NEXT_TELEMETRY_DISABLED", "1", "Process")
+    [Environment]::SetEnvironmentVariable("PATH", "$NodeDir;$prevPath", "Process")
     Push-Location $FrontendDir
     try {
         & $NodeExe $NextCli build
@@ -303,6 +441,7 @@ if ($FrontendBuildNeeded) {
     } finally {
         Pop-Location
         [Environment]::SetEnvironmentVariable("NEXT_TELEMETRY_DISABLED", $prevTelemetry, "Process")
+        [Environment]::SetEnvironmentVariable("PATH", $prevPath, "Process")
     }
 }
 
@@ -310,11 +449,17 @@ $StaticSrc = Join-Path $FrontendDir ".next\static"
 $StaticDst = Join-Path $StandaloneDir ".next\static"
 if ((Test-Path $StaticSrc) -and ($FrontendBuildNeeded -or (-not (Test-Path $StaticDst)))) {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $StaticDst) | Out-Null
+    if (Test-Path $StaticDst) {
+        Remove-Item -Path $StaticDst -Recurse -Force -ErrorAction SilentlyContinue
+    }
     Copy-Item -Path $StaticSrc -Destination $StaticDst -Recurse -Force
 }
 $PublicSrc = Join-Path $FrontendDir "public"
 $PublicDst = Join-Path $StandaloneDir "public"
 if ((Test-Path $PublicSrc) -and ($FrontendBuildNeeded -or (-not (Test-Path $PublicDst)))) {
+    if (Test-Path $PublicDst) {
+        Remove-Item -Path $PublicDst -Recurse -Force -ErrorAction SilentlyContinue
+    }
     Copy-Item -Path $PublicSrc -Destination $PublicDst -Recurse -Force
 }
 
@@ -327,7 +472,9 @@ $apiProc = Start-TrackedProcess `
     -EnvOverrides @{
         PYTHONPATH = $EffectivePyPath
         PYTHONDONTWRITEBYTECODE = "1"
+        PYTHONUNBUFFERED = "1"
         JARVIS_WA_BRIDGE_URL = "http://127.0.0.1:$BridgePort"
+        JARVIS_AUTO_RECOVER_ON_BOOT = "false"
     } `
     -LogsPath $LogsDir
 [void]$TrackedProcesses.Add($apiProc)
@@ -373,9 +520,52 @@ if ($WithClapSentinel) {
         -WorkingDirectory $RepoRoot `
         -EnvOverrides @{
             PYTHONDONTWRITEBYTECODE = "1"
+            PYTHONUNBUFFERED = "1"
         } `
         -LogsPath $LogsDir
     [void]$TrackedProcesses.Add($clapProc)
+}
+
+Write-Host "[STACK] Esperando health-checks de API y UI..."
+try {
+    Wait-HttpReady -Label "jarvis-api" -Url $ApiReadyUrl -TimeoutSeconds 45 -ExpectReadyJson
+    Wait-HttpReady -Label "jarvis-ui" -Url $UiUrl -TimeoutSeconds 30
+} catch {
+    $apiErrLog = Join-Path $LogsDir "jarvis-api.err.log"
+    $uiErrLog = Join-Path $LogsDir "jarvis-ui.err.log"
+    if (Test-Path $apiErrLog) {
+        Write-Warning "--- Últimas líneas de jarvis-api.err.log ---"
+        Get-Content $apiErrLog -Tail 20 | ForEach-Object { Write-Warning $_ }
+    }
+    if (Test-Path $uiErrLog) {
+        Write-Warning "--- Últimas líneas de jarvis-ui.err.log ---"
+        Get-Content $uiErrLog -Tail 20 | ForEach-Object { Write-Warning $_ }
+    }
+    throw
+}
+
+if (-not $NoDesktopAgent) {
+    if (-not (Test-DesktopAgentRunning)) {
+        Write-Host "[STACK] Lanzando agente de bandeja Windows (jarvis-desktop)..."
+        $desktopArgs = @("-m", "jarvis_desktop", "--gateway-url", "http://127.0.0.1:$ApiPort", "--pwa-url", $UiUrl)
+        if (-not $WithClapSentinel) {
+            $desktopArgs += "--disable-clap"
+        }
+        $desktopProc = Start-TrackedProcess `
+            -Name "jarvis-desktop" `
+            -FilePath $PythonExe `
+            -ArgumentList $desktopArgs `
+            -WorkingDirectory $RepoRoot `
+            -EnvOverrides @{
+                PYTHONPATH = $DesktopPath
+                PYTHONDONTWRITEBYTECODE = "1"
+                PYTHONUNBUFFERED = "1"
+            } `
+            -LogsPath $LogsDir
+        [void]$TrackedProcesses.Add($desktopProc)
+    } else {
+        Write-Host "[STACK] jarvis-desktop ya se encontraba activo (instancia única respetada)."
+    }
 }
 
 $manifest = [pscustomobject]@{
@@ -389,5 +579,9 @@ $manifest = [pscustomobject]@{
 $manifest | ConvertTo-Json -Depth 5 | Set-Content -Path $PidsFile -Encoding UTF8
 
 Write-Host "[STACK] PIDs guardados en $PidsFile"
-Write-Host "[STACK] Abriendo consola JARVIS en $UiUrl"
-Start-Process $UiUrl | Out-Null
+if (-not $NoBrowser) {
+    Write-Host "[STACK] Abriendo consola JARVIS en $UiUrl"
+    Start-Process $UiUrl | Out-Null
+} else {
+    Write-Host "[STACK] Stack JARVIS operativo en $UiUrl (API: http://127.0.0.1:$ApiPort)"
+}

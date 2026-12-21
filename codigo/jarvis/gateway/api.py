@@ -11,9 +11,11 @@ import logging
 import os
 import secrets
 import sqlite3
+import sys
 import threading
 import time
-from typing import Any, Callable, Optional, Protocol, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Protocol, Set, Tuple
+from urllib.parse import urlsplit
 import uuid
 import anyio
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
@@ -23,6 +25,7 @@ import httpx
 from pydantic import BaseModel, Field, field_validator
 from starlette import status
 
+from jarvis.adapters.contracts import ImageAttachment
 from jarvis.adapters.local_runtime import (
     LocalModelRuntimeProvider,
     LocalModelUnavailableError,
@@ -50,7 +53,9 @@ from jarvis.gateway.intelligence_gateway import (
 )
 from jarvis.core.confirmation_store import RESERVED_CONFIRMATION_KEYS
 from jarvis.core.exceptions import CoreException
+from jarvis.core.hub_agent import HubAgentService
 from jarvis.core.lifecycle import CoreState
+from jarvis.core.unified_approvals import ApprovalRecord, UnifiedApprovalService
 from jarvis.events.contracts import SystemEvent
 from jarvis.events.exceptions import (
     EventBusBackpressureException,
@@ -109,15 +114,107 @@ _current_http_request: contextvars.ContextVar[Optional[Request]] = contextvars.C
 _session_aux_lock = threading.RLock()
 _csrf_tokens: "OrderedDict[str, str]" = OrderedDict()
 _ws_tickets: "OrderedDict[str, Tuple[str, str, Optional[str], float, UserIdentity]]" = OrderedDict()
+_personal_local_sessions: dict[str, str] = {}
+_oauth_state_origins: "OrderedDict[str, str]" = OrderedDict()
+_LOOPBACK_CLIENT_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def _resolve_initiating_origin(allowed_origins: List[str]) -> str:
+    default_origin = allowed_origins[0] if allowed_origins else "http://127.0.0.1:3000"
+    req = _current_http_request.get()
+    if req is None:
+        return default_origin
+    raw_candidates: List[str] = []
+    origin_hdr = (req.headers.get("origin") or "").strip().rstrip("/")
+    if origin_hdr:
+        raw_candidates.append(origin_hdr)
+    referer_hdr = (req.headers.get("referer") or "").strip()
+    if referer_hdr:
+        parsed = urlsplit(referer_hdr)
+        if parsed.scheme and parsed.netloc:
+            raw_candidates.append(f"{parsed.scheme}://{parsed.netloc}".rstrip("/"))
+
+    normalized_allowed = {o.strip().rstrip("/").lower(): o.strip().rstrip("/") for o in allowed_origins if o.strip()}
+    if any(orig in normalized_allowed for orig in ("http://localhost:3000", "http://127.0.0.1:3000")):
+        normalized_allowed.setdefault("http://localhost:3000", "http://localhost:3000")
+        normalized_allowed.setdefault("http://127.0.0.1:3000", "http://127.0.0.1:3000")
+
+    for candidate in raw_candidates:
+        matched = normalized_allowed.get(candidate.lower())
+        if matched:
+            return matched
+    return default_origin
+
+
+def _has_active_integrations(container: Any) -> bool:
+    proactive_flag = os.environ.get("JARVIS_PROACTIVE_MONITOR_ENABLED", "auto").strip().lower()
+    if proactive_flag in ("0", "false", "no"):
+        return False
+    if proactive_flag in ("1", "true", "yes"):
+        return True
+    try:
+        cfg = container.resolve("SystemConfiguration")
+        default_ws = getattr(cfg, "default_workspace_id", "default_workspace")
+        oauth_mgr = container.resolve("GoogleOAuthManager")
+        if bool((oauth_mgr.get_status(workspace_id=default_ws) or {}).get("connected")):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    return bool(os.environ.get("JARVIS_WA_BRIDGE_URL", "").strip())
+
+
+def _run_proactivity_tick(container: Any) -> Dict[str, int]:
+    due_fired = 0
+    autonomy_ticks = 0
+    try:
+        runner = container.resolve("AutonomyDaemonRunner")
+        from jarvis.runtime.autonomy_daemon import DaemonLifecycleState
+
+        if getattr(runner, "_state", None) == DaemonLifecycleState.RUNNING:
+            runner.run_once([], lambda _c: None)
+            autonomy_ticks += 1
+    except Exception as exc:  # noqa: BLE001
+        _logger.debug("Autonomy tick skipped/non-fatal: %s", exc)
+    try:
+        store = container.resolve("NotificationStore")
+        fired = store.trigger_due_reminders()
+        due_fired = len(fired or ())
+    except Exception as exc:  # noqa: BLE001
+        _logger.debug("Reminder trigger skipped/non-fatal: %s", exc)
+    return {"autonomy_ticks": autonomy_ticks, "due_reminders_fired": due_fired}
+
+
+async def _proactivity_scheduler_loop(container: Any, interval_seconds: float) -> None:
+    while True:
+        try:
+            await asyncio.sleep(interval_seconds)
+            await anyio.to_thread.run_sync(_run_proactivity_tick, container)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            _logger.debug("Proactivity scheduler tick failed (continuing): %s", exc)
 
 
 def _hash_aux_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
-def _issue_csrf_token_for_session(session_token: str) -> str:
+def _resolve_session_manager(container: Any = None) -> Any:
+    if container is not None:
+        try:
+            return container.resolve("SessionManager")
+        except Exception:  # noqa: BLE001
+            return None
+    return _resolve_from_active_container("SessionManager")
+
+
+def _issue_csrf_token_for_session(session_token: str, container: Any = None) -> str:
+    sess_mgr = _resolve_session_manager(container)
+    if sess_mgr is not None and hasattr(sess_mgr, "issue_csrf_token"):
+        csrf_tok = str(sess_mgr.issue_csrf_token(session_token))
+    else:
+        csrf_tok = secrets.token_urlsafe(32)
     tok_hash = _hash_aux_token(session_token)
-    csrf_tok = secrets.token_urlsafe(32)
     with _session_aux_lock:
         _csrf_tokens[tok_hash] = csrf_tok
         _csrf_tokens.move_to_end(tok_hash)
@@ -126,16 +223,33 @@ def _issue_csrf_token_for_session(session_token: str) -> str:
     return csrf_tok
 
 
-def _get_csrf_token_for_session(session_token: str) -> Optional[str]:
+def _get_csrf_token_for_session(session_token: str, container: Any = None) -> Optional[str]:
     tok_hash = _hash_aux_token(session_token)
     with _session_aux_lock:
-        return _csrf_tokens.get(tok_hash)
+        cached = _csrf_tokens.get(tok_hash)
+    if cached:
+        return cached
+    sess_mgr = _resolve_session_manager(container)
+    if sess_mgr is not None and hasattr(sess_mgr, "get_csrf_token"):
+        persisted = sess_mgr.get_csrf_token(session_token)
+        if persisted:
+            with _session_aux_lock:
+                _csrf_tokens[tok_hash] = str(persisted)
+                _csrf_tokens.move_to_end(tok_hash)
+            return str(persisted)
+    return None
 
 
-def _revoke_csrf_token_for_session(session_token: str) -> None:
+def _revoke_csrf_token_for_session(session_token: str, container: Any = None) -> None:
     tok_hash = _hash_aux_token(session_token)
     with _session_aux_lock:
         _csrf_tokens.pop(tok_hash, None)
+    sess_mgr = _resolve_session_manager(container)
+    if sess_mgr is not None and hasattr(sess_mgr, "revoke_csrf_token"):
+        try:
+            sess_mgr.revoke_csrf_token(session_token)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _issue_ws_ticket(
@@ -460,7 +574,7 @@ def _extract_bearer_token(auth_header: Optional[str]) -> Optional[str]:
     return cleaned or None
 
 
-def _resolve_request_auth_token(authorization: Optional[str]) -> Tuple[Optional[str], bool]:
+def _resolve_request_auth_token(authorization: Optional[str], container: Any = None) -> Tuple[Optional[str], bool]:
     """Resuelve token desde Bearer header o cookie HttpOnly `jarvis_session` con verificación CSRF en mutaciones."""
     bearer = _extract_bearer_token(authorization)
     if bearer:
@@ -475,12 +589,88 @@ def _resolve_request_auth_token(authorization: Optional[str]) -> Tuple[Optional[
         return None, False
 
     if req.method.upper() in ("POST", "PUT", "PATCH", "DELETE"):
-        expected_csrf = _get_csrf_token_for_session(cookie_token)
+        expected_csrf = _get_csrf_token_for_session(cookie_token, container=container)
         provided_csrf = (req.headers.get(_CSRF_HEADER_NAME) or "").strip()
         if not expected_csrf or not provided_csrf or not hmac.compare_digest(expected_csrf, provided_csrf):
             raise HTTPException(status_code=403, detail="CSRF token missing or invalid")
 
     return cookie_token, True
+
+
+def _is_personal_local_mode(container: Any) -> bool:
+    """Indica si el modo personal automático en loopback está activo (nunca en production)."""
+    if container is not None:
+        try:
+            cfg = container.resolve("SystemConfiguration")
+            env_norm = (getattr(cfg, "environment", "") or "").strip().lower()
+            if env_norm == "production":
+                return False
+            return bool(getattr(cfg, "personal_local_mode", False))
+        except Exception:  # noqa: BLE001
+            pass
+    env_norm = os.environ.get("JARVIS_ENV", "test").strip().lower()
+    if env_norm == "production":
+        return False
+    raw = os.environ.get("JARVIS_PERSONAL_LOCAL_MODE", "").strip().lower()
+    return raw in ("true", "1", "yes", "on")
+
+
+def _resolve_personal_local_identity(request: Optional[Request], container: Any) -> Optional[UserIdentity]:
+    """Auto-autentica al dueño único en loopback cuando `personal_local_mode=True` y no hay Authorization explícito."""
+    if not _is_personal_local_mode(container) or request is None:
+        return None
+    client_host = (request.client.host if request.client else "").strip().lower()
+    if client_host not in _LOOPBACK_CLIENT_HOSTS:
+        return None
+    if (request.headers.get("authorization") or "").strip():
+        return None
+
+    owner = os.environ.get("JARVIS_ADMIN_USERNAME", "").strip() or "hector"
+    default_ws = "default_workspace"
+    try:
+        cfg = container.resolve("SystemConfiguration")
+        default_ws = (getattr(cfg, "default_workspace_id", "") or "default_workspace").strip()
+    except Exception:  # noqa: BLE001
+        pass
+
+    identity: Optional[UserIdentity] = None
+    try:
+        id_provider = container.resolve("IdentityProvider")
+        identity = id_provider.get_identity_by_username(owner) or id_provider.get_identity(owner)
+    except Exception:  # noqa: BLE001
+        identity = None
+
+    if identity is None:
+        from jarvis.security.contracts import Role
+
+        identity = UserIdentity(
+            user_id=owner,
+            username=owner,
+            role=Role.ADMIN,
+            permissions=["read", "write", "execute", "approve", "audit", "admin", "*"],
+            metadata={"source": "personal_local_mode", "workspaces": [default_ws]},
+        )
+
+    sess_mgr = _resolve_session_manager(container)
+    if sess_mgr is not None:
+        with _session_aux_lock:
+            cached_tok = _personal_local_sessions.get(owner)
+        valid_tok = None
+        if cached_tok and sess_mgr.validate_session(cached_tok) is not None:
+            valid_tok = cached_tok
+        else:
+            valid_tok = sess_mgr.create_session(identity, ttl_seconds=2592000.0)
+            with _session_aux_lock:
+                _personal_local_sessions[owner] = valid_tok
+        csrf_tok = _get_csrf_token_for_session(valid_tok, container=container) or _issue_csrf_token_for_session(
+            valid_tok, container=container
+        )
+        req_cookie = (request.cookies.get(_SESSION_COOKIE_NAME) or "").strip()
+        req_csrf = (request.cookies.get(_CSRF_COOKIE_NAME) or "").strip()
+        if req_cookie != valid_tok or req_csrf != csrf_tok:
+            request.state.jarvis_auto_cookies = (valid_tok, csrf_tok)
+
+    return identity
 
 
 def _authenticate_http_request(
@@ -499,14 +689,6 @@ def _authenticate_http_request(
     if not _is_auth_enabled():
         return None
 
-    token, _ = _resolve_request_auth_token(authorization)
-    if not token:
-        raise HTTPException(
-            status_code=401,
-            detail="Authentication required",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
     try:
         session_mgr = container.resolve("SessionManager")
         rbac = container.resolve("RBACManager")
@@ -514,13 +696,37 @@ def _authenticate_http_request(
         _logger.error("Security subsystems unavailable in container: %s", exc)
         raise HTTPException(status_code=503, detail="Security service unavailable")
 
-    identity = session_mgr.validate_session(token)
+    req = _current_http_request.get()
+    identity: Optional[UserIdentity] = None
+    try:
+        token, _ = _resolve_request_auth_token(authorization, container=container)
+    except HTTPException:
+        if not _extract_bearer_token(authorization):
+            identity = _resolve_personal_local_identity(req, container)
+        if identity is None:
+            raise
+        token = None
+
     if identity is None:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid or expired token",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+        if not token:
+            identity = _resolve_personal_local_identity(req, container)
+            if identity is None:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Authentication required",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+        else:
+            identity = session_mgr.validate_session(token)
+            if identity is None:
+                if not _extract_bearer_token(authorization):
+                    identity = _resolve_personal_local_identity(req, container)
+                if identity is None:
+                    raise HTTPException(
+                        status_code=401,
+                        detail="Invalid or expired token",
+                        headers={"WWW-Authenticate": "Bearer"},
+                    )
 
     if not rbac.has_permission(identity, required_permission):
         raise HTTPException(status_code=403, detail="Insufficient permissions")
@@ -554,9 +760,43 @@ async def lifespan(fastapi_app: FastAPI):
             core.start()
             started_core = True
 
+    scheduler_task: Optional[asyncio.Task] = None
+    started_monitor = False
+    monitor_instance: Optional[Any] = None
+    scheduler_allowed = (
+        "PYTEST_CURRENT_TEST" not in os.environ and "pytest" not in sys.modules
+    ) or os.environ.get("JARVIS_ENABLE_SCHEDULER_IN_TESTS", "").strip().lower() == "true"
+
+    if scheduler_allowed:
+        if _has_active_integrations(c):
+            try:
+                monitor_instance = c.resolve("ProactiveOmnichannelMonitor")
+                status_info = monitor_instance.get_status() if hasattr(monitor_instance, "get_status") else {}
+                if not bool((status_info or {}).get("running", False)) and callable(
+                    getattr(monitor_instance, "start", None)
+                ):
+                    monitor_instance.start()
+                    started_monitor = True
+            except Exception as exc:  # noqa: BLE001
+                _logger.debug("Could not auto-start ProactiveOmnichannelMonitor in lifespan: %s", exc)
+        try:
+            raw_interval = float(os.environ.get("JARVIS_PROACTIVITY_INTERVAL_SECONDS", "60") or 60.0)
+        except ValueError:
+            raw_interval = 60.0
+        interval = max(5.0, raw_interval)
+        scheduler_task = asyncio.create_task(_proactivity_scheduler_loop(c, interval))
+
     try:
         yield
     finally:
+        if scheduler_task is not None:
+            scheduler_task.cancel()
+            await asyncio.gather(scheduler_task, return_exceptions=True)
+        if started_monitor and monitor_instance is not None and callable(getattr(monitor_instance, "stop", None)):
+            try:
+                monitor_instance.stop()
+            except Exception as exc:  # noqa: BLE001
+                _logger.debug("Error stopping ProactiveOmnichannelMonitor: %s", exc)
         if runtime is not None:
             try:
                 runtime.shutdown()
@@ -583,6 +823,28 @@ async def add_security_headers(request: Request, call_next):
         response = await call_next(request)
     finally:
         _current_http_request.reset(ctx_token)
+    auto_cookies = getattr(request.state, "jarvis_auto_cookies", None)
+    if isinstance(auto_cookies, tuple) and len(auto_cookies) == 2:
+        sess_tok, csrf_tok = auto_cookies
+        secure_cookie = _is_cookie_secure(request)
+        response.set_cookie(
+            key=_SESSION_COOKIE_NAME,
+            value=sess_tok,
+            httponly=True,
+            samesite="lax",
+            secure=secure_cookie,
+            path="/",
+            max_age=2592000,
+        )
+        response.set_cookie(
+            key=_CSRF_COOKIE_NAME,
+            value=csrf_tok,
+            httponly=False,
+            samesite="lax",
+            secure=secure_cookie,
+            path="/",
+            max_age=2592000,
+        )
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Cache-Control"] = "no-store"
@@ -1331,7 +1593,13 @@ async def list_workspace_missions(
                 "reason": payload.get("reason") or payload.get("description") or "Confirmation required",
             }
         elif evt.event_type in ("MissionCompleted", "MissionFailed", "MissionRejected") and isinstance(payload, dict):
-            bucket["last_output"] = payload.get("output") or payload.get("text_output") or payload.get("reason") or payload.get("error")
+            bucket["last_output"] = (
+                payload.get("output")
+                or payload.get("text_output")
+                or payload.get("message")
+                or payload.get("reason")
+                or payload.get("error")
+            )
 
     missions = []
     for data in grouped.values():
@@ -1550,67 +1818,117 @@ def login_access_token(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    csrf_token = _issue_csrf_token_for_session(token)
+    csrf_token = _issue_csrf_token_for_session(token, container=container)
     secure_cookie = _is_cookie_secure(request)
     response.set_cookie(
         key=_SESSION_COOKIE_NAME,
         value=token,
         httponly=True,
-        samesite="strict",
+        samesite="lax",
         secure=secure_cookie,
         path="/",
-        max_age=3600,
+        max_age=2592000,
     )
     response.set_cookie(
         key=_CSRF_COOKIE_NAME,
         value=csrf_token,
         httponly=False,
-        samesite="strict",
+        samesite="lax",
         secure=secure_cookie,
         path="/",
-        max_age=3600,
+        max_age=2592000,
     )
-    return {"access_token": token, "token_type": "bearer", "csrf_token": csrf_token}
+    identity = None
+    try:
+        session_mgr = container.resolve("SessionManager")
+        identity = session_mgr.validate_session(token)
+    except Exception:  # noqa: BLE001
+        identity = None
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "csrf_token": csrf_token,
+        "user_id": identity.user_id if identity else username,
+        "username": identity.username if identity else username,
+        "personal_local_mode": _is_personal_local_mode(container),
+    }
 
 
 def _resolve_session_status(
     authorization: Optional[str],
     container: Any,
 ) -> dict[str, Any]:
+    personal_mode = _is_personal_local_mode(container)
     if not _is_auth_enabled():
         return {
             "authenticated": True,
             "auth_enabled": False,
+            "personal_local_mode": personal_mode,
             "user_id": "anonymous_dev",
             "username": "dev",
             "role": "ADMIN",
             "permissions": ["*"],
             "csrf_token": "",
         }
-    token, _ = _resolve_request_auth_token(authorization)
-    if not token:
-        raise HTTPException(
-            status_code=401,
-            detail="Authentication required",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+    req = _current_http_request.get()
     try:
         session_mgr = container.resolve("SessionManager")
     except Exception as exc:  # noqa: BLE001
         _logger.error("SessionManager unavailable: %s", exc)
         raise HTTPException(status_code=503, detail="Security service unavailable")
 
-    identity = session_mgr.validate_session(token)
+    identity: Optional[UserIdentity] = None
+    token: Optional[str] = None
+    try:
+        token, _ = _resolve_request_auth_token(authorization, container=container)
+    except HTTPException:
+        if not _extract_bearer_token(authorization):
+            identity = _resolve_personal_local_identity(req, container)
+        if identity is None:
+            raise
+
     if identity is None:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid or expired token",
-            headers={"WWW-Authenticate": "Bearer"},
+        if not token:
+            identity = _resolve_personal_local_identity(req, container)
+            if identity is None:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Authentication required",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+        else:
+            identity = session_mgr.validate_session(token)
+            if identity is None:
+                if not _extract_bearer_token(authorization):
+                    identity = _resolve_personal_local_identity(req, container)
+                if identity is None:
+                    raise HTTPException(
+                        status_code=401,
+                        detail="Invalid or expired token",
+                        headers={"WWW-Authenticate": "Bearer"},
+                    )
+
+    if token:
+        csrf_tok = _get_csrf_token_for_session(token, container=container) or _issue_csrf_token_for_session(
+            token, container=container
         )
-    csrf_tok = _get_csrf_token_for_session(token) or _issue_csrf_token_for_session(token)
+    else:
+        auto_cookies = getattr(req.state, "jarvis_auto_cookies", None) if req is not None else None
+        if isinstance(auto_cookies, tuple) and len(auto_cookies) == 2:
+            csrf_tok = auto_cookies[1]
+        else:
+            with _session_aux_lock:
+                local_tok = _personal_local_sessions.get(identity.username)
+            csrf_tok = (
+                (_get_csrf_token_for_session(local_tok, container=container) or _issue_csrf_token_for_session(local_tok, container=container))
+                if local_tok
+                else ""
+            )
+
     return {
         "authenticated": True,
         "auth_enabled": True,
+        "personal_local_mode": personal_mode,
         "user_id": identity.user_id,
         "username": identity.username,
         "role": identity.role.value,
@@ -1688,7 +2006,7 @@ def logout_access_token(
     container: Any = Depends(get_container),
 ):
     """Revoca la sesión activa (Bearer o Cookie HttpOnly + X-CSRF-Token) y limpia cookies."""
-    token, _ = _resolve_request_auth_token(authorization)
+    token, _ = _resolve_request_auth_token(authorization, container=container)
     if _is_auth_enabled():
         if not token:
             raise HTTPException(
@@ -1709,9 +2027,9 @@ def logout_access_token(
                 headers={"WWW-Authenticate": "Bearer"},
             )
         session_mgr.revoke_session(token)
-        _revoke_csrf_token_for_session(token)
-        response.delete_cookie(_SESSION_COOKIE_NAME, path="/")
-        response.delete_cookie(_CSRF_COOKIE_NAME, path="/")
+        _revoke_csrf_token_for_session(token, container=container)
+        response.delete_cookie(_SESSION_COOKIE_NAME, path="/", samesite="lax")
+        response.delete_cookie(_CSRF_COOKIE_NAME, path="/", samesite="lax")
         return {"status": "revoked"}
 
     if token:
@@ -1720,9 +2038,9 @@ def logout_access_token(
             session_mgr.revoke_session(token)
         except Exception as exc:  # noqa: BLE001
             _logger.debug("SessionManager unavailable during disabled-auth logout: %s", exc)
-        _revoke_csrf_token_for_session(token)
-    response.delete_cookie(_SESSION_COOKIE_NAME, path="/")
-    response.delete_cookie(_CSRF_COOKIE_NAME, path="/")
+        _revoke_csrf_token_for_session(token, container=container)
+    response.delete_cookie(_SESSION_COOKIE_NAME, path="/", samesite="lax")
+    response.delete_cookie(_CSRF_COOKIE_NAME, path="/", samesite="lax")
     return {"status": "revoked"}
 
 
@@ -1922,7 +2240,7 @@ def get_whatsapp_status(
     except Exception as _exc:  # noqa: BLE001
         _logger.debug("Suppressed non-fatal exception: %s", _exc)
 
-    bridge_url = os.environ.get("JARVIS_WA_BRIDGE_URL", "http://127.0.0.1:8090").rstrip("/")
+    bridge_url = os.environ.get("JARVIS_WA_BRIDGE_URL", "http://127.0.0.1:8095").rstrip("/")
     bridge_health: Optional[dict] = None
     if probe_bridge:
         bridge_headers = _get_wa_bridge_headers(include_json_ct=False)
@@ -2084,7 +2402,7 @@ def control_whatsapp_bridge(
     if clean_action not in ("reconnect", "logout"):
         raise HTTPException(status_code=400, detail="Unsupported bridge action; allowed: reconnect, logout")
 
-    bridge_url = os.environ.get("JARVIS_WA_BRIDGE_URL", "http://127.0.0.1:8090").rstrip("/")
+    bridge_url = os.environ.get("JARVIS_WA_BRIDGE_URL", "http://127.0.0.1:8095").rstrip("/")
     bridge_headers = _get_wa_bridge_headers(include_json_ct=True)
     try:
         resp = httpx.post(f"{bridge_url}/{clean_action}", json={}, headers=bridge_headers, timeout=5.0)
@@ -2431,11 +2749,19 @@ def start_google_oauth(
         raise HTTPException(status_code=403, detail="Workspace not authorized")
 
     uid = identity.user_id if identity is not None else "default_user"
+    initiating_origin = _resolve_initiating_origin(_get_cors_origins())
     oauth_mgr = container.resolve("GoogleOAuthManager")
     try:
         res = oauth_mgr.start_authorization(workspace_id=ws_id, redirect_uri=redirect_uri, user_id=uid)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    state_val = str(res.get("state") or "").strip()
+    if state_val:
+        with _session_aux_lock:
+            _oauth_state_origins[state_val] = initiating_origin
+            _oauth_state_origins.move_to_end(state_val)
+            while len(_oauth_state_origins) > 1000:
+                _oauth_state_origins.popitem(last=False)
     return {"workspace_id": ws_id, **res}
 
 
@@ -2494,7 +2820,9 @@ async def google_oauth_callback(
         }
     )
     allowed_origins = _get_cors_origins()
-    target_origin = allowed_origins[0]
+    with _session_aux_lock:
+        saved_origin = _oauth_state_origins.pop(state, None) if state else None
+    target_origin = saved_origin or _resolve_initiating_origin(allowed_origins)
     target_origin_js = json.dumps(target_origin)
     script_nonce = secrets.token_urlsafe(16)
     resp = HTMLResponse(
@@ -4233,6 +4561,16 @@ def intelligence_voice_turn(
         _logger.error("Intelligence voice turn failed unexpectedly: %s", exc)
         raise HTTPException(status_code=502, detail="Intelligence provider error") from exc
 
+    wav_bytes = voice_pipeline.pop_turn_wav_bytes(telemetry.turn_id)
+    if not wav_bytes and telemetry.response_text:
+        from jarvis.voice import synthesize_tts_wav_with_fallback
+
+        wav_bytes, _ = synthesize_tts_wav_with_fallback(
+            telemetry.response_text,
+            getattr(voice_pipeline, "tts_provider", None),
+        )
+    audio_wav_base64 = _b64.b64encode(wav_bytes).decode("ascii") if wav_bytes else ""
+
     return {
         "turn_id": telemetry.turn_id,
         "workspace_id": telemetry.workspace_id,
@@ -4248,6 +4586,7 @@ def intelligence_voice_turn(
         "response_text": telemetry.response_text,
         "clauses_synthesized": telemetry.clauses_synthesized,
         "pcm_bytes_emitted": telemetry.pcm_bytes_emitted,
+        "audio_wav_base64": audio_wav_base64,
         "metrics": {
             "wake_to_listen_ms": telemetry.wake_to_listen_ms,
             "vad_endpoint_ms": telemetry.vad_endpoint_ms,
@@ -4292,3 +4631,1203 @@ def intelligence_voice_barge_in(
         "barge_in_stop_ms": stop_ms,
         "state": voice_pipeline.state.value,
     }
+
+
+_hub_agent_override: Optional[HubAgentService] = None
+_unified_approval_override: Optional[UnifiedApprovalService] = None
+
+
+def register_hub_agent_service(service: Optional[HubAgentService]) -> None:
+    """Registra (o limpia con None) una instancia explícita de `HubAgentService`."""
+    global _hub_agent_override
+    _hub_agent_override = service
+
+
+def register_unified_approval_service(service: Optional[UnifiedApprovalService]) -> None:
+    """Registra (o limpia con None) una instancia explícita de `UnifiedApprovalService`."""
+    global _unified_approval_override
+    _unified_approval_override = service
+
+
+def _get_hub_agent_service(container: Any) -> HubAgentService:
+    if _hub_agent_override is not None:
+        return _hub_agent_override
+    if container is not None:
+        try:
+            svc = container.resolve("HubAgentService")
+            if isinstance(svc, HubAgentService):
+                return svc
+        except Exception:  # noqa: BLE001
+            pass
+    from_di = _resolve_from_active_container("HubAgentService")
+    if isinstance(from_di, HubAgentService):
+        return from_di
+    raise HTTPException(status_code=503, detail="HubAgentService unavailable")
+
+
+def _get_unified_approval_service(container: Any) -> UnifiedApprovalService:
+    if _unified_approval_override is not None:
+        return _unified_approval_override
+    if container is not None:
+        try:
+            svc = container.resolve("UnifiedApprovalService")
+            if isinstance(svc, UnifiedApprovalService):
+                return svc
+        except Exception:  # noqa: BLE001
+            pass
+    from_di = _resolve_from_active_container("UnifiedApprovalService")
+    if isinstance(from_di, UnifiedApprovalService):
+        return from_di
+    raise HTTPException(status_code=503, detail="UnifiedApprovalService unavailable")
+
+
+def _serialize_hub_approval(rec: ApprovalRecord) -> dict[str, Any]:
+    return {
+        "id": rec.id,
+        "workspace_id": rec.workspace_id,
+        "session_id": rec.session_id,
+        "source": rec.source,
+        "tool_name": rec.tool_name,
+        "summary_es": rec.summary_es,
+        "args_preview": rec.args_preview,
+        "risk_level": rec.risk_level,
+        "status": rec.status,
+        "created_at": rec.created_at,
+        "resolved_at": rec.resolved_at,
+        "resolution_note": rec.resolution_note,
+        "execution_output": rec.execution_output,
+    }
+
+
+class HubImagePayload(BaseModel):
+    mime_type: str = Field(default="image/png", max_length=64)
+    data_base64: str = Field(..., min_length=1, max_length=12_000_000)
+
+
+class HubChatPayload(BaseModel):
+    message: str = Field(default="", max_length=20000)
+    session_id: str = Field(default="hub_session_1", min_length=1, max_length=128)
+    images: list[HubImagePayload] = Field(default_factory=list, max_length=4)
+    use_rag: bool = True
+    max_steps: int = Field(default=8, ge=1, le=8)
+
+
+class HubApprovalResolvePayload(BaseModel):
+    decision: str = Field(..., min_length=1, max_length=32)
+    note: str = Field(default="", max_length=1000)
+
+
+@app.post("/api/v1/hub/chat/stream")
+async def hub_chat_stream(
+    payload: HubChatPayload,
+    x_workspace_id: str = Header(default="default_workspace", alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Streaming SSE del Start Hub con bucle agéntico, herramientas, memoria, RAG y aprobaciones."""
+    ws_id = x_workspace_id.strip() or "default_workspace"
+    identity = _authenticate_http_request(authorization, ws_id, "execute", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    if not payload.message.strip() and not payload.images:
+        raise HTTPException(status_code=400, detail="message or images required")
+
+    user_id = identity.user_id if identity is not None else "hector"
+    hub_agent = _get_hub_agent_service(container)
+    images = tuple(
+        ImageAttachment(mime_type=img.mime_type, data_base64=img.data_base64)
+        for img in payload.images
+    )
+
+    async def _sse_generator():
+        try:
+            async for ev in hub_agent.stream_chat(
+                workspace_id=ws_id,
+                user_id=user_id,
+                session_id=payload.session_id.strip(),
+                message=payload.message,
+                images=images,
+                use_rag=payload.use_rag,
+                max_steps=payload.max_steps,
+            ):
+                body = json.dumps(dict(ev.data), ensure_ascii=False)
+                yield f"event: {ev.event}\ndata: {body}\n\n"
+        except Exception as exc:  # noqa: BLE001
+            err_body = json.dumps({"error": str(exc)}, ensure_ascii=False)
+            yield f"event: error\ndata: {err_body}\n\n"
+
+    return StreamingResponse(
+        _sse_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/api/v1/hub/sessions")
+async def hub_list_sessions(
+    limit: int = Query(default=30, ge=1, le=100),
+    x_workspace_id: str = Header(default="default_workspace", alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Lista las conversaciones del Start Hub con títulos legibles."""
+    ws_id = x_workspace_id.strip() or "default_workspace"
+    _authenticate_http_request(authorization, ws_id, "read", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    hub_agent = _get_hub_agent_service(container)
+    sessions = await anyio.to_thread.run_sync(lambda: hub_agent.list_sessions(ws_id, limit=limit))
+    return {"workspace_id": ws_id, "sessions": sessions}
+
+
+@app.get("/api/v1/hub/sessions/{session_id}")
+async def hub_get_session(
+    session_id: str,
+    limit: int = Query(default=100, ge=1, le=300),
+    x_workspace_id: str = Header(default="default_workspace", alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Obtiene el historial y título de una conversación del Start Hub."""
+    ws_id = x_workspace_id.strip() or "default_workspace"
+    _authenticate_http_request(authorization, ws_id, "read", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    hub_agent = _get_hub_agent_service(container)
+    return await anyio.to_thread.run_sync(lambda: hub_agent.get_session(ws_id, session_id, limit=limit))
+
+
+@app.delete("/api/v1/hub/sessions/{session_id}")
+async def hub_delete_session(
+    session_id: str,
+    x_workspace_id: str = Header(default="default_workspace", alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Elimina una conversación del Start Hub."""
+    ws_id = x_workspace_id.strip() or "default_workspace"
+    _authenticate_http_request(authorization, ws_id, "write", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    hub_agent = _get_hub_agent_service(container)
+    await anyio.to_thread.run_sync(lambda: hub_agent.delete_session(ws_id, session_id))
+    return {"workspace_id": ws_id, "session_id": session_id, "deleted": True}
+
+
+@app.get("/api/v1/hub/approvals")
+async def hub_list_approvals(
+    status_filter: Optional[str] = Query(default="PENDING", alias="status"),
+    limit: int = Query(default=50, ge=1, le=200),
+    x_workspace_id: str = Header(default="default_workspace", alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Lista aprobaciones pendientes (o por estado) de la bandeja única del Start Hub."""
+    ws_id = x_workspace_id.strip() or "default_workspace"
+    _authenticate_http_request(authorization, ws_id, "read", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    svc = _get_unified_approval_service(container)
+    try:
+        items = await anyio.to_thread.run_sync(
+            lambda: svc.list_approvals(ws_id, status=status_filter, limit=limit)
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "workspace_id": ws_id,
+        "approvals": [_serialize_hub_approval(item) for item in items],
+    }
+
+
+@app.post("/api/v1/hub/approvals/{approval_id}/resolve")
+async def hub_resolve_approval(
+    approval_id: str,
+    payload: HubApprovalResolvePayload,
+    x_workspace_id: str = Header(default="default_workspace", alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Aprueba o rechaza una acción pendiente y, si se aprueba, ejecuta la herramienta pausada."""
+    ws_id = x_workspace_id.strip() or "default_workspace"
+    _authenticate_http_request(authorization, ws_id, "approve", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    svc = _get_unified_approval_service(container)
+    try:
+        result = await anyio.to_thread.run_sync(
+            lambda: svc.resolve_approval(
+                approval_id,
+                payload.decision,
+                workspace_id=ws_id,
+                note=payload.note,
+            )
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    return {
+        "approval": _serialize_hub_approval(result.approval),
+        "executed": result.executed,
+        "execution_success": result.execution_success,
+        "execution_output": result.execution_output,
+        "error": result.error,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Phase 4 Hub Endpoints: WhatsApp QR, Dual Voice + Tools, Notifications
+# ---------------------------------------------------------------------------
+
+
+class HubVoiceTurnPayload(BaseModel):
+    audio_base64: Optional[str] = Field(default=None, max_length=12_000_000)
+    mime_type: str = Field(default="audio/wav", max_length=64)
+    sample_rate_hz: int = Field(default=16000, ge=8000, le=48000)
+    transcript_hint: Optional[str] = Field(default=None, max_length=16000)
+    session_id: Optional[str] = Field(default=None, max_length=128)
+    language: str = Field(default="es", max_length=16)
+
+
+def _get_notification_store(container: Any) -> Any:
+    try:
+        return container.resolve("NotificationStore")
+    except Exception:  # noqa: BLE001
+        from jarvis.gateway.proactive_monitor import NotificationStore
+
+        cfg = container.resolve("SystemConfiguration")
+        db_path = (
+            os.path.join(os.path.dirname(os.path.abspath(cfg.db_path)), "jarvis_notifications.db")
+            if getattr(cfg, "infrastructure_mode", "mock") == "real" and getattr(cfg, "db_path", None)
+            else None
+        )
+        return NotificationStore(db_path=db_path)
+
+
+def _serialize_notification(record: Any) -> Dict[str, Any]:
+    return {
+        "id": record.id,
+        "workspace_id": record.workspace_id,
+        "category": record.category,
+        "title": record.title,
+        "message": record.message,
+        "source": record.source,
+        "created_at": record.created_at,
+        "acknowledged": bool(record.acked),
+        "acked_at": record.acked_at,
+    }
+
+
+@app.get("/api/v1/hub/connections/whatsapp/qr")
+def hub_get_whatsapp_qr(
+    x_workspace_id: str = Header(default="default_workspace", alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Consulta estado y QR del puente WhatsApp (Baileys :8095) en modo local sin exigir roles extra."""
+    ws_id = x_workspace_id.strip() or "default_workspace"
+    identity = _authenticate_http_request(authorization, ws_id, "read", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    allow_qr = (identity.role.value == "admin" if identity is not None else False) or _is_personal_local_mode(container)
+    bridge_url = os.environ.get("JARVIS_WA_BRIDGE_URL", "http://127.0.0.1:8095").rstrip("/")
+    bridge_headers = _get_wa_bridge_headers(include_json_ct=False)
+    try:
+        resp = httpx.get(f"{bridge_url}/status", headers=bridge_headers, timeout=1.5)
+        if resp.status_code != 200:
+            resp = httpx.get(f"{bridge_url}/health", timeout=1.5)
+        if resp.status_code == 200:
+            raw_bridge = resp.json() if resp.content else {}
+            if not isinstance(raw_bridge, dict):
+                raw_bridge = {}
+            return {
+                "workspace_id": ws_id,
+                "bridge_url": bridge_url,
+                "status": raw_bridge.get("status", "ok"),
+                "bridge_status": raw_bridge.get("bridge_status") or raw_bridge.get("status") or "ok",
+                "connected": bool(raw_bridge.get("connected", False)),
+                "qr_data_url": raw_bridge.get("qr_data_url") if allow_qr else None,
+                "user": raw_bridge.get("user") if allow_qr else None,
+                "last_error": raw_bridge.get("lastError"),
+            }
+        return {
+            "workspace_id": ws_id,
+            "bridge_url": bridge_url,
+            "status": "error",
+            "bridge_status": "error",
+            "connected": False,
+            "qr_data_url": None,
+            "user": None,
+            "last_error": f"HTTP {resp.status_code}",
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "workspace_id": ws_id,
+            "bridge_url": bridge_url,
+            "status": "offline",
+            "bridge_status": "offline",
+            "connected": False,
+            "qr_data_url": None,
+            "user": None,
+            "last_error": str(exc),
+        }
+
+
+@app.post("/api/v1/hub/voice/turn")
+async def hub_voice_turn(
+    payload: HubVoiceTurnPayload,
+    x_workspace_id: str = Header(default="default_workspace", alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+    voice_pipeline: LocalVoicePipeline = Depends(get_voice_pipeline),
+):
+    """Turno de voz unificado: audio -> STT -> HubAgentService (con herramientas) -> TTS WAV."""
+    import base64 as _b64
+    from jarvis.voice import decode_audio_payload_to_pcm16, synthesize_tts_wav_with_fallback
+
+    ws_id = x_workspace_id.strip() or "default_workspace"
+    identity = _authenticate_http_request(authorization, ws_id, "execute", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+    uid = identity.user_id if identity is not None else "default_user"
+
+    transcript = (payload.transcript_hint or "").strip()
+    if payload.audio_base64:
+        try:
+            raw_audio = _b64.b64decode(payload.audio_base64.encode("ascii"))
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail="Invalid base64 in audio_base64") from exc
+        if raw_audio:
+            pcm_bytes, sample_rate = decode_audio_payload_to_pcm16(
+                raw_audio,
+                mime_type=payload.mime_type,
+                default_sample_rate=payload.sample_rate_hz,
+            )
+            stt = getattr(voice_pipeline, "stt_provider", None)
+            if stt is not None and pcm_bytes:
+                try:
+                    avail = stt.check_availability()
+                    if getattr(getattr(avail, "status", None), "value", "") == "ready":
+                        frame = PCMFrame(
+                            samples_bytes=pcm_bytes,
+                            sample_rate_hz=sample_rate,
+                            transcript_hint=payload.transcript_hint,
+                        )
+                        stt_res = await anyio.to_thread.run_sync(
+                            lambda: stt.transcribe((frame,), language=payload.language)
+                        )
+                        if getattr(stt_res, "text", "").strip():
+                            transcript = str(stt_res.text).strip()
+                except Exception as exc:  # noqa: BLE001
+                    _logger.debug("Hub voice STT fallback to transcript_hint: %s", exc)
+
+    if not transcript:
+        raise HTTPException(
+            status_code=400,
+            detail="No se pudo transcribir audio y no se proporcionó transcript_hint.",
+        )
+
+    hub = _get_hub_agent_service(container)
+    tool_events: List[Dict[str, Any]] = []
+    tokens: List[str] = []
+    done_reply = ""
+    session_id = payload.session_id or ""
+
+    async for ev in hub.stream_chat(
+        workspace_id=ws_id,
+        user_id=uid,
+        message=transcript,
+        session_id=payload.session_id,
+    ):
+        ev_type = getattr(ev, "event", "")
+        ev_data = getattr(ev, "data", {}) or {}
+        if ev_type == "token":
+            delta = str(ev_data.get("text") or ev_data.get("delta") or "")
+            if delta:
+                tokens.append(delta)
+        elif ev_type in ("tool_start", "tool_result", "approval_required"):
+            tool_events.append({"event": ev_type, **dict(ev_data)})
+        elif ev_type == "done":
+            done_reply = str(ev_data.get("reply") or ev_data.get("text") or "")
+            if ev_data.get("session_id"):
+                session_id = str(ev_data["session_id"])
+
+    reply = ("".join(tokens).strip() or done_reply).strip()
+    wav_bytes, tts_engine = await anyio.to_thread.run_sync(
+        lambda: synthesize_tts_wav_with_fallback(
+            reply or "Listo.",
+            getattr(voice_pipeline, "tts_provider", None),
+        )
+    )
+    return {
+        "session_id": session_id,
+        "workspace_id": ws_id,
+        "transcript": transcript,
+        "reply": reply,
+        "tool_events": tool_events,
+        "audio_wav_base64": _b64.b64encode(wav_bytes).decode("ascii"),
+        "tts_engine": tts_engine,
+    }
+
+
+@app.get("/api/v1/hub/notifications")
+async def hub_list_notifications(
+    include_acked: bool = Query(default=False),
+    limit: int = Query(default=50, ge=1, le=200),
+    x_workspace_id: str = Header(default="default_workspace", alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Lista notificaciones proactivas y dispara recordatorios vencidos pendientes."""
+    ws_id = x_workspace_id.strip() or "default_workspace"
+    _authenticate_http_request(authorization, ws_id, "read", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    store = _get_notification_store(container)
+
+    def _fetch() -> List[Any]:
+        store.trigger_due_reminders(workspace_id=ws_id)
+        return store.list_notifications(workspace_id=ws_id, include_acked=include_acked, limit=limit)
+
+    items = await anyio.to_thread.run_sync(_fetch)
+    return {
+        "workspace_id": ws_id,
+        "notifications": [_serialize_notification(n) for n in items],
+    }
+
+
+@app.post("/api/v1/hub/notifications/{notification_id}/ack")
+async def hub_ack_notification(
+    notification_id: str,
+    x_workspace_id: str = Header(default="default_workspace", alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Marca una notificación proactiva como atendida."""
+    ws_id = x_workspace_id.strip() or "default_workspace"
+    _authenticate_http_request(authorization, ws_id, "write", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    store = _get_notification_store(container)
+    updated = await anyio.to_thread.run_sync(
+        lambda: store.ack_notification(notification_id, workspace_id=ws_id)
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Notification not found")
+    return {"notification": _serialize_notification(updated)}
+
+
+# ---------------------------------------------------------------------------
+# Phase 5 Hub Endpoints: Connections, Upload, Documents & Memories
+# ---------------------------------------------------------------------------
+
+
+class HubConnectionsUpdatePayload(BaseModel):
+    brain_mode: Optional[str] = Field(default=None, max_length=32)
+    gemini_api_key: Optional[str] = Field(default=None, max_length=512)
+    ollama_model: Optional[str] = Field(default=None, max_length=128)
+    allowed_folders: Optional[List[str]] = Field(default=None, max_length=50)
+    obsidian_vault_path: Optional[str] = Field(default=None, max_length=1024)
+    proactive_enabled: Optional[bool] = None
+    whatsapp_copilot: Optional[bool] = None
+
+
+class HubMemoryCreatePayload(BaseModel):
+    content: str = Field(..., min_length=1, max_length=8000)
+    tags: List[str] = Field(default_factory=list, max_length=20)
+
+
+def _mask_secret_value(raw: str) -> str:
+    clean = (raw or "").strip()
+    if not clean:
+        return ""
+    if len(clean) >= 10:
+        return f"{clean[:4]}...{clean[-4:]}"
+    return "••••••"
+
+
+def _resolve_project_dotenv_path():
+    from pathlib import Path
+
+    cwd_env = Path.cwd() / ".env"
+    if cwd_env.is_file():
+        return cwd_env
+    repo_env = Path(__file__).resolve().parents[3] / ".env"
+    return repo_env
+
+
+def _update_local_env_file(updates: Dict[str, str]) -> None:
+    for key, val in updates.items():
+        os.environ[key] = val
+
+    if ("PYTEST_CURRENT_TEST" in os.environ or "pytest" in sys.modules) and (
+        os.environ.get("JARVIS_ALLOW_DOTENV_WRITE_IN_TESTS", "").strip().lower() != "true"
+    ):
+        return
+
+    env_path = _resolve_project_dotenv_path()
+    try:
+        existing_lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.is_file() else []
+    except OSError:
+        existing_lines = []
+
+    remaining = dict(updates)
+    new_lines: List[str] = []
+    for line in existing_lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in line:
+            new_lines.append(line)
+            continue
+        k = line.split("=", 1)[0].strip()
+        if k in remaining:
+            new_lines.append(f"{k}={remaining.pop(k)}")
+        else:
+            new_lines.append(line)
+    for k, v in remaining.items():
+        new_lines.append(f"{k}={v}")
+
+    try:
+        env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    except OSError as exc:
+        _logger.warning("Could not persist .env updates to %s: %s", env_path, exc)
+
+
+def _parse_allowed_folders_list(raw: str) -> List[str]:
+    clean = (raw or "").strip()
+    if clean:
+        sep = ";" if ";" in clean else ("|" if "|" in clean else ",")
+        return [p.strip() for p in clean.split(sep) if p.strip()]
+    home = os.path.expanduser("~")
+    return [
+        os.path.join(home, "Desktop"),
+        os.path.join(home, "Documents"),
+        os.path.join(home, "Downloads"),
+        r"C:\JARVIS",
+    ]
+
+
+def _build_hub_connections_snapshot(
+    ws_id: str,
+    uid: str,
+    container: Any,
+    voice_pipeline: Optional[LocalVoicePipeline] = None,
+) -> Dict[str, Any]:
+    cfg = container.resolve("SystemConfiguration") if container is not None else None
+    llm_provider = (os.environ.get("JARVIS_LLM_PROVIDER") or getattr(cfg, "llm_provider", "router")).strip().lower()
+    brain_mode = "ollama" if llm_provider == "ollama" else "router"
+    raw_gem = (os.environ.get("GEMINI_API_KEY") or "").strip()
+    gem_model = (os.environ.get("JARVIS_GEMINI_MODEL") or getattr(cfg, "gemini_model", "gemini-2.5-flash")).strip()
+    oll_model = (os.environ.get("JARVIS_OLLAMA_MODEL") or getattr(cfg, "ollama_model", "qwen3.5:9b")).strip()
+
+    raw_folders = os.environ.get("JARVIS_ALLOWED_FOLDERS", "").strip()
+    if raw_folders:
+        folders = _parse_allowed_folders_list(raw_folders)
+    elif cfg is not None and getattr(cfg, "allowed_folders", None):
+        folders = [str(p) for p in cfg.allowed_folders]
+    else:
+        folders = _parse_allowed_folders_list("")
+
+    tools_count = 0
+    try:
+        desk = container.resolve("DesktopToolRegistry")
+        if desk is not None:
+            tools_count = len(desk.list_specs())
+            desk_policy = getattr(desk, "policy", None)
+            if desk_policy is not None and getattr(desk_policy, "allowed_roots", None):
+                folders = [str(r) for r in desk_policy.allowed_roots]
+    except Exception:  # noqa: BLE001
+        pass
+
+    chrome_cdp_url = (os.environ.get("JARVIS_CHROME_CDP_URL") or getattr(cfg, "chrome_cdp_url", "") or "").strip()
+
+    # WhatsApp snapshot
+    bridge_url = (os.environ.get("JARVIS_WA_BRIDGE_URL") or "http://127.0.0.1:8095").strip().rstrip("/")
+    wa_connected = False
+    wa_status = "offline"
+    copilot_default = True
+    wa_pending_count = 0
+    wa_owner_phone = (os.environ.get("JARVIS_WA_OWNER_PHONE") or "").strip()
+    try:
+        wa_adapter = container.resolve("WhatsAppChannelAdapter")
+        pol = wa_adapter.get_policy_state(workspace_id=ws_id)
+        copilot_default = bool(getattr(pol, "copilot_default", True))
+        wa_owner_phone = str(getattr(pol, "owner_phone", "") or wa_owner_phone)
+        wa_pending_count = len(wa_adapter.list_pending(workspace_id=ws_id) or ())
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        wa_headers = _get_wa_bridge_headers(include_json_ct=False)
+        resp = httpx.get(f"{bridge_url}/status", headers=wa_headers, timeout=1.0)
+        if resp.status_code != 200:
+            resp = httpx.get(f"{bridge_url}/health", timeout=1.0)
+        if resp.status_code == 200:
+            body = resp.json() if resp.content else {}
+            if isinstance(body, dict):
+                wa_connected = bool(body.get("connected", False))
+                wa_status = str(body.get("bridge_status") or body.get("status") or "ok")
+    except Exception:  # noqa: BLE001
+        wa_status = "offline"
+
+    # Google OAuth snapshot
+    google_info: Dict[str, Any] = {
+        "connected": False,
+        "connected_email": "",
+        "has_client_credentials": False,
+        "redirect_uri": "http://127.0.0.1:8000/api/v1/integrations/google/oauth/callback",
+    }
+    try:
+        oauth_mgr = container.resolve("GoogleOAuthManager")
+        st = oauth_mgr.get_status(workspace_id=ws_id, user_id=uid) or {}
+        google_info = {
+            "connected": bool(st.get("configured", False) or st.get("connected", False)),
+            "connected_email": str(st.get("connected_email") or ""),
+            "has_client_credentials": bool(st.get("has_client_credentials", False)),
+            "redirect_uri": str(st.get("redirect_uri") or google_info["redirect_uri"]),
+        }
+    except Exception:  # noqa: BLE001
+        pass
+
+    # Obsidian snapshot
+    from jarvis.agents.capabilities.obsidian import resolve_default_obsidian_vault
+
+    obsidian_path = (os.environ.get("JARVIS_OBSIDIAN_VAULT_PATH") or "").strip()
+    if not obsidian_path:
+        obsidian_path = str(resolve_default_obsidian_vault())
+    obsidian_exists = os.path.isdir(obsidian_path)
+
+    # Voice & Proactivity snapshot
+    stt_name = "faster-whisper"
+    stt_ready = False
+    tts_name = "piper"
+    tts_ready = False
+    if voice_pipeline is not None:
+        stt_p = getattr(voice_pipeline, "stt_provider", None)
+        tts_p = getattr(voice_pipeline, "tts_provider", None)
+        if stt_p is not None:
+            stt_name = str(getattr(stt_p, "provider_name", stt_name))
+            try:
+                stt_ready = getattr(getattr(stt_p.check_availability(), "status", None), "value", "") == "ready"
+            except Exception:  # noqa: BLE001
+                stt_ready = False
+        if tts_p is not None:
+            tts_name = str(getattr(tts_p, "provider_name", tts_name))
+            try:
+                tts_ready = getattr(getattr(tts_p.check_availability(), "status", None), "value", "") == "ready"
+            except Exception:  # noqa: BLE001
+                tts_ready = False
+
+    proactive_running = False
+    try:
+        mon = container.resolve("ProactiveOmnichannelMonitor")
+        proactive_running = bool((mon.get_status() or {}).get("running", False))
+    except Exception:  # noqa: BLE001
+        proactive_running = False
+
+    proactive_flag = os.environ.get("JARVIS_PROACTIVE_MONITOR_ENABLED", "auto").strip().lower()
+    proactive_enabled = proactive_flag not in ("0", "false", "no")
+
+    return {
+        "workspace_id": ws_id,
+        "brain": {
+            "mode": brain_mode,
+            "gemini_configured": bool(raw_gem),
+            "gemini_key_masked": _mask_secret_value(raw_gem),
+            "gemini_model": gem_model,
+            "ollama_model": oll_model,
+            "ollama_models_suggested": ["qwen3.5:9b", "qwen3:8b", "gemma3:4b-it-qat"],
+        },
+        "folders": {
+            "allowed_folders": folders,
+        },
+        "desktop": {
+            "apps_ready": True,
+            "chrome_ready": True,
+            "chrome_cdp_url": chrome_cdp_url,
+            "tools_count": tools_count,
+        },
+        "whatsapp": {
+            "bridge_url": bridge_url,
+            "connected": wa_connected,
+            "bridge_status": wa_status,
+            "copilot_default": copilot_default,
+            "pending_count": wa_pending_count,
+            "owner_phone": wa_owner_phone,
+        },
+        "google": google_info,
+        "obsidian": {
+            "vault_path": obsidian_path,
+            "exists": obsidian_exists,
+        },
+        "voice_proactivity": {
+            "stt_provider": stt_name,
+            "stt_ready": stt_ready,
+            "tts_provider": tts_name,
+            "tts_ready": tts_ready,
+            "proactive_running": proactive_running,
+            "proactive_enabled": proactive_enabled,
+        },
+    }
+
+
+@app.get("/api/v1/hub/connections")
+async def hub_get_connections(
+    x_workspace_id: str = Header(default="default_workspace", alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Devuelve estado unificado y sin tecnicismos de todas las conexiones e integraciones locales."""
+    ws_id = x_workspace_id.strip() or "default_workspace"
+    identity = _authenticate_http_request(authorization, ws_id, "read", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+    uid = identity.user_id if identity is not None else "hector"
+    try:
+        vp = container.resolve("LocalVoicePipeline")
+    except Exception:  # noqa: BLE001
+        vp = None
+    return await anyio.to_thread.run_sync(_build_hub_connections_snapshot, ws_id, uid, container, vp)
+
+
+@app.post("/api/v1/hub/connections")
+async def hub_update_connections(
+    payload: HubConnectionsUpdatePayload,
+    x_workspace_id: str = Header(default="default_workspace", alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Actualiza configuración de cerebro, carpetas permitidas, Obsidian, WhatsApp y proactividad."""
+    ws_id = x_workspace_id.strip() or "default_workspace"
+    identity = _authenticate_http_request(authorization, ws_id, "write", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+    uid = identity.user_id if identity is not None else "hector"
+
+    env_updates: Dict[str, str] = {}
+    if payload.brain_mode is not None:
+        clean_mode = payload.brain_mode.strip().lower()
+        if clean_mode not in ("router", "ollama"):
+            raise HTTPException(status_code=400, detail="brain_mode debe ser 'router' o 'ollama'")
+        env_updates["JARVIS_LLM_PROVIDER"] = clean_mode
+        if clean_mode == "router":
+            env_updates["JARVIS_PRIMARY_PROVIDER"] = "gemini"
+            env_updates["JARVIS_LLM_FALLBACK_PROVIDER"] = "ollama"
+        else:
+            env_updates["JARVIS_PRIMARY_PROVIDER"] = "ollama"
+
+    if payload.gemini_api_key is not None:
+        clean_gem = payload.gemini_api_key.strip()
+        if clean_gem and "..." not in clean_gem and "•" not in clean_gem:
+            env_updates["GEMINI_API_KEY"] = clean_gem
+
+    if payload.ollama_model is not None and payload.ollama_model.strip():
+        env_updates["JARVIS_OLLAMA_MODEL"] = payload.ollama_model.strip()
+
+    if payload.allowed_folders is not None:
+        cleaned_folders = [f.strip() for f in payload.allowed_folders if f and f.strip()]
+        env_updates["JARVIS_ALLOWED_FOLDERS"] = ";".join(cleaned_folders)
+
+    if payload.obsidian_vault_path is not None:
+        env_updates["JARVIS_OBSIDIAN_VAULT_PATH"] = payload.obsidian_vault_path.strip()
+
+    if payload.proactive_enabled is not None:
+        env_updates["JARVIS_PROACTIVE_MONITOR_ENABLED"] = "true" if payload.proactive_enabled else "false"
+
+    def _apply_live() -> Dict[str, Any]:
+        if env_updates:
+            _update_local_env_file(env_updates)
+
+        if payload.allowed_folders is not None:
+            try:
+                from pathlib import Path
+                from jarvis.agents.desktop_tools.contracts import AllowedRootsPolicy
+
+                desk = container.resolve("DesktopToolRegistry")
+                if desk is not None:
+                    roots = tuple(
+                        Path(p).expanduser().resolve()
+                        for p in payload.allowed_folders
+                        if p and p.strip()
+                    )
+                    new_policy = AllowedRootsPolicy(allowed_roots=roots)
+                    desk.policy = new_policy
+                    for owner in set(getattr(desk, "_owners", {}).values()):
+                        if hasattr(owner, "policy"):
+                            owner.policy = new_policy
+            except Exception as exc:  # noqa: BLE001
+                _logger.debug("Live DesktopToolRegistry folder policy update skipped: %s", exc)
+
+        if payload.obsidian_vault_path is not None:
+            try:
+                agent_eng = container.resolve("AgentEngine")
+                obs = agent_eng.capability_registry.resolve("OBSIDIAN_CAPABILITY")
+                if obs is not None and hasattr(obs, "_storage_root"):
+                    from pathlib import Path
+
+                    obs._storage_root = (
+                        Path(payload.obsidian_vault_path.strip()).expanduser().resolve()
+                        if payload.obsidian_vault_path.strip()
+                        else None
+                    )
+            except Exception as exc:  # noqa: BLE001
+                _logger.debug("Live Obsidian vault update skipped: %s", exc)
+
+        if payload.whatsapp_copilot is not None:
+            try:
+                wa_adapter = container.resolve("WhatsAppChannelAdapter")
+                wa_adapter.update_policy(workspace_id=ws_id, copilot_default=bool(payload.whatsapp_copilot))
+            except Exception as exc:  # noqa: BLE001
+                _logger.debug("Live WhatsApp copilot update skipped: %s", exc)
+
+        if payload.proactive_enabled is not None:
+            try:
+                mon = container.resolve("ProactiveOmnichannelMonitor")
+                if payload.proactive_enabled:
+                    mon.start()
+                else:
+                    mon.stop()
+            except Exception as exc:  # noqa: BLE001
+                _logger.debug("Live ProactiveOmnichannelMonitor toggle skipped: %s", exc)
+
+        if any(k in env_updates for k in ("JARVIS_LLM_PROVIDER", "GEMINI_API_KEY", "JARVIS_OLLAMA_MODEL")):
+            try:
+                from jarvis.bootstrap.configuration import SystemConfiguration
+                from jarvis.bootstrap.providers import SystemProviders
+
+                router = container.resolve("ModelRouter")
+                if getattr(container.config, "infrastructure_mode", "mock") == "real" and hasattr(router, "_adapters"):
+                    fresh_router = SystemProviders.provide_model_router(SystemConfiguration.from_env())
+                    if hasattr(fresh_router, "_adapters"):
+                        router._adapters = list(fresh_router._adapters)
+                        router._breakers = dict(fresh_router._breakers)
+            except Exception as exc:  # noqa: BLE001
+                _logger.debug("Live ModelRouter reload skipped: %s", exc)
+
+        try:
+            vp = container.resolve("LocalVoicePipeline")
+        except Exception:  # noqa: BLE001
+            vp = None
+        return _build_hub_connections_snapshot(ws_id, uid, container, vp)
+
+    return await anyio.to_thread.run_sync(_apply_live)
+
+
+@app.post("/api/v1/hub/connections/chrome/launch")
+async def hub_launch_chrome(
+    x_workspace_id: str = Header(default="default_workspace", alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Abre el navegador Chrome persistente conectado a JARVIS."""
+    ws_id = x_workspace_id.strip() or "default_workspace"
+    _authenticate_http_request(authorization, ws_id, "execute", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    def _open_chrome() -> Dict[str, Any]:
+        desk = None
+        try:
+            desk = container.resolve("DesktopToolRegistry")
+        except Exception:  # noqa: BLE001
+            desk = None
+        if desk is not None:
+            res = desk.execute("browser_open_url", {"url": "https://www.google.com"})
+            return {"ok": bool(res.ok), "output": res.output_text, "error": res.error}
+        from jarvis.agents.desktop_tools.chrome_browser_tool import ChromeBrowserTool
+
+        chrome = ChromeBrowserTool(cdp_url=os.environ.get("JARVIS_CHROME_CDP_URL", "").strip() or None)
+        res = chrome.execute("browser_open_url", {"url": "https://www.google.com"})
+        return {"ok": bool(res.ok), "output": res.output_text, "error": res.error}
+
+    return await anyio.to_thread.run_sync(_open_chrome)
+
+
+def _extract_hub_upload_parts(raw_body: bytes, content_type: str) -> Tuple[str, str, bytes]:
+    import base64 as _b64
+    from email.parser import BytesParser
+    from email.policy import default as email_default_policy
+
+    ct_lower = (content_type or "").lower()
+    if ct_lower.startswith("multipart/form-data"):
+        header_bytes = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1")
+        msg = BytesParser(policy=email_default_policy).parsebytes(header_bytes + raw_body)
+        if msg.is_multipart():
+            for part in msg.iter_parts():
+                fn = part.get_filename()
+                if fn:
+                    payload_bytes = part.get_payload(decode=True) or b""
+                    return fn, part.get_content_type() or "application/octet-stream", payload_bytes
+        raise ValueError("Multipart sin archivo adjunto.")
+
+    try:
+        parsed = json.loads(raw_body.decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError("Cuerpo JSON inválido en /api/v1/hub/upload") from exc
+
+    if not isinstance(parsed, dict):
+        raise ValueError("El payload JSON debe ser un objeto.")
+    filename = str(parsed.get("filename") or "documento.txt").strip() or "documento.txt"
+    mime_type = str(parsed.get("mime_type") or "").strip()
+    if parsed.get("content_base64"):
+        raw_bytes = _b64.b64decode(str(parsed["content_base64"]).encode("ascii"))
+    elif parsed.get("content") is not None:
+        raw_bytes = str(parsed["content"]).encode("utf-8")
+    else:
+        raise ValueError("Se requiere content_base64 o content.")
+    return filename, mime_type, raw_bytes
+
+
+@app.post("/api/v1/hub/upload")
+async def hub_upload_file(
+    request: Request,
+    x_workspace_id: str = Header(default="default_workspace", alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+    rag_store: LocalRAGStore = Depends(get_rag_store),
+):
+    """Recibe imágenes para adjuntar al chat o PDF/Markdown/código para indexar en memoria documental."""
+    import base64 as _b64
+
+    ws_id = x_workspace_id.strip() or "default_workspace"
+    identity = _authenticate_http_request(authorization, ws_id, "execute", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+    uid = identity.user_id if identity is not None else "hector"
+
+    raw_body = await request.body()
+    content_type = request.headers.get("content-type", "application/json")
+    try:
+        filename, detected_mime, file_bytes = _extract_hub_upload_parts(raw_body, content_type)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    safe_name = os.path.basename(filename).strip() or "archivo"
+    ext = os.path.splitext(safe_name)[1].lower()
+    image_mimes = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+    }
+    if ext in image_mimes or detected_mime.lower().startswith("image/"):
+        resolved_mime = image_mimes.get(ext) or (detected_mime if detected_mime.startswith("image/") else "image/png")
+        b64_img = _b64.b64encode(file_bytes).decode("ascii")
+        return {
+            "kind": "image",
+            "filename": safe_name,
+            "mime_type": resolved_mime,
+            "image_base64": b64_img,
+            "size_bytes": len(file_bytes),
+        }
+
+    code_exts = {".py", ".ts", ".tsx", ".js", ".jsx", ".json", ".yaml", ".yml", ".ps1", ".sh", ".sql", ".css", ".html"}
+    if ext == ".pdf" or detected_mime.lower() == "application/pdf":
+        doc_fmt = DocumentFormat.PDF
+        ingest_payload: Any = file_bytes
+    elif ext in code_exts:
+        doc_fmt = DocumentFormat.CODE
+        ingest_payload = file_bytes.decode("utf-8", errors="replace")
+    else:
+        doc_fmt = DocumentFormat.MARKDOWN
+        ingest_payload = file_bytes.decode("utf-8", errors="replace")
+
+    try:
+        ingested = await anyio.to_thread.run_sync(
+            lambda: rag_store.ingest_document(
+                workspace_id=ws_id,
+                user_id=uid,
+                relative_path=safe_name,
+                content=ingest_payload,
+                doc_format=doc_fmt,
+                privacy_classification=PrivacyClassification.PRIVATE,
+            )
+        )
+    except UnextractableDocumentError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=f"No se pudo procesar '{safe_name}': {exc}") from exc
+
+    return {
+        "kind": "document",
+        "document_id": ingested.document_id,
+        "filename": ingested.relative_path,
+        "doc_format": ingested.doc_format.value,
+        "chunk_count": ingested.chunk_count,
+        "summary": f"'{ingested.relative_path}' guardado en tu biblioteca ({ingested.chunk_count} secciones).",
+    }
+
+
+@app.get("/api/v1/hub/documents")
+async def hub_list_documents(
+    limit: int = Query(default=100, ge=1, le=500),
+    x_workspace_id: str = Header(default="default_workspace", alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+    rag_store: LocalRAGStore = Depends(get_rag_store),
+):
+    """Lista los archivos indexados en memoria documental sin tecnicismos."""
+    ws_id = x_workspace_id.strip() or "default_workspace"
+    identity = _authenticate_http_request(authorization, ws_id, "read", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+    uid = identity.user_id if identity is not None else "hector"
+
+    def _query_docs() -> List[Dict[str, Any]]:
+        conn = rag_store._connect()
+        try:
+            rows = conn.execute(
+                """
+                SELECT document_id, relative_path, doc_format, chunk_count, created_at, updated_at
+                FROM rag_documents
+                WHERE workspace_id = ? AND user_id = ?
+                ORDER BY updated_at DESC, created_at DESC
+                LIMIT ?
+                """,
+                (ws_id, uid, limit),
+            ).fetchall()
+            return [
+                {
+                    "document_id": str(r[0]),
+                    "filename": str(r[1]),
+                    "doc_format": str(r[2]),
+                    "chunk_count": int(r[3]),
+                    "created_at": float(r[4]),
+                    "updated_at": float(r[5]),
+                }
+                for r in rows
+            ]
+        finally:
+            conn.close()
+
+    docs = await anyio.to_thread.run_sync(_query_docs)
+    return {"workspace_id": ws_id, "documents": docs}
+
+
+@app.delete("/api/v1/hub/documents/{doc_id}")
+async def hub_delete_document(
+    doc_id: str,
+    x_workspace_id: str = Header(default="default_workspace", alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+    rag_store: LocalRAGStore = Depends(get_rag_store),
+):
+    """Elimina un documento indexado de la memoria documental."""
+    ws_id = x_workspace_id.strip() or "default_workspace"
+    identity = _authenticate_http_request(authorization, ws_id, "write", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+    uid = identity.user_id if identity is not None else "hector"
+
+    try:
+        report = await anyio.to_thread.run_sync(
+            lambda: rag_store.hard_delete_document(workspace_id=ws_id, user_id=uid, document_id=doc_id)
+        )
+    except RAGScopeViolationError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    return {
+        "workspace_id": ws_id,
+        "document_id": doc_id,
+        "deleted": True,
+        "verified_clean": bool(report.verified_clean),
+    }
+
+
+@app.get("/api/v1/hub/memories")
+async def hub_list_memories(
+    q: str = Query(default="", max_length=512),
+    limit: int = Query(default=50, ge=1, le=200),
+    x_workspace_id: str = Header(default="default_workspace", alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Lista o busca recuerdos personales en lenguaje natural."""
+    ws_id = x_workspace_id.strip() or "default_workspace"
+    _authenticate_http_request(authorization, ws_id, "read", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    mem_engine = container.resolve("MemoryEngine")
+    mem_query = MemoryQuery(workspace_id=ws_id, query_text=q.strip(), limit=limit)
+    res = await anyio.to_thread.run_sync(mem_engine.query_context, mem_query)
+    memories = [
+        {
+            "id": item.memory_id,
+            "content": item.content,
+            "tags": list(item.tags or ()),
+            "created_at": float(item.timestamp or 0.0),
+        }
+        for item in (res.items or ())
+    ]
+    return {"workspace_id": ws_id, "memories": memories}
+
+
+@app.post("/api/v1/hub/memories", status_code=201)
+async def hub_create_memory(
+    payload: HubMemoryCreatePayload,
+    x_workspace_id: str = Header(default="default_workspace", alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Guarda un recuerdo personal de forma directa sin exponer jerga técnica."""
+    ws_id = x_workspace_id.strip() or "default_workspace"
+    _authenticate_http_request(authorization, ws_id, "write", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    mem_engine = container.resolve("MemoryEngine")
+    meta = {"tags": list(payload.tags)} if payload.tags else {}
+    eval_res = await anyio.to_thread.run_sync(
+        mem_engine.evaluate_and_store,
+        ws_id,
+        payload.content.strip(),
+        MemoryType.SEMANTIC,
+        meta,
+    )
+    if eval_res.verdict == EvaluationVerdict.DISCARD or eval_res.proposed_item is None:
+        raise HTTPException(status_code=400, detail=eval_res.reason)
+    if eval_res.requires_user_confirmation:
+        await anyio.to_thread.run_sync(mem_engine.save_confirmed_item, eval_res.proposed_item)
+
+    item = eval_res.proposed_item
+    return {
+        "workspace_id": ws_id,
+        "memory": {
+            "id": item.memory_id,
+            "content": item.content,
+            "tags": list(item.tags or ()),
+            "created_at": float(item.timestamp or 0.0),
+        },
+    }
+
+
+@app.delete("/api/v1/hub/memories/{memory_id}")
+async def hub_delete_memory(
+    memory_id: str,
+    x_workspace_id: str = Header(default="default_workspace", alias="X-Workspace-ID"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    container: Any = Depends(get_container),
+):
+    """Olvida un recuerdo personal guardado."""
+    ws_id = x_workspace_id.strip() or "default_workspace"
+    _authenticate_http_request(authorization, ws_id, "write", container)
+    if not WorkspaceRegistry.is_authorized(ws_id):
+        raise HTTPException(status_code=403, detail="Workspace not authorized")
+
+    mem_engine = container.resolve("MemoryEngine")
+    await anyio.to_thread.run_sync(mem_engine.forget, ws_id, memory_id)
+    return {"workspace_id": ws_id, "memory_id": memory_id, "deleted": True}

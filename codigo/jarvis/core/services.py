@@ -41,6 +41,7 @@ class CoreServices:
         conversation_store: Optional[Any] = None,
         confirmation_store: Optional[PendingConfirmationStore] = None,
         agent_engine: Optional[Any] = None,
+        context_manager: Optional[ContextManager] = None,
     ) -> "CoreServices":
         resolved_agent_engine = agent_engine
         if resolved_agent_engine is None:
@@ -54,8 +55,10 @@ class CoreServices:
 
         return cls(
             lifecycle=LifecycleManager(),
-            intent_analyzer=IntentAnalyzer(),
-            context_manager=ContextManager(),
+            intent_analyzer=IntentAnalyzer(
+                capability_registry=getattr(resolved_agent_engine, "capability_registry", None)
+            ),
+            context_manager=context_manager or ContextManager(),
             task_router=TaskRouter(),
             orchestrator=Orchestrator(agent_engine=resolved_agent_engine, event_bus=event_bus),
             gatekeeper=UserGatekeeper(),

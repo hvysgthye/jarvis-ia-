@@ -17,7 +17,7 @@ import os
 import re
 import time
 from types import MappingProxyType
-from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, Mapping, Optional, Tuple
 from urllib.parse import urlparse
 
 import httpx

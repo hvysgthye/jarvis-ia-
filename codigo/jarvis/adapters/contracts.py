@@ -58,6 +58,29 @@ class ToolCallRequest:
 
 
 @dataclass(frozen=True)
+class ImageAttachment:
+    """Adjunto visual inmutable para inferencia multimodal (Gemini inlineData / Ollama images)."""
+
+    mime_type: str
+    data_base64: str
+
+
+@dataclass(frozen=True)
+class StreamChunkEvent:
+    """Evento inmutable emitido durante streaming unificado (token, tool_calls, done, error)."""
+
+    kind: str  # "token", "tool_calls", "done", "error"
+    text: str = ""
+    tool_calls: Tuple[ToolCallRequest, ...] = ()
+    provider_name: str = ""
+    model_name: str = ""
+    error_message: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "tool_calls", tuple(self.tool_calls or ()))
+
+
+@dataclass(frozen=True)
 class ChatMessage:
     """Mensaje inmutable dentro de una conversación multi-turno (user, assistant, tool, system)."""
 
@@ -66,9 +89,11 @@ class ChatMessage:
     tool_calls: Tuple[ToolCallRequest, ...] = ()
     tool_call_id: Optional[str] = None
     name: Optional[str] = None
+    images: Tuple[ImageAttachment, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "tool_calls", tuple(self.tool_calls or ()))
+        object.__setattr__(self, "images", tuple(self.images or ()))
 
 
 @dataclass(frozen=True)

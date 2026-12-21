@@ -1,6 +1,5 @@
 from contextlib import contextmanager
 import json
-import os
 import sqlite3
 import threading
 import time

@@ -155,6 +155,9 @@ class DependencyContainer:
 
         # 1.5 Registrar Subsistemas de Seguridad (TASK-B1 / TASK-B2 + Bootstrap Auth/Workspaces)
         from jarvis.events.workspace_registry import WorkspaceRegistry
+        default_ws = (cfg.default_workspace_id or "default_workspace").strip()
+        if default_ws and default_ws not in ("system", "system_security") and not WorkspaceRegistry.is_authorized(default_ws):
+            WorkspaceRegistry.register(default_ws)
         raw_workspaces = os.environ.get("JARVIS_AUTHORIZED_WORKSPACES", "").strip()
         for ws_item in raw_workspaces.split(","):
             ws_clean = ws_item.strip()
@@ -180,13 +183,25 @@ class DependencyContainer:
             else:
                 cred_store.register_user(admin_user, admin_pass)
                 admin_identity = UserIdentity(
-                    user_id=f"admin_{admin_user}",
+                    user_id=admin_user,
                     username=admin_user,
                     role=Role.ADMIN,
                     permissions=["read", "write", "execute", "approve", "audit", "admin", "*"],
-                    metadata={"source": "admin_login"},
+                    metadata={"source": "admin_login", "workspaces": [default_ws]},
                 )
                 id_provider.register_identity(admin_identity)
+
+        if getattr(cfg, "personal_local_mode", False) and not is_production:
+            local_owner = admin_user or "hector"
+            if id_provider.get_identity_by_username(local_owner) is None:
+                local_identity = UserIdentity(
+                    user_id=local_owner,
+                    username=local_owner,
+                    role=Role.ADMIN,
+                    permissions=["read", "write", "execute", "approve", "audit", "admin", "*"],
+                    metadata={"source": "personal_local_mode", "workspaces": [default_ws]},
+                )
+                id_provider.register_identity(local_identity)
 
         bootstrap_token = os.environ.get("JARVIS_API_TOKEN", "").strip()
         if bootstrap_token and bootstrap_token != "change-me-strong-bootstrap-token" and len(bootstrap_token) >= 16:
@@ -351,6 +366,21 @@ class DependencyContainer:
             Scope.SINGLETON,
         )
         container.register_factory(
+            "IdentityContextStore",
+            lambda c: SystemProviders.provide_identity_context_store(c.resolve("SystemConfiguration")),
+            Scope.SINGLETON,
+        )
+        container.register_factory(
+            "UnifiedApprovalService",
+            lambda c: SystemProviders.provide_unified_approval_service(c.resolve("SystemConfiguration")),
+            Scope.SINGLETON,
+        )
+        container.register_factory(
+            "NotificationStore",
+            lambda c: SystemProviders.provide_notification_store(c.resolve("SystemConfiguration")),
+            Scope.SINGLETON,
+        )
+        container.register_factory(
             "ModelRouter",
             lambda c: SystemProviders.provide_model_router(c.resolve("SystemConfiguration")),
             Scope.SINGLETON,
@@ -364,6 +394,11 @@ class DependencyContainer:
             Scope.SINGLETON,
         )
         container.register_factory(
+            "DesktopToolRegistry",
+            lambda c: SystemProviders.provide_desktop_tool_registry(c.resolve("SystemConfiguration")),
+            Scope.SINGLETON,
+        )
+        container.register_factory(
             "AgentEngine",
             lambda c: SystemProviders.provide_agent_engine(
                 c.resolve("SystemConfiguration"),
@@ -374,6 +409,7 @@ class DependencyContainer:
                 secret_vault=c.resolve("SecretVault"),
                 tool_sandbox=c.resolve("LocalToolSandbox"),
                 trace_sink=c.resolve("CockpitTelemetryService").record_tool_trace,
+                desktop_registry=c.resolve("DesktopToolRegistry"),
             ),
             Scope.SINGLETON,
         )
@@ -397,6 +433,22 @@ class DependencyContainer:
                 conversation_store=c.resolve("ConversationStore"),
                 confirmation_store=c.resolve("PendingConfirmationStore"),
                 trace_sink=c.resolve("CockpitTelemetryService").record_tool_trace,
+                identity_store=c.resolve("IdentityContextStore"),
+            ),
+            Scope.SINGLETON,
+        )
+        container.register_factory(
+            "HubAgentService",
+            lambda c: SystemProviders.provide_hub_agent_service(
+                c.resolve("SystemConfiguration"),
+                llm_adapter=c.resolve("ModelRouter"),
+                conversation_store=c.resolve("ConversationStore"),
+                approval_service=c.resolve("UnifiedApprovalService"),
+                memory_engine=c.resolve("MemoryEngine"),
+                rag_store=c.resolve("LocalRAGStore"),
+                agent_engine=c.resolve("AgentEngine"),
+                desktop_registry=c.resolve("DesktopToolRegistry"),
+                integration_registry=c.resolve("IntegrationToolRegistry"),
             ),
             Scope.SINGLETON,
         )
@@ -440,12 +492,23 @@ class DependencyContainer:
             Scope.SINGLETON,
         )
         container.register_factory(
+            "IntegrationToolRegistry",
+            lambda c: SystemProviders.provide_integration_tool_registry(
+                c.resolve("SystemConfiguration"),
+                agent_engine=c.resolve("AgentEngine"),
+                whatsapp_adapter=c.resolve("WhatsAppChannelAdapter"),
+                notification_store=c.resolve("NotificationStore"),
+            ),
+            Scope.SINGLETON,
+        )
+        container.register_factory(
             "ProactiveOmnichannelMonitor",
             lambda c: ProactiveOmnichannelMonitor(
                 gmail_capability=c.resolve("AgentEngine").capability_registry.resolve("GMAIL_CAPABILITY"),
                 gdrive_capability=c.resolve("AgentEngine").capability_registry.resolve("GDRIVE_CAPABILITY"),
                 whatsapp_adapter=c.resolve("WhatsAppChannelAdapter"),
                 workspace_id=c.resolve("SystemConfiguration").default_workspace_id,
+                notification_store=c.resolve("NotificationStore"),
             ),
             Scope.SINGLETON,
         )
