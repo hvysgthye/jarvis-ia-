@@ -358,8 +358,8 @@ class IntegrationToolRegistry:
     ) -> AgentTaskRequest:
         sec_policies = {"user_confirmed": True, "confirmed_by": user_id} if confirmed else {}
         return AgentTaskRequest(
-            task_id=f"hub_int_{uuid.uuid4().hex[:10]}",
-            mission_id=f"hub_int_m_{uuid.uuid4().hex[:8]}",
+            task_id=f"hub_int_{uuid.uuid4().hex}",
+            mission_id=f"hub_int_m_{uuid.uuid4().hex}",
             agent_type=agent_type,
             objective=f"Hub integration {agent_type}",
             execution_context=ExecutionContext(

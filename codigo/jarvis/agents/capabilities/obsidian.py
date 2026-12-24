@@ -6,6 +6,7 @@ Permite leer, listar, buscar y escribir notas Markdown en una bóveda Obsidian d
 
 import os
 from pathlib import Path
+import tempfile
 from typing import Any, Dict, List, Optional
 
 from jarvis.agents.contracts import AgentTaskRequest
@@ -18,7 +19,11 @@ def resolve_default_obsidian_vault() -> Path:
     env_vault = os.environ.get("JARVIS_OBSIDIAN_VAULT_PATH", "").strip()
     if env_vault:
         return Path(os.path.expandvars(os.path.expanduser(env_vault))).resolve()
-    docs_obsidian = Path.home() / "Documents" / "Obsidian"
+    try:
+        home_dir = Path.home()
+    except RuntimeError:
+        home_dir = Path(os.getenv("USERPROFILE") or os.getenv("HOME") or tempfile.gettempdir())
+    docs_obsidian = home_dir / "Documents" / "Obsidian"
     if docs_obsidian.is_dir():
         return docs_obsidian.resolve()
     return (Path("data") / "obsidian_vault").resolve()

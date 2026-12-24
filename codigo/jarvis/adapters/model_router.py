@@ -249,7 +249,6 @@ class ModelRouter(BaseLLMAdapter):
                     errors.append(f"{adapter.provider_name}: Stream vacío sin chunks")
                     continue
 
-                breaker.record_success()
                 emitted = True
                 if first_ev.kind == "token":
                     emitted_chunks.append(first_ev.text)
@@ -269,6 +268,7 @@ class ModelRouter(BaseLLMAdapter):
                     elif ev.kind == "error":
                         yield ev
 
+                breaker.record_success()
                 comp_tokens = self._estimate_tokens("".join(emitted_chunks))
                 self._record_usage(
                     bounded_request.workspace_id,
@@ -361,8 +361,6 @@ class ModelRouter(BaseLLMAdapter):
                     errors.append(f"{adapter.provider_name}: Stream vacío sin chunks")
                     continue
 
-                # Consumir el primer chunk real antes de cerrar HALF_OPEN -> CLOSED
-                breaker.record_success()
                 emitted = True
                 emitted_chunks.append(first_chunk)
                 yield first_chunk
@@ -373,6 +371,8 @@ class ModelRouter(BaseLLMAdapter):
                     emitted_chunks.append(chunk)
                     yield chunk
 
+                # Registrar éxito solo al completar el stream sin fallos (evita resetear fallos si trunca a mitad)
+                breaker.record_success()
                 comp_tokens = self._estimate_tokens("".join(emitted_chunks))
                 self._record_usage(
                     bounded_request.workspace_id,

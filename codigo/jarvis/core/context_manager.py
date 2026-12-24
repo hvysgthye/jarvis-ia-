@@ -8,6 +8,7 @@ Ensambla el contexto aislado por `(workspace_id, user_id)` combinando:
 - Retrocompatibilidad total con invocaciones legacy sin stores (`ContextManager()`).
 """
 
+import logging
 from typing import List, Optional, Sequence, Tuple
 
 from jarvis.memory.contracts import MemoryQuery, PrivacyClassification
@@ -19,6 +20,9 @@ from jarvis.workspaces import (
 )
 from .contracts import CoreRequest, EnrichedContext, ParsedIntent
 from .exceptions import ContextResolutionException
+
+
+_logger = logging.getLogger(__name__)
 
 
 def _has_control_chars(value: str) -> bool:
@@ -169,15 +173,24 @@ class ContextManager:
                 allowed_privacy=eff_allowed_privacy,
                 include_local_only=eff_include_local_only,
             )
-            mem_result = self._memory_engine.query_context(mem_query)
-            for item in mem_result.items:
-                # Guardia defensiva anti-fuga entre workspaces
-                if item.workspace_id != workspace_clean:
-                    continue
-                governed_memory_ids.append(item.memory_id)
-                snippets.append(
-                    f"[Memory:{item.memory_type.value}:{item.memory_id}] {item.content}"
+            try:
+                mem_result = self._memory_engine.query_context(mem_query)
+            except Exception as exc:  # noqa: BLE001
+                _logger.warning(
+                    "Fallo al consultar memoria en ContextManager para workspace '%s': %s",
+                    workspace_clean,
+                    exc,
                 )
+                mem_result = None
+            if mem_result is not None:
+                for item in mem_result.items:
+                    # Guardia defensiva anti-fuga entre workspaces
+                    if item.workspace_id != workspace_clean:
+                        continue
+                    governed_memory_ids.append(item.memory_id)
+                    snippets.append(
+                        f"[Memory:{item.memory_type.value}:{item.memory_id}] {item.content}"
+                    )
 
         metadata_copy["privacy_scope"] = privacy_scope
 

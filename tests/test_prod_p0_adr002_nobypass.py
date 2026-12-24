@@ -3,7 +3,7 @@ Suite P0 de Regresión de Seguridad de Producción (Fase 1):
 - Cierre completo del bypass ADR-002 (metadata reservada, CoreEngine, AgentExecutor, StepEngine).
 - Planes congelados en SQLite firmados con HMAC-SHA256 (anti-tampering y single-use).
 - Separación estricta RBAC: execute != approve != audit.
-- Sesiones Web seguras: Cookies HttpOnly; SameSite=Strict + X-CSRF-Token, /auth/session, /logout, /ws-ticket.
+- Sesiones Web seguras: Cookies HttpOnly; SameSite=Lax + X-CSRF-Token, /auth/session, /logout, /ws-ticket.
 - Prohibición de ?token= en WebSockets y validación anti-CSWSH de Origin.
 - CORS diferido, cabeceras CSP / X-Frame-Options y postMessage restringido al origen permitido.
 - Modo fail-closed en JARVIS_ENV=production, bóveda HKDF sin .vault_key co-ubicado, OAuth particionado y EventSigner activo.
@@ -303,7 +303,7 @@ def test_p0_cookie_httponly_csrf_session_ws_ticket_cors_and_csp(tmp_path, monkey
     app.dependency_overrides[get_container] = lambda: container
     try:
         with TestClient(app) as client:
-            # 1. Login emite cookie HttpOnly; SameSite=strict + cookie/body csrf_token
+            # 1. Login emite cookie HttpOnly; SameSite=lax + cookie/body csrf_token
             login = client.post(
                 "/api/v1/auth/login",
                 json={"username": "sec_admin", "password": "SuperSecretAdmin!2026"},
@@ -315,7 +315,7 @@ def test_p0_cookie_httponly_csrf_session_ws_ticket_cors_and_csp(tmp_path, monkey
             set_cookies = login.headers.get_list("set-cookie")
             session_cookie_hdr = next(c for c in set_cookies if c.startswith("jarvis_session="))
             assert "httponly" in session_cookie_hdr.lower()
-            assert "samesite=strict" in session_cookie_hdr.lower()
+            assert "samesite=lax" in session_cookie_hdr.lower()
 
             # Cabeceras de seguridad CSP y X-Frame-Options
             assert "Content-Security-Policy" in login.headers

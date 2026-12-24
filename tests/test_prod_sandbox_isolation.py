@@ -57,6 +57,7 @@ from jarvis.gateway.intelligence_gateway import (
 from jarvis.memory.embedding import (
     DeterministicEmbeddingProvider,
     GeminiEmbeddingProvider,
+    HybridSemanticEmbeddingProvider,
     OllamaEmbeddingProvider,
 )
 from jarvis.memory.sync_network import SQLiteSyncOutbox, SyncNodeEndpoint
@@ -404,20 +405,25 @@ def test_05_real_mode_forbids_dummy_llm_and_deterministic_embeddings(
         telemetry_db_path=str(tmp_path / "tel.db"),
     )
     emb = SystemProviders.provide_embedding_provider(cfg)
-    assert isinstance(emb, OllamaEmbeddingProvider)
+    assert isinstance(emb, (OllamaEmbeddingProvider, HybridSemanticEmbeddingProvider))
     assert not isinstance(emb, DeterministicEmbeddingProvider)
-    assert emb.host_url == "http://ollama:11434"
+    ollama_emb = emb._ollama if isinstance(emb, HybridSemanticEmbeddingProvider) else emb
+    assert isinstance(ollama_emb, OllamaEmbeddingProvider)
+    assert ollama_emb.host_url == "http://ollama:11434"
 
     # 3. Forzar JARVIS_EMBEDDING_PROVIDER=deterministic en modo real falla fail-closed
     monkeypatch.setenv("JARVIS_EMBEDDING_PROVIDER", "deterministic")
     with pytest.raises(ValueError, match="DeterministicEmbeddingProvider prohibido"):
         SystemProviders.provide_embedding_provider(cfg)
 
-    # 4. Con GEMINI_API_KEY selecciona GeminiEmbeddingProvider
+    # 4. Con GEMINI_API_KEY selecciona GeminiEmbeddingProvider (directo o dentro de HybridSemanticEmbeddingProvider)
     monkeypatch.delenv("JARVIS_EMBEDDING_PROVIDER", raising=False)
     monkeypatch.setenv("GEMINI_API_KEY", "AIza-fake-test-key-123456")
     emb_gem = SystemProviders.provide_embedding_provider(cfg)
-    assert isinstance(emb_gem, GeminiEmbeddingProvider)
+    assert isinstance(emb_gem, (GeminiEmbeddingProvider, HybridSemanticEmbeddingProvider))
+    assert not isinstance(emb_gem, DeterministicEmbeddingProvider)
+    gem_inner = emb_gem._gemini if isinstance(emb_gem, HybridSemanticEmbeddingProvider) else emb_gem
+    assert isinstance(gem_inner, GeminiEmbeddingProvider)
 
 
 # ==============================================================================
@@ -494,8 +500,18 @@ def test_06_unified_di_container_runtime_lifespan_and_cockpit_traces(
             assert igw._local_adapter.config.model == "qwen3:8b"
             assert isinstance(igw._remote_adapter, GeminiOpenAICompatibleBridge)
             assert igw.rag_store is rag
-            assert isinstance(rag._embedding_provider, OllamaEmbeddingProvider)
-            assert rag._embedding_provider.host_url == "http://ollama:11434"
+            assert isinstance(
+                rag._embedding_provider,
+                (OllamaEmbeddingProvider, HybridSemanticEmbeddingProvider),
+            )
+            assert not isinstance(rag._embedding_provider, DeterministicEmbeddingProvider)
+            rag_ollama = (
+                rag._embedding_provider._ollama
+                if isinstance(rag._embedding_provider, HybridSemanticEmbeddingProvider)
+                else rag._embedding_provider
+            )
+            assert isinstance(rag_ollama, OllamaEmbeddingProvider)
+            assert rag_ollama.host_url == "http://ollama:11434"
 
             # Endpoints HTTP vivos responden con los singletons unificados
             res_health = client.get("/v1/intelligence/health", headers={"X-Workspace-ID": ws_id})
@@ -674,7 +690,7 @@ def test_07_model_router_generate_stream_no_concatenation_circuit_breaker_and_to
 
     # Segundo fallo abre el CircuitBreaker del primario
     _ = list(router.generate_stream(LLMRequest(prompt="Segundo intento", workspace_id="ws_stream")))
-    assert router._breakers["primary_stream"].state == CircuitState.OPEN
+    assert router._breakers[router._breaker_key(primary_mid_fail)].state == CircuitState.OPEN
 
     # Tercer intento salta el primario (OPEN sin llamarlo) y hace failover limpio al secundario
     calls_before = primary_mid_fail.stream_calls

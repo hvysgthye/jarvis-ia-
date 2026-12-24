@@ -13,6 +13,8 @@ def test_gate_2_idempotency(tmp_path, monkeypatch):
     WorkspaceRegistry.register(ws)
 
     monkeypatch.setenv("JARVIS_INFRA_MODE", "real")
+    monkeypatch.setenv("JARVIS_LLM_PROVIDER", "mock")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.setenv("JARVIS_DB_PATH", str(tmp_path / "jarvis_gate2.db"))
     monkeypatch.setenv("JARVIS_VECTOR_DB_PATH", str(tmp_path / "jarvis_gate2_vectors.db"))
     monkeypatch.setenv("JARVIS_TELEMETRY_DB_PATH", str(tmp_path / "jarvis_gate2_telemetry.db"))
@@ -84,6 +86,8 @@ def test_gate_3_isolation(tmp_path, monkeypatch):
     WorkspaceRegistry.register(ws_y)
 
     monkeypatch.setenv("JARVIS_INFRA_MODE", "real")
+    monkeypatch.setenv("JARVIS_LLM_PROVIDER", "mock")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.setenv("JARVIS_DB_PATH", str(tmp_path / "jarvis_gate3.db"))
     monkeypatch.setenv("JARVIS_VECTOR_DB_PATH", str(tmp_path / "jarvis_gate3_vectors.db"))
     monkeypatch.setenv("JARVIS_TELEMETRY_DB_PATH", str(tmp_path / "jarvis_gate3_telemetry.db"))

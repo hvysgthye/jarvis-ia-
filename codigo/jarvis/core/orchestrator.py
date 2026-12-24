@@ -116,11 +116,11 @@ class Orchestrator:
             while current_step < max_steps:
                 current_step += 1
 
-                # 1. Reasoning (omitir llamada ciega al LLM en conversación directa)
+                # 1. Reasoning (solo omitir si se solicita explícitamente skip_cognition)
                 target_val = context.session_metadata.get("target") or plan.assigned_target
                 is_direct_conversation = (
                     target_val == "LLM_CAPABILITY"
-                    and not context.session_metadata.get("use_reasoning")
+                    and bool(context.session_metadata.get("skip_cognition"))
                     and not context.session_metadata.get("allow_retry")
                 )
                 if is_direct_conversation:

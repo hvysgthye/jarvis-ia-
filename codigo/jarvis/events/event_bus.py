@@ -89,7 +89,7 @@ class SystemEventBus(EventPublisher):
         self.max_queue_size = max_queue_size
         
         # ARB-12 Async Reactor components (Bounded Queues per pool type)
-        self.max_io_queue_size = 50
+        self.max_io_queue_size = max_queue_size
         self.max_cpu_queue_size = 50
         
         self._fast_queues = [queue.Queue(maxsize=self.max_queue_size) for _ in range(self.num_partitions)]

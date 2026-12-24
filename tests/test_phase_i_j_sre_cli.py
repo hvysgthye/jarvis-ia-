@@ -998,6 +998,9 @@ def test_vertex_express_aq_key_routing_and_redaction(monkeypatch):
     from jarvis.adapters.gemini_adapter import GeminiAdapter
     from jarvis.memory.embedding import GeminiEmbeddingProvider
 
+    monkeypatch.setenv("JARVIS_GEMINI_MODEL", "gemini-3.5-flash-lite")
+    monkeypatch.delenv("JARVIS_GEMINI_BASE_URL", raising=False)
+
     fake_aq_key = "AQ.Ab8RN6FakeExpressKeySample1234567890"
     logger = EnterpriseLogger(min_level=LogLevel.INFO)
     logger.info(f"Fallo usando clave {fake_aq_key}")

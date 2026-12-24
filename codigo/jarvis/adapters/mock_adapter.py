@@ -72,6 +72,12 @@ class MockLLMAdapter(BaseLLMAdapter):
   "risk_level": "LOW",
   "critique_notes": ["Evaluacion de coherencia completada con exito."]
 }"""
+            elif "pattern_type" in request.prompt:
+                output_text = """{
+  "pattern_type": "HIGH_SUCCESS_STRATEGY",
+  "description": "Mocked deterministic execution pattern",
+  "confidence": 0.9
+}"""
             else:
                 output_text = "{}"
 
